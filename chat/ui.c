@@ -299,6 +299,27 @@ static void make_background(void) {
 
 static void draw_background(void) { memcpy(back, bg, SCREEN_W * SCREEN_H * 4); }
 
+// The background without its header and footer bars, for the loading screen (it has nothing to put in them), as in
+// Garlic Imagine: the bars are the same pixels darkened (make_background), so this undoes it; their edge lines take
+// the row next to them.
+static void plain_background(void) {
+    draw_background();
+    for (int y = 0; y < SCREEN_H; y++) {
+        if (y >= HEADER_H && y < SCREEN_H - FOOTER_H) continue;
+        if (y == HEADER_H - 1 || y == SCREEN_H - FOOTER_H) continue;
+        uint32_t* row = back + y * SCREEN_W;
+        for (int x = 0; x < SCREEN_W; x++) {
+            uint32_t v = row[x];
+            int r = ((int)(v >> 16 & 255) - 1) * 9 / 5, g = ((int)(v >> 8 & 255) - 3) * 9 / 5,
+                b = ((int)(v & 255) - 8) * 9 / 5;
+            r = r < 0 ? 0 : r > 255 ? 255 : r, g = g < 0 ? 0 : g > 255 ? 255 : g, b = b < 0 ? 0 : b > 255 ? 255 : b;
+            row[x] = 0x80000000u | (uint32_t)r << 16 | (uint32_t)g << 8 | (uint32_t)b;
+        }
+    }
+    memcpy(back + (HEADER_H - 1) * SCREEN_W, back + (HEADER_H - 2) * SCREEN_W, SCREEN_W * 4);
+    memcpy(back + (SCREEN_H - FOOTER_H) * SCREEN_W, back + (SCREEN_H - FOOTER_H + 1) * SCREEN_W, SCREEN_W * 4);
+}
+
 // Modal screens (keyboard, voice) draw the scene behind them once, keep it here and restore it every frame.
 // Little system memory may be left (the dictation weights are there), so neither copy is guaranteed:
 // without one, the plain background stands in.
@@ -2205,7 +2226,7 @@ static void brand_block(int y) {
 }
 
 void draw_loading(float frac, const char* what) {
-    draw_background();
+    plain_background();
     brand_block(270);
     int cx = SCREEN_W / 2, y = 600, w = 560;
     rrect(cx - w / 2, y, w, 10, 5, 0x12264A, 255);
@@ -2217,7 +2238,10 @@ void draw_loading(float frac, const char* what) {
     char line_[160];
     snprintf(line_, sizeof(line_), "%s…  %d %%", what, (int)(clamp01(frac) * 100));
     draw_center(&font_small, cx, y + 30, line_, C_TEXT_DIM);
-    draw_center(&font_small, cx, SCREEN_H - 90, "Qwen3.5  ·  Parakeet  ·  Nemotron  ·  Chatterbox", C_TEXT_MUTED);
+    // the credits, quiet, under a short line (the same place and spacing as Garlic Imagine's)
+    int ccy = SCREEN_H - 72;
+    fill(cx - 240, ccy - 22, 480, 1, C_LINE);
+    draw_center(&font_small, cx, ccy, "Qwen3.5  ·  Parakeet  ·  Nemotron  ·  Chatterbox", C_TEXT_MUTED);
 }
 
 void draw_error(const char* what) {
