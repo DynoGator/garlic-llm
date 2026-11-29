@@ -5,6 +5,8 @@ Run: python build_chat.py           -> build/chat/IV0000-PSAI00001_00-PS4LOCALAI
      --upload                       -> also copies the package to the console (/data/pkg/), see PS4_IP in build.py
      --full                         -> the all-in-one package, with the weights inside: models/<file> goes to
                                        /app0/models, where the app looks first (chat/engine.c weights_locate)
+     --test                         -> "Garlic LLM test" (PSAI00009): the same program under its own title, so it
+                                       installs next to Garlic LLM and leaves it as it is (a start test on a console)
 The package gets chat/assets plus the files of its model: chat/assets_9b or chat/assets_4b.
 Icon and home screen background: chat/sce_sys (pc/make_brand.py).
 Without --full the model weights are not in the package: they stay in /data (see model.idx).
@@ -12,6 +14,7 @@ Without --full the model weights are not in the package: they stay in /data (see
 
 import os
 import shutil
+import struct
 import subprocess
 import sys
 
@@ -24,12 +27,20 @@ if "--4b" in sys.argv:
     TITLE, VERSION, TITLE_ID, SUFFIX = "Garlic LLM 4B", "1.17", "PSAI00002", "02"
     REMOTE = "/data/pkg/Garlic-LLM-4B.pkg"
 else:
-    TITLE, VERSION, TITLE_ID, SUFFIX = "Garlic LLM", "1.20", "PSAI00001", "01"
+    TITLE, VERSION, TITLE_ID, SUFFIX = "Garlic LLM", "1.21", "PSAI00001", "01"
     REMOTE = "/data/pkg/Garlic-LLM.pkg"
+if "--test" in sys.argv:
+    TITLE, TITLE_ID, SUFFIX = TITLE.replace("Garlic LLM", "Garlic LLM test"), "PSAI00009", "09"
+    REMOTE = "/data/pkg/Garlic-LLM-test.pkg"
 FULL = "--full" in sys.argv
 # the weights of the all-in-one package (the names the .idx files give, see weights_locate)
-FULL_MODELS = (["qwen3.5-4b-q4i.bin"] if "--4b" in sys.argv else ["qwen3.5-9b-q4s.bin", "qwen3.5-9b-mtp.bin"]) +     ["parakeet-v3-q4i.bin", "chatterbox-t3.bin", "chatterbox-s3gen-mf.bin"]
+FULL_MODELS = (["qwen3.5-4b-q4i.bin"] if "--4b" in sys.argv else ["qwen3.5-9b-q4s.bin", "qwen3.5-9b-mtp.bin"]) +     ["parakeet-v3-q4i.bin", "nemotron-3.5-asr-q4i.bin", "chatterbox-t3.bin", "chatterbox-s3gen-mf.bin"]
 CONTENT_ID = f"IV0000-{TITLE_ID}_00-PS4LOCALAICHAT{SUFFIX}"
+# BODY_NOTE: PkgTool sizes the PlayGo chunk hashes (4 bytes per 64 KiB of package) before it rounds the package body
+# (icon0.png, pic1.png, param.sfo and the PKG's own tables, about 153 KB) up to 512 KiB. When body and hashes together
+# cross that 512 KiB line, pkg_build stops with "Playgo Chunk hash file was not allocated enough space". With these
+# images that happens for packages of about 6.1 to 8.6 GB; the 1.21 all-in-one package is 6.0 GB. Keep the two images
+# small (pc/make_brand.py saves them optimized), and check this limit when the models in FULL_MODELS change.
 SOURCES = sorted((ROOT / "chat").glob("*.c"))
 MP = ROOT / "chat" / "py" / "mp"
 MP_SOURCES = sorted([*(MP / "py").glob("*.c"), *(MP / "extmod").glob("*.c"), *(MP / "shared" / "runtime").glob("*.c"),
@@ -86,6 +97,47 @@ def fix_gp4_dirs():
     gp4.write_text(text, encoding="utf-8")
 
 
+def writable_loads(path):
+    """The writable PT_LOAD program headers of an ELF file, as (vaddr, memsz) pairs."""
+    data = path.read_bytes()
+    phoff, = struct.unpack_from("<Q", data, 0x20)
+    phentsize, phnum = struct.unpack_from("<HH", data, 0x36)
+    loads = []
+    for i in range(phnum):
+        kind, flags, _, vaddr, _, _, memsz, _ = struct.unpack_from("<IIQQQQQQ", data, phoff + i * phentsize)
+        if kind == 1 and flags & 2:   # PT_LOAD, PF_W
+            loads.append((vaddr, memsz))
+    return loads
+
+
+# RELRO_NOTE: the toolchain's create-fself rounds the size of the relocation read-only data (GNU_RELRO) wrongly.
+# When that size, modulo 32 KiB, is between 1 byte and 16 KiB, it writes the data segment into eboot.bin twice, and
+# the console refuses to start the program at all (CE-41839-5, before main, so no log). The size grows with the
+# pointer tables (texts, keyboards), so it can cross that line on any change. When the first link hits it, the
+# program is linked again with 16 KiB more of that data, which moves the size out of the bad range.
+RELRO_PAD = "__attribute__((used, section(\".data.rel.ro\"))) static const char relro_pad[0x4000] = {1};\n"
+
+
+def link_and_sign(objs):
+    """ps4ai.elf and eboot.bin from the objects, with exactly one writable segment in the signed program."""
+    elf, oelf = OUT / "ps4ai.elf", OUT / "ps4ai.oelf"
+    pad = OUT / "obj" / "relro_pad.o"
+    for extra in ([], [pad]):
+        if extra:
+            src = OUT / "obj" / "relro_pad.c"
+            src.write_text(RELRO_PAD, encoding="utf-8")
+            b.run([b.ZIG, "cc", *b.CFLAGS, src, "-o", pad])
+        b.run([b.ZIG, "ld.lld", "-m", "elf_x86_64", "-pie", "--script", b.OO / "link.x", "--eh-frame-hdr", *objs,
+               *extra, "-L", b.OO / "lib", *LIBS, b.OO / "lib" / "crt1.o", "-o", elf])
+        b.run([b.BIN / f"create-fself{b.EXE}", f"-in={elf}", f"-out={oelf}", f"--eboot={PKGDIR / 'eboot.bin'}",
+               "--paid", "0x3800000000000011"])
+        loads = writable_loads(oelf)
+        if len(loads) == 1:
+            return
+        print(f"create-fself wrote {len(loads)} writable segments; linking again (RELRO_NOTE)")
+    sys.exit("eboot.bin still has more than one writable segment: the console would not start it")
+
+
 def main():
     b.PKGDIR = PKGDIR            # build.pkgtool() runs in this folder
     shutil.rmtree(PKGDIR, ignore_errors=True)
@@ -99,12 +151,7 @@ def main():
         (PKGDIR / "models").mkdir()
         for name in FULL_MODELS:   # hard links: no second copy on the disk
             os.link(ROOT / "models" / name, PKGDIR / "models" / name)
-    objs = compile_all()
-    elf = OUT / "ps4ai.elf"
-    b.run([b.ZIG, "ld.lld", "-m", "elf_x86_64", "-pie", "--script", b.OO / "link.x", "--eh-frame-hdr", *objs,
-           "-L", b.OO / "lib", *LIBS, b.OO / "lib" / "crt1.o", "-o", elf])
-    b.run([b.BIN / f"create-fself{b.EXE}", f"-in={elf}", f"-out={OUT / 'ps4ai.oelf'}", f"--eboot={PKGDIR / 'eboot.bin'}",
-           "--paid", "0x3800000000000011"])
+    link_and_sign(compile_all())
     sample = b.OO / "samples" / "hello_world"
     shutil.copy(sample / "sce_sys" / "about" / "right.sprx", PKGDIR / "sce_sys" / "about")
     shutil.copy(ROOT / "chat" / "sce_sys" / "icon0.png", PKGDIR / "sce_sys")

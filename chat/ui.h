@@ -14,9 +14,12 @@ void say(const char* fmt, ...);                      // log
 uint8_t* read_all(const char* path, size_t* size);   // whole file, malloc'd
 
 // ---- languages: chosen from the console's system language ----
-enum { LANG_ES, LANG_EN, LANG_PT, LANG_RU, N_LANGS };
+// ZH_HANS: Simplified Chinese, ZH_HANT: Traditional Chinese
+enum { LANG_ES, LANG_EN, LANG_PT, LANG_RU, LANG_FR, LANG_DE, LANG_AR, LANG_JA, LANG_ZH_HANS, LANG_ZH_HANT, LANG_KO, N_LANGS };
 extern int ui_lang;
+extern const char* const lang_codes[N_LANGS];   // "es", "en", ..., "zh-Hans", "zh-Hant", "ko"
 int lang_from_system(int system_lang);   // OrbisSystemParamLanguage -> LANG_*
+int lang_rtl(int lang);                  // written right to left (Arabic)
 
 typedef enum {
     S_TAGLINE, S_EMPTY_HINT, S_WRITE, S_TALK_HOLD, S_STOP, S_NEW_CHAT, S_SCROLL, S_TEMPERATURE, S_CONTEXT,
@@ -27,7 +30,24 @@ typedef enum {
     S_SYSTEM_PROMPT, S_LOCAL_GPU, S_PY_RUN, S_PY_EXIT, S_PY_CLICK, S_PY_RCLICK, S_PY_MOVE, S_PY_KEYS, S_PY_BACK,
     S_PY_AGAIN, S_PY_FIX, S_PY_DONE, S_PY_ERROR, S_PY_STOPPED, S_PY_STARTING, S_PY_FIX_MSG, S_PY_FIX_ASK, S_PY_INPUT, S_VOICE_MODE, S_THINKING, S_LISTENING_SHORT, S_VOICE_LOADING, S_VOICE_NO_TTS,
     S_THINK_OFF_HINT, S_THINK_ON_HINT, S_THINK_ON_TOAST, S_THINK_OFF_TOAST, S_THOUGHT, S_THINK_CUT, S_THINK_CHIP,
-    S_API_ON, S_API_OFF, S_API_FAILED, S_API_BUSY, S_API_DONE, N_STRINGS
+    S_API_ON, S_API_OFF, S_API_FAILED, S_API_BUSY, S_API_DONE, S_KB_SYSTEM,
+    S_MODEL_TITLE, S_MODEL_BUILTIN, S_MODEL_SELECT, S_MODEL_START, S_MODEL_BAD_TITLE, S_MODEL_BAD, S_MODEL_FALLBACK,
+    S_MODEL_CONTINUE,
+    // (1.21) Settings (OPTIONS)
+    S_SETTINGS, S_SET_OPEN, S_SET_CHANGE, S_SET_CHOOSE, S_SET_BACK, S_SET_CLOSE, S_SET_ON, S_SET_OFF, S_SET_ADJUST,
+    S_SET_TYPE, S_SET_CONTINUE, S_OPT_APP, S_LANG_AUTO, S_LANG_NEXT_START, S_THEME, S_THEME_BLUE, S_THEME_INDIGO,
+    S_THEME_VIOLET, S_THEME_PURPLE, S_THEME_RASPBERRY, S_THEME_RED, S_THEME_ORANGE, S_THEME_AMBER, S_THEME_LIME,
+    S_THEME_MINT, S_THEME_TEAL, S_THEME_CYAN, S_THEME_GRAPHITE, S_THEME_BLACK, S_THEME_CARBON, S_THEME_CUSTOM,
+    S_THEME_GREEN, S_CUSTOM_TITLE, S_C_SAT, S_C_BLACK, S_C_HEX, S_C_BAD_HEX, S_API_ADDRESS, S_API_L3_HINT,
+    S_OPT_REPORT, S_OPT_REPORT_DESC, S_REPORT_TITLE, S_REPORT_HINT, S_LOG_NOW, S_LOG_PREV, S_LOG_PREV_DESC,
+    S_OPT_APP_DESC, S_OPT_CHAT, S_OPT_CHAT_DESC, S_OPT_API, S_OPT_API_DESC, S_OPT_HELP, S_OPT_HELP_DESC, S_UI_LANG,
+    S_ASR_LANG, S_PROMPT_ROW, S_PROMPT_ROW_DESC, S_PROMPT_GARLIC, S_PROMPT_OWN, S_PROMPT_NONE, S_PROMPT_USE,
+    S_PROMPT_RESET, S_PROMPT_RESTORED, S_PROMPT_NEXT, S_PROMPT_OFF_NOTE, S_THINK_LEN, S_THINK_LEN_DESC,
+    S_THINK_SHORT, S_THINK_NORMAL, S_THINK_LONG, S_API_AUTOSTART, S_API_NOW_ON, S_API_NOW_OFF, S_API_KEY_SWITCH, S_API_KEY_DESC, S_API_KEY,
+    S_API_NO_KEY, S_API_NEW_KEY, S_API_NEW_KEY_DESC, S_API_KEY_MADE, S_API_QR_ROW, S_API_QR_DESC, S_QR_TITLE,
+    S_QR_SCAN, S_QR_APPS, S_HELP_CROSS, S_HELP_SQUARE, S_HELP_CIRCLE, S_HELP_L1, S_HELP_R1, S_HELP_R3, S_HELP_L2R2,
+    S_HELP_L3, S_HELP_UPDOWN, S_HELP_KB,
+    N_STRINGS
 } StrId;
 const char* tr(StrId id);
 
@@ -90,10 +110,52 @@ int ui_screen_pool_mb(void);
 void ui_free_caches(void);      // gives back the backdrop and keyboard copies (8 MB each); they return when needed
 void draw_loading(float frac, const char* what);
 void draw_error(const char* what);
+// The models folder (main.c): the list of models to start (names[0] is the built-in one), a smaller line under each
+// name (notes), sel selected; then, for a chosen model that cannot be used, its name and the file at fault (detail).
+void draw_models(const char* const* names, const char* const* notes, int n, int sel);
+void draw_model_bad(const char* name, const char* detail);
 void draw_toast(const char* text, float alpha, int bottom);   // bottom 0 = above the footer
 
+// ---- (1.21) colour themes, the same as Garlic Imagine's ----
+// accent: what the blue accent becomes (-1: the blues as they are; any 0xRRGGBB); sat: its chroma times this (0-1);
+// dark: 1 the dark theme (backgrounds and panels towards black), 2 Carbon (dark, woven, pure red accents), 4 pure red
+// accents alone (the Red theme). Redraws the background; the next frame is in the new colours.
+void ui_theme_ex(int32_t accent, float sat, int dark);
+// The interface's own colours by name, as the theme draws them, for the web chat (api.c's GET /garlic/ui): fills
+// names[] and rgb[] (0xRRGGBB, at most max) and returns how many
+int ui_theme_palette(const char** names, uint32_t* rgb, int max);
+
+// ---- (1.21) Settings (OPTIONS): pages of rows, as in Garlic Imagine ----
+// A row opens a page (a chevron), is a choice (its value; Cross opens a list), a switch, an action, or a line of
+// information that cannot be selected.
+enum { SR_PAGE, SR_CHOICE, SR_SWITCH, SR_ACTION, SR_INFO };
+typedef struct {
+    const char* label;
+    const char* desc;    // a short line under the label (NULL: none)
+    const char* value;   // SR_CHOICE / SR_INFO: what it is set to (NULL: none)
+    int kind;            // SR_*
+    int on;              // SR_SWITCH
+} SetRow;
+// path: where this page is ("Settings", "Settings › App"), in the top band; note: a paragraph under the rows
+void draw_settings_page(const char* path, const char* title, const SetRow* rows, int n, int focus, const char* note,
+                        const char* toast, float toast_alpha);
+// A list over the page behind it (ui_backdrop_save first): items, the one in focus and the one chosen (a tick)
+void draw_settings_menu(const char* title, const char* const* items, int n, int focus, int chosen);
+// The themes in two columns, each with a dot of its colour; custom and carbon: their rows (drawn apart)
+void draw_theme_menu(const char* title, const char* const* items, const uint32_t* dots, int n, int focus, int chosen,
+                     int custom, int carbon);
+// The Custom theme: rgb, saturation (0-100), black background; focus 0-3 the sliders Red, Green, Blue and Saturation,
+// 4 the black background, 5 the colour code
+void draw_custom_theme(uint32_t rgb, int sat, int dark, int focus, const char* toast, float toast_alpha);
+// A QR code (module (x, y) is dark when qr_dark(qr, x, y)) on the left; on the right a title, lines and a paragraph
+typedef int (*QrModule)(const uint8_t* qr, int x, int y);
+void draw_qr_page(const char* path, const char* title, const uint8_t* qr, int size, QrModule qr_dark,
+                  const char* const* lines, int n, const char* para);
+void draw_help(void);   // the controls: each button and what it does
+
 // ---- footer hints ----
-enum { BTN_CROSS, BTN_CIRCLE, BTN_TRIANGLE, BTN_SQUARE, BTN_L1, BTN_R1, BTN_L2, BTN_R2, BTN_UPDOWN, BTN_OPTIONS, BTN_R3 };
+enum { BTN_CROSS, BTN_CIRCLE, BTN_TRIANGLE, BTN_SQUARE, BTN_L1, BTN_R1, BTN_L2, BTN_R2, BTN_UPDOWN, BTN_OPTIONS, BTN_R3,
+       BTN_L3, BTN_LEFTRIGHT };
 typedef struct {
     int btn;
     StrId label;
@@ -101,13 +163,17 @@ typedef struct {
 void draw_footer(const Hint* hints, int n, const char* right);
 
 // ---- the on-screen keyboard (drawn by the app, driven by the controller) ----
-enum { KB_ES, KB_EN, KB_PT, KB_RU, N_KB_LAYOUTS };
+// KB_JA: kana (Shift: katakana until pressed again); KB_KO: two-set hangul, jamo joined into syllables. Chinese
+// has no layout here: the system keyboard (OPTIONS) has its input methods.
+enum { KB_ES, KB_EN, KB_PT, KB_RU, KB_FR, KB_DE, KB_AR, KB_JA, KB_KO, N_KB_LAYOUTS };
+int kb_layout_for(int lang);   // the layout the keyboard opens with in a language (LANG_*)
 typedef struct {
     int layout;              // KB_*
+    int home;                // the layout it opened with: the language key goes home -> English -> the others
     int page;                // 0 = letters, 1.. = emoji category
     int row, col;
     int shift;               // one letter in capitals
-    const char* dead;        // pending accent ("´", "~", "^", "`") or NULL
+    const char* dead;        // pending accent ("´", "~", "^", "`", "¨") or NULL
     int last_emoji_page;
 } Kb;
 void kb_init(Kb* kb, int layout);
