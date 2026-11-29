@@ -8,7 +8,7 @@ Garlic LLM is a homebrew app for the PlayStation 4. It runs [Qwen3.5-9B](https:/
 
 [Website](https://garlicllm.dev) · [Download](#install) · [Demo video](https://garlicllm.dev/#demo) · [Support the project](#support)
 
-> **Test version 1.21.** The interface in 11 languages, spoken replies in Arabic and Japanese, dictation in six more languages, the PS4 Pro's native mode, other Qwen3.5-9B models, and tools in the API. It has not been tested on a console yet: [download it](https://garlicllm.dev/download/#h-exp) and tell us how it went in an [issue](https://github.com/leonardo-alegria/garlic-llm/issues). The release is still 1.19. This page describes 1.21, and what is new in 1.21 says so.
+> **Test version 1.21.** Settings with 16 colour themes, a web chat for your phone, the interface in 11 languages, spoken replies in Arabic and Japanese, dictation in six more languages, the PS4 Pro's native mode, other Qwen3.5-9B models, and tools in the API. [Download it](https://garlicllm.dev/download/#h-exp) and tell us how it went in an [issue](https://github.com/leonardo-alegria/garlic-llm/issues). The release is still 1.19. This page describes 1.21, and what is new in 1.21 says so.
 
 ![Garlic LLM answering a question on a PS4](docs/chat.png)
 
@@ -18,8 +18,10 @@ Garlic LLM is a homebrew app for the PlayStation 4. It runs [Qwen3.5-9B](https:/
 |---|---|
 | **Text chat** | Qwen3.5-9B at 31–39 tokens/s, and up to 43 tokens/s on code. 16K-token context. |
 | **Voice conversation** | Speak and it answers aloud (Chatterbox) in English, Spanish, Portuguese, Russian, Italian, French and German. Version 1.21 adds Arabic and Japanese. |
-| **Dictation** | Hold a button and talk instead of typing. It understands 25 European languages (Parakeet TDT 0.6B v3). Version 1.21 adds Arabic, Japanese, Korean, Chinese, Turkish and Vietnamese (Nemotron 3.5 ASR), when the console is set to one of them. |
-| **Interface** | It follows the console's language: English, Spanish, Portuguese or Russian. Version 1.21 adds French, German, Arabic, Japanese, Simplified Chinese, Traditional Chinese and Korean. |
+| **Dictation** | Hold a button and talk instead of typing. It understands 25 European languages (Parakeet TDT 0.6B v3). Version 1.21 adds Arabic, Japanese, Korean, Chinese, Turkish and Vietnamese (Nemotron 3.5 ASR), when the console or Settings is set to one of them. |
+| **Interface** | It follows the console's language: English, Spanish, Portuguese or Russian. Version 1.21 adds French, German, Arabic, Japanese, Simplified Chinese, Traditional Chinese and Korean, and lets you choose another one in Settings. |
+| **Settings** | New in 1.21 (OPTIONS): the interface's language and the dictation's, 16 colour themes, the instructions the model reads first, how long it thinks, the API and its key, and the log as a QR code. |
+| **Web chat** | New in 1.21: open the console's address in your phone's browser and chat with Garlic there. Settings shows a QR code that opens it. |
 | **Python mode** | Ask for a program. It writes MicroPython and the console runs it. |
 | **Think mode** | The model reasons before it answers. Off by default; a thought takes about half a minute. |
 
@@ -32,7 +34,7 @@ Speeds were measured on a base/Slim PS4. On a PS4 Pro, chat runs at up to 45 tok
 - A PS4, PS4 Slim or PS4 Pro running [GoldHEN](https://github.com/GoldHEN/GoldHEN). It works on firmware 9.00, 9.04, 11.00, 11.52, 12.02, 12.50, 13.50, 13.52 and 14.00.
 - About 6 GB of free space, or 12 GB if you copy the package to the console's own disk before installing it. Version 1.21 needs about 6.5 GB, or 13 GB.
 - To use your voice: any ordinary microphone the console recognises.
-- To type on a real keyboard: any USB keyboard. Press OPTIONS in the chat to open the console's keyboard.
+- To type on a real keyboard: any USB keyboard. Press OPTIONS in the on-screen keyboard (✕) to open the console's keyboard.
 
 Other firmware versions are not tested yet. If you try one, please [open an issue](https://github.com/leonardo-alegria/garlic-llm/issues) with the result.
 
@@ -51,7 +53,7 @@ Other firmware versions are not tested yet. If you try one, please [open an issu
 | Button | Action |
 |---|---|
 | ✕ | Type a message |
-| OPTIONS | Type with the console's keyboard, which also takes a USB keyboard |
+| OPTIONS | [Settings](#settings) (1.19 and 1.20: the console's keyboard) |
 | □ (hold) | Dictate a message; release to finish |
 | ○ | Stop the answer |
 | △ | New chat |
@@ -82,6 +84,20 @@ After dictating, choose what to do with the text: ✕ send, △ edit, □ record
 
 The interface follows the console's language. In 1.21, Arabic and Persian text reads right to left, and the on-screen keyboard has a layout for each interface language except Chinese; for Chinese, press OPTIONS on the keyboard to use the console's own keyboard.
 
+## Settings
+
+> New in version 1.21.
+
+Press **OPTIONS** on the chat screen. ✕ opens or changes, ○ goes back, OPTIONS closes Settings.
+
+- **App.** The interface's language and the dictation's, apart: each starts on *Automatic*, which follows the console (dictation follows the interface). A new dictation language takes effect the next time you open the app. The colour theme: the same 16 as Garlic Imagine's, or *Custom* with a colour of your own.
+- **Conversation.** The instructions the model reads before each conversation: Garlic's, your own (edit them with the keyboard) or none. *Reset to Garlic's* brings them back. Changes apply from the next new conversation. How long think mode may reason: 512, 1024 or 4096 tokens; the API uses the same limit.
+- **API and web chat.** Whether the API is on when Garlic opens (L3 turns it on and off at any time), its key, and a QR code that opens the web chat on a phone.
+- **Report and log.** The log as a QR code: a phone photo of the TV is enough to send it. [`pc/read_report.py`](pc/read_report.py) turns the photo back into the log.
+- **Controls.** What each button does.
+
+The choices are kept in `/data/garlic_settings.txt` and your own instructions in `/data/garlic_prompt.txt`.
+
 ## How it works
 
 A PS4 gives homebrew no compute API and no machine-learning library, so Garlic LLM talks to the GPU directly.
@@ -102,7 +118,9 @@ Garlic LLM can serve an OpenAI-compatible API on your network, so that your own 
 
 > The API came with the test version 1.20. This section describes 1.21, which adds tools, reasoning, `context_length`, the usage in streams, `/health`'s busy state and requests of up to 1 MiB.
 
-**Turn it on.** On the chat screen, press **L3** (click the left stick). The top of the screen then shows where the API listens, for example `API · 192.168.1.5:8080`. L3 again turns it off, and the app remembers the choice for the next time.
+**Turn it on.** On the chat screen, press **L3** (click the left stick). The top of the screen then shows where the API listens, for example `API · 192.168.1.5:8080`. L3 again turns it off. To have it on every time Garlic opens, turn on *Settings → API and web chat → Turn on when Garlic opens* (until 1.20, L3 itself was remembered).
+
+**Web chat** (1.21). Open the same address in a browser on your network, for example `http://192.168.1.5:8080`, and a chat page opens. *Settings → API and web chat → Open on your phone* shows a QR code with that link (and the key, if there is one).
 
 **Use it.** Point any OpenAI client at that address, with `http://192.168.1.5:8080/v1` as its base URL:
 
@@ -112,23 +130,24 @@ curl http://192.168.1.5:8080/v1/chat/completions \
   -d '{"messages":[{"role":"user","content":"Hello"}],"max_tokens":128}'
 ```
 
-- `GET /v1/models`, `POST /v1/chat/completions` (`stream: true` for server-sent events), `GET /health`.
+- `GET /v1/models`, `POST /v1/chat/completions` (`stream: true` for server-sent events), `GET /health`. `GET /` is the web chat and `GET /garlic/ui` its colours and language.
 - The context window is 16384 tokens. `GET /v1/models` reports it as `context_length`, so clients can size what they send. The messages, the tools' definitions and the reply share it, and `usage.prompt_tokens` counts the tools too. Without `max_tokens` the reply may use the rest of the window, so a long answer or a long tool call is not cut short. A request that does not fit gets `400` with the code `context_length_exceeded` and the numbers.
 - `GET /health` also says whether a request sent now would wait, for clients that can send it elsewhere: `{"status":"ok","busy":false,"waiting":0}`. `busy` is `true` while a request is being answered or the console itself uses the model (a chat reply, the keyboard, voice mode, dictation, a Python program); `waiting` counts the requests in line. It needs no API key.
 - The OpenAPI 3.1 description is at `GET /openapi.json` (also in [`chat/assets/openapi.json`](chat/assets/openapi.json)). It needs no API key.
 - Replies are generated the way the chat generates its own, speculative decoding included.
-- One request runs at a time, and the chat screen is busy while it does: it says that a request is being answered, and ○ stops the reply (the client gets what was written so far, with `finish_reason: "length"`). Requests wait while the keyboard, voice mode or a Python program is open. Chat requests sent meanwhile wait their turn, up to 8 in all (more get `503` with the code `busy`); `/v1/models` and `/health` answer at once.
-- A client may stop a reply at any time, for example with a stop button or by closing the connection: the console ends that reply and keeps running.
+- One request runs at a time, and the chat screen is busy while it does: it says that a request is being answered, and ○ stops the reply (the client gets what was written so far, with `finish_reason: "length"`). Requests wait while the keyboard, voice mode or a Python program is open. Chat requests sent meanwhile wait their turn, up to 8 in all (more get `503` with the code `busy` and `Retry-After: 5`); `/v1/models` and `/health` answer at once.
+- A client may stop a reply at any time, for example with a stop button, by closing the connection or by being killed (a reset connection): the console ends that reply and keeps running.
 - A request is a conversation of its own, so the one on the console's screen is cleared.
 - A conversation is read once. Clients send the whole conversation with every message; the console keeps what it already read of the last one, so a new message only reads what is new. Using the chat, dictation, voice mode or a Python program on the console in between makes the next request read it all again.
-- Reasoning follows the console's think mode (R3 or the touch pad). A request can choose for itself: end the last message with `/think` or `/no_think`, or send `"chat_template_kwargs": {"enable_thinking": true}` (or `false`). The reasoning comes back apart from the answer, as `reasoning_content`, so chat apps that show reasoning put it in their thinking box. It takes up to 1024 tokens, the same as on the console, and `max_tokens` counts the answer only.
+- Reasoning follows the console's think mode (R3 or the touch pad). A request can choose for itself: end the last message with `/think` or `/no_think`, or send `"chat_template_kwargs": {"enable_thinking": true}` (or `false`). The reasoning comes back apart from the answer, as `reasoning_content`, so chat apps that show reasoning put it in their thinking box. It takes up to 1024 tokens, the same as on the console (*Settings → Conversation* sets 512, 1024 or 4096), and `max_tokens` counts the answer only.
 - Tools (function calling) work as with OpenAI: send `tools`, and the model answers with `tool_calls` and `finish_reason: "tool_calls"`; send the results back as `role: "tool"` messages. `tool_choice` takes `auto`, `none`, `required` or one of the functions in `tools`, and `parallel_tool_calls: false` keeps one call per reply. A streamed reply sends its text as usual and each call whole at the end.
 - Agent apps work as they do with other servers: the whole conversation with every request, many tools with their JSON schemas, `developer` messages (read as `system`), assistant turns of calls without content. A request may be up to 1 MiB, with up to 65536 JSON values.
 - With `"stream_options": {"include_usage": true}` a stream ends with one more chunk before `data: [DONE]`: no choices, the usage of the whole reply.
 - A request the console cannot take says why: the body is not valid JSON, has no body, is not an object or has too many values (`400`, code `invalid_body`); it does not fit the context window (`400`, code `context_length_exceeded`); it is over 1 MiB (`413`). The console's log has each refusal too.
 - Web pages can call the API from a browser: every answer allows any origin (CORS).
 - Only `n = 1` is supported; `logprobs`, `logit_bias` and similar parameters are ignored.
-- For an API key, put it in `/data/garlic_api_key.txt` on the console. Requests then need `Authorization: Bearer <key>`. Without that file, anyone on your network can use the API while it is on, and clients that insist on a key accept any text.
+- For an API key, turn on *Require a key* in *Settings → API and web chat*, which makes one and shows it (or put your own in `/data/garlic_api_key.txt`). Requests then need `Authorization: Bearer <key>`. Without a key, anyone on your network can use the API while it is on, and clients that insist on a key accept any text.
+- The API passes your messages to the model as they are: it does not add Garlic's instructions.
 - If the screen shows `API · :8080`, the app could not read the console's address: it is in *Settings → Network → View Connection Status*.
 - To try a client without a console, [`tests/api_host/`](tests/api_host/) builds a server for Windows with this same API and a stand-in model that greets, calls tools and reads their results back. The first lines of its `server.c` say how to build and run it.
 

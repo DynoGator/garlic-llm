@@ -30,6 +30,7 @@ int sceNetConnect(OrbisNetId s, const OrbisNetSockaddr* addr, OrbisNetSocklen_t 
 int sceNetGetsockname(OrbisNetId s, OrbisNetSockaddr* addr, OrbisNetSocklen_t* addrlen);
 int sceNetSend(OrbisNetId s, const void* msg, size_t len, int flags);
 int sceNetRecv(OrbisNetId s, void* buf, size_t len, int flags);
+int sceNetGetsockopt(OrbisNetId s, int level, int optname, void* optval, OrbisNetSocklen_t* optlen);
 uint16_t sceNetHtons(uint16_t host16);
 
 #endif

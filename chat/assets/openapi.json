@@ -4,7 +4,7 @@
     "title": "Garlic LLM API",
     "version": "1.21",
     "summary": "OpenAI-compatible chat API for Garlic LLM, running on a PlayStation 4.",
-    "description": "Garlic LLM runs Qwen3.5 on the PS4's own GPU. This API speaks the OpenAI Chat Completions protocol, so existing OpenAI client libraries work by changing the base URL to http://<console-address>:8080/v1.\n\nThe API is off until it is turned on with L3 on the console's chat screen, which then shows the address.\n\nOne request runs at a time; requests sent meanwhile wait their turn, up to 8 in all (more get 503). While the model answers, the console's screen says so and the conversation that was on it is cleared. Circle on the controller stops the reply: the client gets what was written so far, with finish_reason \"length\". A client that closes its connection ends the reply too.\n\nThe context window is 16384 tokens (GET /v1/models reports it as context_length). The messages, the tools' JSON and the reply share it. Without max_tokens the reply may use the rest of it. A request that does not fit gets 400 with the code context_length_exceeded and the numbers, worded as OpenAI words them.\n\nReasoning follows the console's think mode unless the request chooses: the last message may end with /think or /no_think, or the request may set chat_template_kwargs.enable_thinking. The reasoning comes apart from the answer, in reasoning_content.\n\nTools work as in OpenAI's API: tools and tool_choice in the request, tool_calls in the reply (finish_reason \"tool_calls\"), the results back as messages with role \"tool\". A streamed reply sends its text as it comes and each call whole, after the text. With stream_options.include_usage the stream ends with a chunk of usage before data: [DONE].\n\nThe console keeps what it read of the last conversation, so a request that continues it only reads its new messages.\n\nA request body may be up to 1 MiB with up to 65536 JSON values. Parameters the console does not implement (for example logprobs, logit_bias, presence_penalty) are ignored. Only n = 1 is supported. Every answer allows any origin (CORS), so pages in a browser can call the API.",
+    "description": "Garlic LLM runs Qwen3.5 on the PS4's own GPU. This API speaks the OpenAI Chat Completions protocol, so existing OpenAI client libraries work by changing the base URL to http://<console-address>:8080/v1.\n\nThe API is off until it is turned on with L3 on the console's chat screen, which then shows the address; Settings (OPTIONS) > API and web chat can have it on every time Garlic opens. Opening http://<console-address>:8080/ in a browser on the same network shows a chat page that uses this API.\n\nOne request runs at a time; requests sent meanwhile wait their turn, up to 8 in all (more get 503, with Retry-After: 5). While the model answers, the console's screen says so and the conversation that was on it is cleared. Circle on the controller stops the reply: the client gets what was written so far, with finish_reason \"length\". A client that closes or resets its connection ends the reply too.\n\nThe context window is 16384 tokens (GET /v1/models reports it as context_length). The messages, the tools' JSON and the reply share it. Without max_tokens the reply may use the rest of it. A request that does not fit gets 400 with the code context_length_exceeded and the numbers, worded as OpenAI words them.\n\nReasoning follows the console's think mode unless the request chooses: the last message may end with /think or /no_think, or the request may set chat_template_kwargs.enable_thinking. The reasoning comes apart from the answer, in reasoning_content.\n\nTools work as in OpenAI's API: tools and tool_choice in the request, tool_calls in the reply (finish_reason \"tool_calls\"), the results back as messages with role \"tool\". A streamed reply sends its text as it comes and each call whole, after the text. With stream_options.include_usage the stream ends with a chunk of usage before data: [DONE].\n\nThe console keeps what it read of the last conversation, so a request that continues it only reads its new messages.\n\nA request body may be up to 1 MiB with up to 65536 JSON values. Parameters the console does not implement (for example logprobs, logit_bias, presence_penalty) are ignored. Only n = 1 is supported. Every answer allows any origin (CORS), so pages in a browser can call the API.",
     "license": { "name": "GPL-3.0", "url": "https://github.com/leonardo-alegria/garlic-llm/blob/main/LICENSE" }
   },
   "servers": [
@@ -128,6 +128,46 @@
           "200": { "description": "This document.", "content": { "application/json": { "schema": { "type": "object" } } } }
         }
       }
+    },
+    "/": {
+      "get": {
+        "tags": ["System"],
+        "operationId": "webChat",
+        "summary": "The web chat: a page to chat with Garlic from a browser",
+        "description": "A page that uses this API. With a key it asks for it once; a link that ends in #k=<key> (the console's QR code) gives it.",
+        "security": [],
+        "responses": {
+          "200": { "description": "The page.", "content": { "text/html": { "schema": { "type": "string" } } } }
+        }
+      }
+    },
+    "/garlic/ui": {
+      "get": {
+        "tags": ["System"],
+        "operationId": "webChatSettings",
+        "summary": "What the web chat takes from the console: the colour theme and the language",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "The console's settings for the web chat.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "app": { "type": "string" },
+                    "version": { "type": "string" },
+                    "key": { "type": "boolean", "description": "Requests need the API key." },
+                    "lang": { "type": "string", "description": "The console's interface language, e.g. es, en, zh-Hans." },
+                    "theme": { "type": "string", "description": "The colour theme, e.g. blue, carbon, custom." },
+                    "colors": { "type": "object", "additionalProperties": { "type": "string" }, "description": "The theme's colours as #RRGGBB, by name." }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -135,7 +175,7 @@
       "bearerAuth": {
         "type": "http",
         "scheme": "bearer",
-        "description": "Only when the console has an API key (the file /data/garlic_api_key.txt). Without one, no key is needed."
+        "description": "Only when the console has an API key (Settings > API and web chat makes one; it is kept in /data/garlic_api_key.txt). Without one, no key is needed."
       }
     },
     "responses": {

@@ -24,6 +24,8 @@ Garlic LLM's own code is licensed under the GNU General Public License v3.0 (see
 |---|---|---|
 | [MicroPython](https://micropython.org) 1.26.1 (`chat/py/mp/`) | Damien P. George and contributors | MIT (`chat/py/mp/LICENSE`) |
 | [OpenOrbis PS4 Toolchain](https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain): C library, start-up code and system modules linked into or packaged with the app | The OpenOrbis team | GPLv3 |
+| [QR Code generator library](https://www.nayuki.io/page/qr-code-generator-library) (`third_party/qrcodegen/`): the QR codes in Settings | Project Nayuki | MIT |
+| [sdefl](https://github.com/vurtun/lib) (`third_party/sdefl/`): compresses the log inside the report's QR code | Micha Mettke | MIT or public domain |
 
 ## Data inside the app
 

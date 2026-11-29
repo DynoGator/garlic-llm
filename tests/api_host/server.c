@@ -51,7 +51,7 @@ static int think_on, think_cap = 1024;   // the console's reasoning setting (off
 #define GARLIC_SPEC 1             // (as the 9B app; --no-spec: one token per step)
 static int spec_on = 1;
 static int delay_ms = 10;         // the time of one step of the reply
-static const char* api_key;       // --key: what /data/garlic_api_key.txt holds
+static const char* key_arg;       // --key: what /data/garlic_api_key.txt holds
 static const char* assets = "chat/assets";
 
 void say(const char* fmt, ...) {
@@ -66,10 +66,10 @@ void say(const char* fmt, ...) {
 
 uint8_t* read_all(const char* path, size_t* size) {
     if (strstr(path, "garlic_api_key.txt")) {
-        if (!api_key) return NULL;
-        *size = strlen(api_key);
+        if (!key_arg) return NULL;
+        *size = strlen(key_arg);
         uint8_t* k = malloc(*size + 1);
-        if (k) memcpy(k, api_key, *size + 1);
+        if (k) memcpy(k, key_arg, *size + 1);
         return k;
     }
     char p[512];
@@ -372,7 +372,7 @@ static void brain(int n) {
 
 int main(int argc, char** argv) {
     for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "--key") && i + 1 < argc) api_key = argv[++i];
+        if (!strcmp(argv[i], "--key") && i + 1 < argc) key_arg = argv[++i];
         else if (!strcmp(argv[i], "--delay") && i + 1 < argc) delay_ms = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--assets") && i + 1 < argc) assets = argv[++i];
         else if (!strcmp(argv[i], "--no-spec")) spec_on = 0;

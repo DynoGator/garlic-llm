@@ -310,6 +310,15 @@ NOT_SMALL = {"S_SYSTEM_PROMPT", "S_PY_FIX_MSG", "S_PY_FIX_ASK", "S_CONTEXT_FULL"
              "S_THINK_OFF_TOAST", "S_API_ON", "S_API_OFF", "S_API_FAILED", "S_API_BUSY", "S_VOICE_NO_TTS",
              "S_VOICE_LOADING", "S_PY_INPUT", "S_LISTENING_SHORT", "S_THINKING", "S_MODEL_TITLE",
              "S_MODEL_BAD"} | BIG_STRINGS
+# (1.21) The Settings pages' titles: big as titles, and small too where they are hints or a page's path
+BIG_ALSO = {"S_SETTINGS", "S_OPT_APP", "S_OPT_CHAT", "S_OPT_API", "S_OPT_REPORT", "S_OPT_HELP", "S_PROMPT_ROW",
+            "S_CUSTOM_TITLE", "S_QR_TITLE", "S_REPORT_TITLE"}
+# (1.21) Settings texts only drawn at the body's size (paragraphs, toasts, the controls page, rows' labels)
+NOT_SMALL |= {"S_QR_SCAN", "S_QR_APPS", "S_PROMPT_OFF_NOTE", "S_PROMPT_NEXT", "S_PROMPT_RESTORED", "S_PROMPT_USE",
+              "S_PROMPT_RESET", "S_API_KEY_MADE", "S_API_KEY_SWITCH", "S_API_NEW_KEY", "S_API_QR_ROW", "S_C_BAD_HEX",
+              "S_LANG_NEXT_START", "S_REPORT_HINT", "S_HELP_CROSS", "S_HELP_SQUARE", "S_HELP_CIRCLE", "S_HELP_L1",
+              "S_HELP_R1", "S_HELP_R3", "S_HELP_L2R2", "S_HELP_L3", "S_HELP_UPDOWN", "S_HELP_KB", "S_LOG_NOW",
+              "S_LOG_PREV"}
 
 
 def c_group(text, i):
@@ -378,7 +387,8 @@ def ui_cjk_chars(big):
         if lang not in UI_CJK:
             continue
         role, off = UI_CJK[lang]
-        texts = [v[li] for k, v in table.items() if (k in BIG_STRINGS) == big and (big or k not in NOT_SMALL)]
+        texts = [v[li] for k, v in table.items()
+                 if (k in BIG_STRINGS or k in BIG_ALSO if big else k not in NOT_SMALL)]
         if not big:
             texts += list(titles[li]) + py_names.get(lang, [])
         for cp in sorted({ord(c) for t in texts for c in t if cjk_variant_cp(ord(c))}):

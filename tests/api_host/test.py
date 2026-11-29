@@ -13,6 +13,7 @@ import json
 import os
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -186,6 +187,20 @@ def test_endpoints():
     check("context_length" in spec.get("components", {}).get("schemas", {}).get("Model", {}).get("properties", {}),
           "the description has context_length")
     check(call("GET", "/nothing")[0] == 404, "an unknown path is 404")
+    # (1.21) the web chat at / and its settings at /garlic/ui, both without a key
+    status, headers, raw = call("GET", "/", key=None)
+    check(status == 200 and headers.get("content-type", "").startswith("text/html") and b"<html" in raw.lower(),
+          "/ is the web chat (HTML, no key)")
+    status, _, raw = call("GET", "/garlic/ui", key=None)
+    check(status == 200 and isinstance(json.loads(raw), dict), "/garlic/ui is a JSON object (no key)")
+    check(call("GET", "/favicon.ico", key=None)[0] == 204, "/favicon.ico: nothing (the page has its own icon)")
+    # a browser's spare connection that sends nothing holds the server for 3 s at most
+    idle = socket.create_connection(("127.0.0.1", PORT), timeout=30)
+    time.sleep(0.2)
+    t0 = time.time()
+    h = health()
+    idle.close()
+    check(h.get("status") == "ok" and time.time() - t0 < 4.5, "an idle connection holds the server %.1f s" % (time.time() - t0))
     check(call("GET", "/v1/chat/completions")[0] == 404, "GET on the chat endpoint is 404")
 
 
@@ -491,9 +506,9 @@ def test_queue_full():
     lock = threading.Lock()
 
     def one():
-        s, r = chat({"messages": [{"role": "user", "content": "long 60"}]})
+        s, h, raw = call("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "long 60"}]})
         with lock:
-            results.append((s, r))
+            results.append((s, json.loads(raw), h))
 
     threads = [threading.Thread(target=one) for _ in range(10)]
     for t in threads:
@@ -501,9 +516,10 @@ def test_queue_full():
         time.sleep(0.01)
     for t in threads:
         t.join()
-    busy = [r for s, r in results if s == 503]
-    check(len(busy) >= 1 and all(r["error"]["code"] == "busy" for r in busy), "more than 8 at once: 503 busy")
-    check(sum(1 for s, _ in results if s == 200) >= 8, "8 in line are answered")
+    busy = [(r, h) for s, r, h in results if s == 503]
+    check(len(busy) >= 1 and all(r["error"]["code"] == "busy" for r, _ in busy), "more than 8 at once: 503 busy")
+    check(all(h.get("retry-after") == "5" for _, h in busy), "a 503 says when to try again (Retry-After)")
+    check(sum(1 for s, _, _ in results if s == 200) >= 8, "8 in line are answered")
     check(wait_idle(3) is not None, "idle again after the line")
 
 
@@ -535,6 +551,14 @@ def test_disconnect():
     s.close()
     t = wait_idle(3)
     check(t is not None and t < 1.5, "a client that leaves a whole reply: the reply ends (idle after %s s)" % t)
+    check(chat({"messages": USER_HI})[0] == 200, "and the next request is answered")
+    # (1.21) a client killed in the middle of a whole reply resets the connection instead of closing it
+    s = raw_request({"messages": [{"role": "user", "content": "long 3000"}]})
+    time.sleep(0.5)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))   # (close = RST)
+    s.close()
+    t = wait_idle(3)
+    check(t is not None and t < 1.5, "a client that resets the connection: the reply ends (idle after %s s)" % t)
     check(chat({"messages": USER_HI})[0] == 200, "and the next request is answered")
     # a request that waited in line, whose client left before its turn: not answered at all
     a = raw_request({"messages": [{"role": "user", "content": "long 300"}], "stream": True})

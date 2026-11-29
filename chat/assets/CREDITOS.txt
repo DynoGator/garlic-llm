@@ -18,4 +18,6 @@ Fuentes: Selawik (Microsoft), Noto Sans, Noto Sans Arabic, Noto Sans Symbols / S
          DejaVu Sans: licencia de
          Bitstream Vera y dominio público. Convertidas a mapas de bits. Avisos de copyright y textos de las
          licencias en LICENCIAS_FUENTES.txt.
+Códigos QR: QR Code generator library, Copyright (c) Project Nayuki, licencia MIT.
+Compresión del registro en el informe: sdefl, Copyright (c) 2020-2023 Micha Mettke, licencia MIT.
 Logotipo e icono: dibujados para Garlic LLM (pc/make_brand.py).

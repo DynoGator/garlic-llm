@@ -53,7 +53,10 @@ static int answering;           // the main loop is answering one of them (api_t
 static volatile int console_busy;   // the console itself is using the model (api_console_busy)
 static char model_name[64] = "Garlic";
 static int context_length = 16384;
-static char* key;               // the API key, or NULL
+static OrbisPthreadMutex cfg_mu;   // (1.21) the key and ui_json: set by the main thread, read by the server's
+static int cfg_ready;
+static char key[256];           // the API key, "" = none (api_set_key)
+static char ui_json[1536] = "{}";   // GET /garlic/ui (api_set_ui)
 static OrbisPthread api_th;
 static int ready, have_thread;  // the network library, the mutex and the key are set up (once); the thread exists
 static volatile int on;         // the API is on: connections are served
@@ -79,17 +82,32 @@ int api_send(int fd, const char* p, size_t n) {
     return 0;
 }
 
+// (1.21) A client that closed the connection sends nothing more (0); one that was killed or aborted the request
+// often resets it instead: then the read fails with ECONNRESET / ECONNABORTED (sceNet errors are 0x804101xx, the
+// low byte the errno) and the socket keeps that error pending (SO_ERROR). The idea of checking for a reset came from
+// pull request #32.
+#define API_SO_ERROR 0x1007
+static int reset_errno(int e) { return e == 54 || e == 53 || e == 32; }   // ECONNRESET, ECONNABORTED, EPIPE
+
 int api_client_gone(int fd) {
     char c;   // (MSG_PEEK | MSG_DONTWAIT: 0 means the client closed the connection; nothing is taken from it)
-    return sceNetRecv(fd, &c, 1, 0x02 | 0x80) == 0;
+    int r = sceNetRecv(fd, &c, 1, 0x02 | 0x80);
+    if (r == 0) return 1;
+    if (r < 0 && ((unsigned)r & 0xFFFFFF00u) == 0x80410100u && reset_errno(r & 0xFF)) return 1;
+    int err = 0;
+    OrbisNetSocklen_t len = sizeof(err);
+    return sceNetGetsockopt(fd, API_SOL_SOCKET, API_SO_ERROR, &err, &len) == 0 && reset_errno(err);
 }
 
 static void reply(int fd, int status, const char* reason, const char* ctype, const char* body, size_t n) {
     char head[512];
     int h = snprintf(head, sizeof(head),
-                     "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
+                     "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n%s"
                      "Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
-                     status, reason, ctype, n);
+                     status, reason, ctype, n,
+                     // (1.21) busy: when to try again, for proxies that share requests among several consoles (#30);
+                     // the web chat: always the one in the package
+                     status == 503 ? "Retry-After: 5\r\n" : !strncmp(ctype, "text/html", 9) ? "Cache-Control: no-cache\r\n" : "");
     if (api_send(fd, head, h) == 0) api_send(fd, body, n);
 }
 
@@ -144,11 +162,62 @@ static void reply_health(int fd) {
     sb_free(&s);
 }
 
+// (1.21) The key and the web chat's settings: their lock, and the key from its file. The main thread calls it first
+// (api_key, api_set_key, api_set_ui or api_setup), before the server thread exists.
+static void cfg_init(void) {
+    if (cfg_ready) return;
+    scePthreadMutexInit(&cfg_mu, NULL, "garlic_api_cfg");
+    size_t n = 0;
+    uint8_t* kd = read_all(API_KEY_FILE, &n);
+    if (kd) {
+        while (n && (kd[n - 1] == '\n' || kd[n - 1] == '\r' || kd[n - 1] == ' ')) n--;
+        if (n >= sizeof(key)) n = sizeof(key) - 1;
+        memcpy(key, kd, n);
+        key[n] = 0;
+        free(kd);
+    }
+    cfg_ready = 1;
+}
+
+int api_key(char* out, size_t max) {
+    cfg_init();
+    scePthreadMutexLock(&cfg_mu);
+    snprintf(out, max, "%s", key);
+    scePthreadMutexUnlock(&cfg_mu);
+    return out[0] != 0;
+}
+
+int api_set_key(const char* k) {
+    cfg_init();
+    scePthreadMutexLock(&cfg_mu);
+    snprintf(key, sizeof(key), "%s", k ? k : "");
+    scePthreadMutexUnlock(&cfg_mu);
+    if (!k || !k[0]) {
+        unlink(API_KEY_FILE);
+        say("api: no key");
+        return 0;
+    }
+    FILE* f = fopen(API_KEY_FILE, "wb");
+    int ok = f && fwrite(k, 1, strlen(k), f) == strlen(k);
+    if (f) fclose(f);
+    say("api: key set%s", ok ? "" : ", but it could not be saved for the next start");
+    return ok ? 0 : -1;
+}
+
+void api_set_ui(const char* json) {
+    cfg_init();
+    scePthreadMutexLock(&cfg_mu);
+    snprintf(ui_json, sizeof(ui_json), "%s", json);
+    scePthreadMutexUnlock(&cfg_mu);
+}
+
 // the header value of Authorization must be "Bearer <key>"
 static int authorized(const HttpRequest* r) {
-    if (!key) return 1;
+    scePthreadMutexLock(&cfg_mu);
     size_t k = strlen(key);
-    return strncmp(r->auth, "Bearer ", 7) == 0 && strlen(r->auth + 7) == k && !memcmp(r->auth + 7, key, k);
+    int ok = !k || (strncmp(r->auth, "Bearer ", 7) == 0 && strlen(r->auth + 7) == k && !memcmp(r->auth + 7, key, k));
+    scePthreadMutexUnlock(&cfg_mu);
+    return ok;
 }
 
 // Reads one request. Returns 1 when it is whole (its body points into *buf_out, to free once the reply is written),
@@ -172,6 +241,12 @@ static int read_request(int fd, char** buf_out, size_t* len_out, HttpRequest* re
         }
         int n = sceNetRecv(fd, buf + len, cap - len, 0);
         if (n <= 0) break;
+        if (!len) {   // (1.21) it sends: the rest of the request may take its time (see handle)
+            struct {
+                long sec, usec;
+            } tmo = {20, 0};
+            sceNetSetsockopt(fd, API_SOL_SOCKET, API_SO_RCVTIMEO, &tmo, sizeof(tmo));
+        }
         len += (size_t)n;
         r = api_http_parse(buf, len, req);
         if (r != 0) break;
@@ -247,8 +322,10 @@ static int serve_chat(int fd, HttpRequest* req) {
 static int handle(int fd) {
     struct {
         long sec, usec;
-    } tmo = {20, 0};
-    sceNetSetsockopt(fd, API_SOL_SOCKET, API_SO_RCVTIMEO, &tmo, sizeof(tmo));
+    } tmo = {20, 0}, first = {3, 0};
+    // (1.21) A browser opens spare connections that send nothing; one thread answers the connections in turn, so
+    // such a connection is given up after 3 s without a byte (read_request then allows 20 s for the rest)
+    sceNetSetsockopt(fd, API_SOL_SOCKET, API_SO_RCVTIMEO, &first, sizeof(first));
     sceNetSetsockopt(fd, API_SOL_SOCKET, API_SO_SNDTIMEO, &tmo, sizeof(tmo));
     int one = 1;   // (accepted sockets inherit it from the listening one; set again in case they do not)
     sceNetSetsockopt(fd, API_SOL_SOCKET, API_SO_NOSIGPIPE, &one, sizeof(one));
@@ -280,12 +357,27 @@ static int handle(int fd) {
         api_send(fd, h, strlen(h));
     } else if (!strcmp(req.method, "GET") && !strcmp(req.path, "/health")) {   // (no key needed, as documented)
         reply_health(fd);
-    } else if (!strcmp(req.method, "GET") && (!strcmp(req.path, "/openapi.json") || !strcmp(req.path, "/"))) {
+    } else if (!strcmp(req.method, "GET") && !strcmp(req.path, "/openapi.json")) {
         size_t n = 0;   // (no key needed either: the description is the same on every console)
         uint8_t* spec = read_all(API_ASSETS "/openapi.json", &n);
         if (spec) reply(fd, 200, "OK", "application/json", (const char*)spec, n);
         else reply_json_error(fd, 404, "Not Found", "The API description is missing.", "invalid_request_error", NULL);
         free(spec);
+    } else if (!strcmp(req.method, "GET") && (!strcmp(req.path, "/") || !strcmp(req.path, "/index.html"))) {
+        size_t n = 0;   // (1.21) the web chat: a page that talks to this API (its key, when there is one, it asks for)
+        uint8_t* page = read_all(API_ASSETS "/chat.html", &n);
+        if (page) reply(fd, 200, "OK", "text/html; charset=utf-8", (const char*)page, n);
+        else reply_json_error(fd, 404, "Not Found", "The web chat is missing.", "invalid_request_error", NULL);
+        free(page);
+    } else if (!strcmp(req.method, "GET") && !strcmp(req.path, "/favicon.ico")) {   // (the web chat has its own)
+        const char* h = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        api_send(fd, h, strlen(h));
+    } else if (!strcmp(req.method, "GET") && !strcmp(req.path, "/garlic/ui")) {
+        static char js[sizeof(ui_json)];   // (1.21) the web chat's colours and language (no key: nothing private)
+        scePthreadMutexLock(&cfg_mu);
+        snprintf(js, sizeof(js), "%s", ui_json);
+        scePthreadMutexUnlock(&cfg_mu);
+        reply(fd, 200, "OK", "application/json", js, strlen(js));
     } else if (!authorized(&req)) {
         say("api: request refused: %s API key (%s %s)", req.auth[0] ? "wrong" : "no", req.method, req.path);
         reply_json_error(fd, 401, "Unauthorized", "Missing or wrong API key.", "invalid_request_error",
@@ -379,19 +471,7 @@ static int api_setup(void) {
     }
     no_sigpipe();
     scePthreadMutexInit(&api_mu, NULL, "garlic_api");
-    size_t n = 0;
-    uint8_t* kd = read_all(API_KEY_FILE, &n);
-    if (kd) {
-        while (n && (kd[n - 1] == '\n' || kd[n - 1] == '\r' || kd[n - 1] == ' ')) n--;
-        if (n) {
-            key = malloc(n + 1);
-            if (key) {
-                memcpy(key, kd, n);
-                key[n] = 0;
-            }
-        }
-        free(kd);
-    }
+    cfg_init();
     ready = 1;
     return 0;
 }
@@ -483,6 +563,6 @@ int api_enable(int want) {
         have_thread = 1;
     }
     find_address();
-    say("api: OpenAI-compatible API on %s%s", address, key ? " (API key required)" : "");
+    say("api: OpenAI-compatible API on %s%s", address, key[0] ? " (API key required)" : "");
     return 0;
 }

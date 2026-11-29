@@ -3,8 +3,9 @@
 // everything that draws is in ui.c.
 //
 // Chat: Cross = keyboard, hold Square = talk, Circle = stop the answer, Triangle = new conversation,
-// L2 / R2 = temperature, Up / Down = scroll, OPTIONS = system keyboard (e.g. a USB keyboard), R3 / touch pad =
-// think before answering on / off, L3 = the OpenAI-compatible API on / off (api.h).
+// L2 / R2 = temperature, Up / Down = scroll, OPTIONS = Settings (settings.inc; the system keyboard, e.g. for a USB
+// keyboard, is OPTIONS inside the keyboard), R3 / touch pad = think before answering on / off, L3 = the
+// OpenAI-compatible API on / off (api.h).
 // The model weights live in /data (see model.idx), or other weights for the same model in a folder of the models
 // folder (models.h, chosen at start); GPU code, tokenizer and fonts are in the package's assets.
 
@@ -33,6 +34,7 @@
 #include "models.h"
 #include "tokenizer.h"
 #include "pyrun.h"
+#include "report.h"
 #include "ui.h"
 
 #define ASSETS "/app0/assets"
@@ -334,6 +336,11 @@ static int hist_n, hist_done;
 // tokens of it, 0 = none. Anything else that runs the model or uses that memory sets it to 0.
 static int api_snap_n;
 static void start_turn(const char* user_text);
+// (1.21) Settings (settings.inc) the conversation uses: the instructions (0 Garlic's, 1 one's own, 2 none), how
+// long it may think (THINK_CAPS), the console's language, and whether the keyboard is set up for the interface's
+static int set_prompt, set_think = 1, sys_lang = 1, kb_ready;
+static char own_prompt[2048];
+static const int THINK_CAPS[3] = {512, 1024, 4096};
 
 static void toast(StrId id) {
     toast_text = tr(id);
@@ -527,6 +534,7 @@ static int encode_into(uint32_t* ids, int n, int max, const char* text) { return
 // copy the reasoning stays in the conversation.
 
 static void think_config(void) {
+    think_cap = THINK_CAPS[set_think];   // (Settings > Conversation; the test file below goes over it)
     size_t sz;
     char* f = (char*)read_all("/data/garlic_think.txt", &sz);
     if (f && sz) {
@@ -670,18 +678,21 @@ static void hist_ahead(int tokens) {
 
 // The system prompt goes through the model ahead of time while nothing else runs (a new conversation then starts
 // with pos = its length): a few tokens per call, so the screen keeps moving. sys_pre counts the tokens done.
-static uint32_t sys_ids[1024];
+static uint32_t sys_ids[2560];   // (one's own instructions are up to 2 KB)
 static int sys_n, sys_pre;
 
 #define SYSTEM_PROMPT_TEXT tr(S_SYSTEM_PROMPT)
 #define PY_FIX_MSG_TEXT tr(S_PY_FIX_MSG)
 #define PY_FIX_ASK_TEXT tr(S_PY_FIX_ASK)
 
+// The instructions (Settings > Conversation): Garlic's in the interface's language, one's own, or none (0 tokens)
 static int system_ids(uint32_t* ids, int max) {
+    const char* text = set_prompt == 1 ? own_prompt : set_prompt == 2 ? "" : SYSTEM_PROMPT_TEXT;
+    if (!text[0]) return 0;
     int n = 0;
     ids[n++] = IM_START;
     n = encode_into(ids, n, max, "system\n");
-    n = encode_into(ids, n, max, SYSTEM_PROMPT_TEXT);
+    n = encode_into(ids, n, max - 8, text);
     ids[n++] = IM_END;
     n = encode_into(ids, n, max, "\n");
     return n;
@@ -693,7 +704,8 @@ static void system_ahead(int tokens) {
         return;
     }
     if (sys_pre == 0) {
-        sys_n = system_ids(sys_ids, 1024);
+        sys_n = system_ids(sys_ids, 2560);
+        if (!sys_n) return;   // (no instructions: nothing to read ahead)
         engine_reset(&eng);
         api_snap_n = 0;
     }
@@ -1247,8 +1259,7 @@ static void draw_kb_under(void) { draw_keyboard(&kb, kb_text, now()); }
 static int ask_user(char* out, int max);
 
 static int keyboard_ex(char* out, int max, int keep, int over_current) {
-    static int ready;
-    if (!ready) kb_init(&kb, kb_layout_for(ui_lang)), ready = 1;   // the console's language first
+    if (!kb_ready) kb_init(&kb, kb_layout_for(ui_lang)), kb_ready = 1;   // the interface's language first
     if (!keep) out[0] = 0;
     kb_text = out;
     if (!over_current) {
@@ -1810,11 +1821,12 @@ static void boot_report(void) {
 
 
 // ---- the OpenAI-compatible API on the chat screen (api.c serves it, api_run.inc answers its requests) -------------
-// Off until L3 turns it on, and off again; API_FILE keeps the choice for the next start. While it is on the header
-// shows where it listens. While the model answers a request the conversation gives way to a note, the header shows
-// the speed and Circle stops the reply, as in the chat; with the stick pushed (scrolling) L3 does nothing.
+// Off until L3 turns it on, and off again (for this session). (1.21) Whether it is on when the app opens is a setting
+// of its own, Settings > API and web chat, kept in API_FILE. While it is on the header shows where it listens. While
+// the model answers a request the conversation gives way to a note, the header shows the speed and Circle stops the
+// reply, as in the chat; with the stick pushed (scrolling) L3 does nothing.
 
-#define API_FILE "/data/garlic_api.txt"   // "1": the API is on when the app starts
+#define API_FILE "/data/garlic_api.txt"   // "1": the API is on when the app starts (Settings; until 1.20, L3 wrote it)
 // L3 is a click of the stick that also scrolls: it counts only while the stick and the D-pad are at rest
 #define PAD_DIRS (ORBIS_PAD_BUTTON_UP | ORBIS_PAD_BUTTON_DOWN | ORBIS_PAD_BUTTON_LEFT | ORBIS_PAD_BUTTON_RIGHT)
 
@@ -1838,8 +1850,6 @@ static void api_toggle(void) {
     int on = !api_enabled();
     int failed = api_enable(on) != 0;
     api_label();
-    int f = open(API_FILE, O_WRONLY | O_CREAT | O_TRUNC, 0666);
-    if (f >= 0) write(f, api_enabled() ? "1" : "0", 1), close(f);
     if (failed) snprintf(text, sizeof(text), "%s", tr(S_API_FAILED));
     else if (!on) snprintf(text, sizeof(text), "%s", tr(S_API_OFF));
     else if (api_address()[0] == ':') snprintf(text, sizeof(text), "%s", tr(S_API_ON));   // (no address to show)
@@ -2045,6 +2055,8 @@ static void model_choose(void) {
 // microphone, Python, the voice). So malloc ran unlocked whenever two of them allocated at the same moment, which
 // breaks the heap. __lock checks threads_minus_1, the 4th int of __libc in this C library, and is a plain spin lock
 // (no futex), so turning it on before any thread starts is safe.
+#include "settings.inc"   // (1.21) OPTIONS: Settings
+
 extern struct { int can_do_threads, threaded, secure; volatile int threads_minus_1; } __libc;
 
 int main(void) {
@@ -2060,7 +2072,8 @@ int main(void) {
     g_pad = scePadOpen(user_id, 0, 0, NULL);
     int lang = 1;
     sceSystemServiceParamGetInt(ORBIS_SYSTEM_SERVICE_PARAM_ID_LANG, &lang);
-    ui_lang = lang_from_system(lang);
+    sys_lang = lang;
+    settings_load();   // (the interface's language: the one chosen in Settings, else the console's)
     say("user %d, pad %d, system language %d -> ui %d", user_id, g_pad, lang, ui_lang);
     int vr = video_init();
     if (vr) {
@@ -2071,6 +2084,7 @@ int main(void) {
         say("ui assets missing: %s", ui_error);
         for (;;) sceKernelUsleep(1000000);
     }
+    theme_set(set_theme);                 // (the loading screen already in the theme; the web chat's colours)
     sceSystemServiceHideSplashScreen();   // the system shows pic1.png until the app says it is drawing
     say("video and fonts ready");
     model_choose();   // (only if the models folder has another model for it)
@@ -2091,7 +2105,8 @@ int main(void) {
         say("T3 not loaded: %s", eng.error);
     }
     loading((void*)tr(S_LOADING_VOICE), 0.99f, NULL);
-    asr_start(lang);
+    asr_started = asr_lang_code();   // (Settings > App: the dictation's language, applied at start)
+    asr_start(asr_started);
     size_t flex0 = 0;   // system memory left (the 9B's dictation weights live there; Python borrows them)
     ((int32_t(*)(size_t*))sceKernelAvailableFlexibleMemorySize)(&flex0);
     say("GPU memory used: %u of %u MiB; system RAM free: %u MiB", (unsigned)(eng.next >> 20),
@@ -2127,11 +2142,14 @@ int main(void) {
         if (generating) {
             if (pressed & ORBIS_PAD_BUTTON_CIRCLE) finish_turn(0);
             else generate_one();
-        } else if (pressed & (ORBIS_PAD_BUTTON_CROSS | ORBIS_PAD_BUTTON_OPTIONS)) {
-            static char text[2048];
-            int cross = (pressed & ORBIS_PAD_BUTTON_CROSS) != 0;
+        } else if (pressed & ORBIS_PAD_BUTTON_OPTIONS) {   // (1.21) Settings
             api_console_busy(1);
-            if (cross ? keyboard(text, 1500, 0) : ask_user(text, sizeof(text))) {
+            settings_run();
+            prev = read_buttons();
+        } else if (pressed & ORBIS_PAD_BUTTON_CROSS) {
+            static char text[2048];
+            api_console_busy(1);
+            if (keyboard(text, 1500, 0)) {
                 say("user wrote %d bytes", (int)strlen(text));
                 start_turn(text);
             }

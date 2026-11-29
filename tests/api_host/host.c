@@ -127,7 +127,19 @@ int sceNetRecv(OrbisNetId s, void* buf, size_t len, int flags) {
         if (select(0, &r, NULL, NULL, &zero) != 1) return -1;
     }
     int n = recv((SOCKET)s, (char*)buf, len > 1 << 30 ? 1 << 30 : (int)len, (flags & BSD_MSG_PEEK) ? MSG_PEEK : 0);
-    return n == SOCKET_ERROR ? -1 : n;
+    if (n != SOCKET_ERROR) return n;
+    int e = WSAGetLastError();   // (as the console's library: 0x804101xx with the BSD errno in the low byte)
+    return e == WSAECONNRESET ? (int)0x80410136u : e == WSAECONNABORTED ? (int)0x80410135u : -1;
+}
+
+// SO_ERROR (0x1007) only: the socket's pending error as a BSD errno (54 ECONNRESET, 53 ECONNABORTED)
+int sceNetGetsockopt(OrbisNetId s, int level, int optname, void* optval, OrbisNetSocklen_t* optlen) {
+    if (level != 0xffff || optname != 0x1007 || *optlen < (OrbisNetSocklen_t)sizeof(int)) return -1;
+    int e = 0, n = sizeof(e);
+    if (getsockopt((SOCKET)s, SOL_SOCKET, SO_ERROR, (char*)&e, &n)) return -1;
+    *(int*)optval = e == WSAECONNRESET ? 54 : e == WSAECONNABORTED ? 53 : e;
+    *optlen = sizeof(int);
+    return 0;
 }
 
 uint16_t sceNetHtons(uint16_t host16) { return htons(host16); }

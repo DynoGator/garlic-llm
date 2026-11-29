@@ -44,4 +44,13 @@ const char* api_model(void);
 // prompts by it.
 void api_set_context(int tokens);
 
+// (1.21) The API key (Settings > API): requests then need "Authorization: Bearer <key>". api_key copies it into out
+// and returns 1, or 0 when there is none (out ""). api_set_key sets it (NULL or "": none) and keeps it in
+// /data/garlic_api_key.txt for the next start; it applies to the next request. Main thread.
+int api_key(char* out, size_t max);
+int api_set_key(const char* key);
+// (1.21) What GET /garlic/ui answers (a JSON object: the theme's colours and the language, for the web chat that GET /
+// serves); main.c sets it again when the theme or the language changes.
+void api_set_ui(const char* json);
+
 #endif

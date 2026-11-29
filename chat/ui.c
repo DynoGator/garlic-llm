@@ -79,6 +79,119 @@ int lang_rtl(int lang) { return lang == LANG_AR; }
 static int clip_x0, clip_y0, clip_x1 = SCREEN_W, clip_y1 = SCREEN_H;
 static int text_alpha = 255;   // multiplies text and shapes drawn by the fading toast
 
+// ---- (1.21) colour themes, the same as Garlic Imagine's ------------------------------------------------------------
+// The interface is drawn in blues; a theme turns them into its own colour where they are drawn (tc() in the shapes and
+// the text). In YIQ the blue family's hue is turned by the theme's angle and its chroma scaled: Y, the brightness,
+// stays, so the contrast stays too. Only that family moves (YIQ hue about 128-212 degrees, fully 145-195): the greens,
+// reds, yellows and pinks of states, stars and the buttons' symbols keep theirs, and the Cross symbol (a blue) is
+// drawn with the theme held off (th_skip).
+// A dark theme also takes the family's dark tones (backgrounds, panels, lines) towards black and grey:
+// their brightness down by up to 45 % and their colour gone, the brighter ones (accents, texts) as they were.
+static int th_on, th_skip, th_dark, th_carbon;   // (th_carbon: Carbon's woven background, make_background)
+static int th_pure;   // the accents a pure red (Carbon and Red: exactly red, not orange or pink)
+static float th_angle, th_sat = 1;      // radians; chroma factor
+static float th_m[9];                   // the same turn as an RGB matrix, for the background (all of it in the family)
+static uint32_t th_key[256], th_val[256];
+static uint8_t th_used[256];
+
+static void to_yiq(float r, float g, float b, float* y, float* i, float* q) {
+    *y = 0.299f * r + 0.587f * g + 0.114f * b;
+    *i = 0.596f * r - 0.274f * g - 0.322f * b;
+    *q = 0.211f * r - 0.523f * g + 0.312f * b;
+}
+static void from_yiq(float y, float i, float q, float* r, float* g, float* b) {
+    *r = y + 0.956f * i + 0.621f * q;
+    *g = y - 0.272f * i - 0.647f * q;
+    *b = y - 1.106f * i + 1.703f * q;
+}
+static uint32_t pack_rgb(float r, float g, float b) {
+    int R = (int)(r + 0.5f), G = (int)(g + 0.5f), B = (int)(b + 0.5f);
+    R = R < 0 ? 0 : R > 255 ? 255 : R, G = G < 0 ? 0 : G > 255 ? 255 : G, B = B < 0 ? 0 : B > 255 ? 255 : B;
+    return (uint32_t)R << 16 | (uint32_t)G << 8 | (uint32_t)B;
+}
+
+static uint32_t tc_calc(uint32_t c) {
+    float y, i, q;
+    to_yiq((float)(c >> 16 & 255), (float)(c >> 8 & 255), (float)(c & 255), &y, &i, &q);
+    float chroma = sqrtf(i * i + q * q);
+    if (chroma < 0.5f) return c;
+    float h = atan2f(q, i) * 57.29578f, d = fabsf(h - 170.0f);
+    if (d > 180) d = 360 - d;
+    float w = d <= 25 ? 1.0f : d >= 42 ? 0.0f : (42 - d) / 17.0f;
+    if (w <= 0) return c;
+    w = w * w * (3 - 2 * w);
+    float a = th_angle * w, k = 1 + (th_sat - 1) * w, ca = cosf(a), sa = sinf(a);
+    if (th_dark) {   // the dark tones (brightness under 35, fading out by 85; Carbon: 25 to 55, so its lines stay red):
+                     // darker and without colour
+        float lo = th_carbon ? 25.0f : 35.0f, t = (y - lo) / (th_carbon ? 30.0f : 50.0f);
+        t = t < 0 ? 0 : t > 1 ? 1 : t;
+        float d = w * (1 - t * t * (3 - 2 * t));
+        y *= 1 - 0.45f * d, k *= 1 - d;
+    }
+    float i2 = k * (i * ca - q * sa), q2 = k * (i * sa + q * ca), r, g, b;
+    for (int t = 0; t < 8; t++) {   // out of the screen's colours: less chroma at the same brightness
+        from_yiq(y, i2, q2, &r, &g, &b);
+        if (r > -1 && g > -1 && b > -1 && r < 256 && g < 256 && b < 256) break;
+        i2 *= 0.85f, q2 *= 0.85f;
+    }
+    if (th_pure) {   // the accents (the strongest colours of the family) become a pure red, brighter than their
+                     // brightness alone allows; the near-white texts are not touched
+        float s = (chroma - 45.0f) / 30.0f;
+        s = s < 0 ? 0 : s > 1 ? 1 : s;
+        s = w * s * s * (3 - 2 * s);
+        float pr = y * 2.3f > 255 ? 255 : y * 2.3f, pg = y * 0.16f;
+        r += (pr - r) * s, g += (pg - g) * s, b += (pg - b) * s;
+    }
+    return pack_rgb(r, g, b);
+}
+
+static inline uint32_t tc(uint32_t c) {
+    if (!th_on || th_skip) return c;
+    c &= 0xFFFFFF;
+    uint32_t h = (c * 2654435761u) >> 24;
+    if (th_used[h] && th_key[h] == c) return th_val[h];
+    th_used[h] = 1, th_key[h] = c, th_val[h] = tc_calc(c);
+    return th_val[h];
+}
+
+static void make_background(void);
+static int kb_cache_sig;
+// accent: what C_ACCENT becomes (-1: the blues as they are; any 0xRRGGBB, black and greys too); sat: its chroma
+// times this (1: as it is, 0: grey); dark, flags: 1 the dark theme (th_dark), 2 Carbon (dark, its weave and pure red
+// accents), 4 pure red accents alone (th_pure, the Red theme)
+void ui_theme_ex(int32_t accent, float sat, int dark) {
+    uint32_t a = accent >= 0 ? (uint32_t)accent & 0xFFFFFF : C_ACCENT;
+    sat = sat < 0 ? 0 : sat > 1 ? 1 : sat;
+    th_on = a != C_ACCENT || sat != 1 || dark;
+    th_dark = (dark & 3) != 0;
+    th_carbon = (dark & 2) != 0;
+    th_pure = (dark & 6) != 0;
+    th_angle = 0, th_sat = 1;
+    if (th_on) {
+        float y0, i0, q0, y1, i1, q1;
+        to_yiq((float)(C_ACCENT >> 16 & 255), (float)(C_ACCENT >> 8 & 255), (float)(C_ACCENT & 255), &y0, &i0, &q0);
+        to_yiq((float)(a >> 16 & 255), (float)(a >> 8 & 255), (float)(a & 255), &y1, &i1, &q1);
+        float c1 = sqrtf(i1 * i1 + q1 * q1);
+        th_angle = c1 > 0.5f ? atan2f(q1, i1) - atan2f(q0, i0) : 0;
+        float s = c1 / sqrtf(i0 * i0 + q0 * q0);   // (the presets are all 0.6 or more; a colour of one's own may be grey)
+        th_sat = (s > 1.3f ? 1.3f : s) * sat;
+    }
+    // the matrix: RGB -> YIQ, turn and scale I and Q, back
+    static const float F[9] = {0.299f, 0.587f, 0.114f, 0.596f, -0.274f, -0.322f, 0.211f, -0.523f, 0.312f};
+    static const float B[9] = {1, 0.956f, 0.621f, 1, -0.272f, -0.647f, 1, -1.106f, 1.703f};
+    float ca = cosf(th_angle) * th_sat, sa = sinf(th_angle) * th_sat;
+    float R[9] = {1, 0, 0, 0, ca, -sa, 0, sa, ca}, T[9];
+    for (int r = 0; r < 3; r++)
+        for (int c = 0; c < 3; c++) T[r * 3 + c] = R[r * 3] * F[c] + R[r * 3 + 1] * F[3 + c] + R[r * 3 + 2] * F[6 + c];
+    for (int r = 0; r < 3; r++)
+        for (int c = 0; c < 3; c++) th_m[r * 3 + c] = B[r * 3] * T[c] + B[r * 3 + 1] * T[3 + c] + B[r * 3 + 2] * T[6 + c];
+    memset(th_used, 0, sizeof(th_used));
+    kb_cache_sig = -1;   // the keyboard's cached picture has the old colours
+    make_background();
+}
+// accent: what C_ACCENT becomes (0 or C_ACCENT: the blues as they are); grey: almost no colour, the accent's hue
+void ui_theme(uint32_t accent, int grey) { ui_theme_ex(accent ? (int32_t)(accent & 0xFFFFFF) : -1, grey ? 0.10f : 1, 0); }
+
 static void set_clip(int x0, int y0, int x1, int y1) {
     clip_x0 = x0 < 0 ? 0 : x0, clip_y0 = y0 < 0 ? 0 : y0;
     clip_x1 = x1 > SCREEN_W ? SCREEN_W : x1, clip_y1 = y1 > SCREEN_H ? SCREEN_H : y1;
@@ -98,6 +211,7 @@ static inline void blend(uint32_t* d, uint32_t rgb, uint32_t a) {
 }
 
 static void fill_a(int x, int y, int w, int h, uint32_t rgb, int alpha) {
+    rgb = tc(rgb);
     int x0 = x < clip_x0 ? clip_x0 : x, y0 = y < clip_y0 ? clip_y0 : y;
     int x1 = x + w > clip_x1 ? clip_x1 : x + w, y1 = y + h > clip_y1 ? clip_y1 : y + h;
     alpha = alpha * text_alpha / 255;
@@ -127,6 +241,7 @@ static inline float rbox_sd(float px, float py, float cx, float cy, float hw, fl
 static void rrect4(int x, int y, int w, int h, const int rad[4], int thick, uint32_t rgb, int alpha) {
     if (w <= 0 || h <= 0) return;
     alpha = alpha * text_alpha / 255;
+    rgb = tc(rgb);
     float cx = x + w * 0.5f, cy = y + h * 0.5f, hw = w * 0.5f, hh = h * 0.5f;
     int rmax = rad[0];
     for (int k = 1; k < 4; k++)
@@ -176,6 +291,7 @@ static void rrect_line(int x, int y, int w, int h, int r, int thick, uint32_t rg
 // result is the same as computing every pixel (this keeps the voice screen's big halo discs cheap to draw).
 static void circle(float cx, float cy, float r, float thick, uint32_t rgb, int alpha) {
     alpha = alpha * text_alpha / 255;
+    rgb = tc(rgb);
     int x0 = (int)floorf(cx - r - 1), x1 = (int)ceilf(cx + r + 1), y0 = (int)floorf(cy - r - 1), y1 = (int)ceilf(cy + r + 1);
     if (x0 < clip_x0) x0 = clip_x0;
     if (y0 < clip_y0) y0 = clip_y0;
@@ -217,6 +333,7 @@ static void circle(float cx, float cy, float r, float thick, uint32_t rgb, int a
 // Line with round ends, width wd.
 static void line(float x0, float y0, float x1, float y1, float wd, uint32_t rgb, int alpha) {
     alpha = alpha * text_alpha / 255;
+    rgb = tc(rgb);
     float r = wd * 0.5f;
     int bx0 = (int)floorf(fminf(x0, x1) - r - 1), bx1 = (int)ceilf(fmaxf(x0, x1) + r + 1);
     int by0 = (int)floorf(fminf(y0, y1) - r - 1), by1 = (int)ceilf(fmaxf(y0, y1) + r + 1);
@@ -272,8 +389,34 @@ uint32_t* ui_screen_buf(void) {
     return malloc(SCREEN_W * SCREEN_H * 4);
 }
 
+// The header and footer bars are the picture under them darkened: x * 5 / 9 + bar_off (in the blues, a touch of
+// blue; with a theme, that touch turned too). plain_background undoes it.
+static int bar_off[3] = {1, 3, 8};
+
+static void bars_and_line(void) {
+    uint32_t lc = tc(C_LINE);
+    uint32_t o = tc(0x103080);   // (1, 3, 8) x 16, turned
+    bar_off[0] = (int)((o >> 16 & 255) + 8) / 16, bar_off[1] = (int)((o >> 8 & 255) + 8) / 16, bar_off[2] = (int)((o & 255) + 8) / 16;
+    if (!th_on) bar_off[0] = 1, bar_off[1] = 3, bar_off[2] = 8;
+    for (int y = 0; y < SCREEN_H; y++) {
+        if (y >= HEADER_H && y < SCREEN_H - FOOTER_H) continue;
+        uint32_t* row = bg + y * SCREEN_W;
+        if (y == HEADER_H - 1 || y == SCREEN_H - FOOTER_H) {
+            for (int x = 0; x < SCREEN_W; x++) row[x] = 0x80000000 | lc;
+            continue;
+        }
+        for (int x = 0; x < SCREEN_W; x++) {
+            uint32_t v = row[x];
+            int r = (int)(v >> 16 & 255) * 5 / 9 + bar_off[0], g = (int)(v >> 8 & 255) * 5 / 9 + bar_off[1], b = (int)(v & 255) * 5 / 9 + bar_off[2];
+            r = r > 255 ? 255 : r, g = g > 255 ? 255 : g, b = b > 255 ? 255 : b;
+            row[x] = 0x80000000u | (uint32_t)r << 16 | (uint32_t)g << 8 | (uint32_t)b;
+        }
+    }
+}
+
 static void make_background(void) {
-    bg = ui_screen_buf();
+    if (!bg) bg = ui_screen_buf();
+    if (!bg) return;
     uint32_t seed = 1;
     for (int y = 0; y < SCREEN_H; y++) {
         float t = (float)y / (SCREEN_H - 1);
@@ -286,15 +429,32 @@ static void make_background(void) {
             g = g > 0 ? g * g * 0.55f : 0;
             seed = seed * 1664525u + 1013904223u;
             float dither = ((seed >> 24) / 255.0f - 0.5f) * 1.2f;   // breaks up banding in the gradient
-            int r = (int)(base[0] + g * 6 + dither), gr = (int)(base[1] + g * 34 + dither), b = (int)(base[2] + g * 80 + dither);
-            r = r < 0 ? 0 : r > 255 ? 255 : r, gr = gr < 0 ? 0 : gr > 255 ? 255 : gr, b = b < 0 ? 0 : b > 255 ? 255 : b;
-            if (y < HEADER_H || y >= SCREEN_H - FOOTER_H) {   // header and footer bars: darker
-                r = r * 5 / 9 + 1, gr = gr * 5 / 9 + 3, b = b * 5 / 9 + 8;
-                if (y == HEADER_H - 1 || y == SCREEN_H - FOOTER_H) r = C_LINE >> 16, gr = C_LINE >> 8 & 255, b = C_LINE & 255;
+            float fr = base[0] + g * 6 + dither, fg = base[1] + g * 34 + dither, fb = base[2] + g * 80 + dither;
+            if (th_carbon) {   // Carbon: a weave of 8-pixel cells, each lit across or along it in turn, under broad
+                               // diagonal bands of sheen, brighter in the middle, with a red glow from the top
+                static const float WEAVE[8] = {0.12f, 0.50f, 0.82f, 1.0f, 1.0f, 0.82f, 0.50f, 0.12f};
+                static float sheen[SCREEN_W + SCREEN_H];
+                static int sheen_ok;
+                if (!sheen_ok) {
+                    for (int k = 0; k < SCREEN_W + SCREEN_H; k++) sheen[k] = 0.72f + 0.42f * (0.5f + 0.5f * sinf(k * 0.0052f));
+                    sheen_ok = 1;
+                }
+                int across = (x / 8 + y / 8) & 1;
+                float v = (7 + 36 * WEAVE[across ? x % 8 : y % 8]) * sheen[x - y + SCREEN_H - 1] * (0.78f + 0.6f * g) + dither * 0.5f;
+                fr = v + g * 95, fg = v + g * 2, fb = v + g * 4;
+            } else if (th_dark) {   // the dark theme: the gradient's brightness at a fifth, no colour
+                float yy = (0.299f * fr + 0.587f * fg + 0.114f * fb) * 0.22f + dither * 0.5f;
+                fr = fg = fb = yy;
+            } else if (th_on) {   // the theme's turn (the whole gradient is in the blue family: the matrix is enough)
+                float r2 = th_m[0] * fr + th_m[1] * fg + th_m[2] * fb, g2 = th_m[3] * fr + th_m[4] * fg + th_m[5] * fb;
+                fb = th_m[6] * fr + th_m[7] * fg + th_m[8] * fb, fr = r2, fg = g2;
             }
+            int r = (int)fr, gr = (int)fg, b = (int)fb;
+            r = r < 0 ? 0 : r > 255 ? 255 : r, gr = gr < 0 ? 0 : gr > 255 ? 255 : gr, b = b < 0 ? 0 : b > 255 ? 255 : b;
             bg[y * SCREEN_W + x] = 0x80000000 | r << 16 | gr << 8 | b;
         }
     }
+    bars_and_line();   // header and footer bars: darker
 }
 
 static void draw_background(void) { memcpy(back, bg, SCREEN_W * SCREEN_H * 4); }
@@ -310,8 +470,8 @@ static void plain_background(void) {
         uint32_t* row = back + y * SCREEN_W;
         for (int x = 0; x < SCREEN_W; x++) {
             uint32_t v = row[x];
-            int r = ((int)(v >> 16 & 255) - 1) * 9 / 5, g = ((int)(v >> 8 & 255) - 3) * 9 / 5,
-                b = ((int)(v & 255) - 8) * 9 / 5;
+            int r = ((int)(v >> 16 & 255) - bar_off[0]) * 9 / 5, g = ((int)(v >> 8 & 255) - bar_off[1]) * 9 / 5,
+                b = ((int)(v & 255) - bar_off[2]) * 9 / 5;
             r = r < 0 ? 0 : r > 255 ? 255 : r, g = g < 0 ? 0 : g > 255 ? 255 : g, b = b < 0 ? 0 : b > 255 ? 255 : b;
             row[x] = 0x80000000u | (uint32_t)r << 16 | (uint32_t)g << 8 | (uint32_t)b;
         }
@@ -705,6 +865,7 @@ static int str_width(const Font* f, const char* s) { return text_width(f, s, s +
 
 static void blit_glyph(const Glyph* g, int gx, int gy, uint32_t rgb) {
     if (gx + g->w <= clip_x0 || gx >= clip_x1 || gy + g->h <= clip_y0 || gy >= clip_y1) return;
+    rgb = tc(rgb);
     for (int j = 0; j < g->h; j++) {
         int py = gy + j;
         if (py < clip_y0 || py >= clip_y1) continue;
@@ -1839,13 +2000,15 @@ static void layout_end(const Layout* L, int* x, int* y, int* h, int* rtl) {
 static int draw_btn(int btn, int x, int cy) {
     const int d = 34;
     float cx = x + d * 0.5f;
-    if (btn <= BTN_SQUARE || btn == BTN_UPDOWN) {
+    if (btn <= BTN_SQUARE || btn == BTN_UPDOWN || btn == BTN_LEFTRIGHT) {
         circle(cx, cy, d * 0.5f, 0, 0x1A2D52, 255);
         circle(cx, cy, d * 0.5f, 1.2f, 0x34548A, 255);
         switch (btn) {
         case BTN_CROSS:
+            th_skip = 1;
             line(cx - 6.5f, cy - 6.5f, cx + 6.5f, cy + 6.5f, 3.2f, C_CROSS, 255);
             line(cx - 6.5f, cy + 6.5f, cx + 6.5f, cy - 6.5f, 3.2f, C_CROSS, 255);
+            th_skip = 0;
             break;
         case BTN_CIRCLE: circle(cx, cy, 8.5f, 3.0f, C_CIRCLE, 255); break;
         case BTN_TRIANGLE:
@@ -1854,6 +2017,12 @@ static int draw_btn(int btn, int x, int cy) {
             line(cx - 8.5f, cy + 6, cx, cy - 8, 2.8f, C_TRIANGLE, 255);
             break;
         case BTN_SQUARE: rrect_line((int)cx - 8, cy - 8, 16, 16, 2, 3, C_SQUARE, 255); break;
+        case BTN_LEFTRIGHT:
+            line(cx - 3, cy - 5, cx - 8, cy, 2.6f, 0xDCE6F5, 255);
+            line(cx - 8, cy, cx - 3, cy + 5, 2.6f, 0xDCE6F5, 255);
+            line(cx + 3, cy - 5, cx + 8, cy, 2.6f, 0xDCE6F5, 255);
+            line(cx + 8, cy, cx + 3, cy + 5, 2.6f, 0xDCE6F5, 255);
+            break;
         default:   // up / down
             line(cx - 5, cy - 3, cx, cy - 8, 2.6f, 0xDCE6F5, 255);
             line(cx, cy - 8, cx + 5, cy - 3, 2.6f, 0xDCE6F5, 255);
@@ -1863,7 +2032,7 @@ static int draw_btn(int btn, int x, int cy) {
         return d;
     }
     static const char* names[] = {[BTN_L1] = "L1", [BTN_R1] = "R1", [BTN_L2] = "L2", [BTN_R2] = "R2", [BTN_OPTIONS] = "OPTIONS",
-                                  [BTN_R3] = "R3"};
+                                  [BTN_R3] = "R3", [BTN_L3] = "L3"};
     const char* s = names[btn];
     int w = str_width(&font_small, s) + 20, h = 30;
     int rad[4] = {8, 8, 8, 8};
@@ -1875,11 +2044,11 @@ static int draw_btn(int btn, int x, int cy) {
 }
 
 static int hint_width(const Hint* h) {
-    static const int glyph_w[] = {34, 34, 34, 34, 0, 0, 0, 0, 34, 0, 0};
+    static const int glyph_w[] = {34, 34, 34, 34, 0, 0, 0, 0, 34, 0, 0, 0, 34};
     int g = glyph_w[h->btn];
     if (!g) {
         static const char* names[] = {[BTN_L1] = "L1", [BTN_R1] = "R1", [BTN_L2] = "L2", [BTN_R2] = "R2", [BTN_OPTIONS] = "OPTIONS",
-                                      [BTN_R3] = "R3"};
+                                      [BTN_R3] = "R3", [BTN_L3] = "L3"};
         g = str_width(&font_small, names[h->btn]) + 20;
     }
     return g + 10 + str_width(&font_small, tr(h->label));
@@ -2188,6 +2357,7 @@ void draw_chat(ChatView* v) {
     if (n_msgs) h[n++] = (Hint){BTN_UPDOWN, S_SCROLL};
     if (!v->generating) h[n++] = (Hint){BTN_L1, S_VOICE_MODE};
     if (v->can_run && !v->generating) h[n++] = (Hint){BTN_R1, S_PY_RUN};
+    if (!v->generating) h[n++] = (Hint){BTN_OPTIONS, S_SETTINGS};   // (1.21)
     char right[64];
     snprintf(right, sizeof(right), "%s %.1f", tr(S_TEMPERATURE), v->temperature);
     if (v->think_avail) {   // R3: thinking. The footer leaves room for L2 / R2; without enough (Portuguese and
@@ -2813,3 +2983,4 @@ void draw_confirm(const char* text) {
 
 #include "ui_run.inc"
 #include "ui_voice.inc"
+#include "ui_settings.inc"
