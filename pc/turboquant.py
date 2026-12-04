@@ -158,6 +158,41 @@ def table_words(bits=4):
     return f(CODEBOOKS[bits]) + f(boundaries(bits)) + [0] + SIGN_WORDS
 
 
+def table_words_kv(kbits, vbits):
+    """The 72 words of the smaller caches (shaders/attn_long.h): [0, 16) k levels, [16, 31) k boundaries, 0,
+    [32, 40) sign words, [40, 56) v levels, [56, 71) v boundaries, 0 (unused entries 0)."""
+    f = lambda a: [int(w) for w in np.asarray(a, np.float32).view(np.uint32)]
+    pad = lambda a, n: a + [0] * (n - len(a))
+    return (pad(f(CODEBOOKS[kbits]), 16) + pad(f(boundaries(kbits)), 16) + SIGN_WORDS +
+            pad(f(CODEBOOKS[vbits]), 16) + pad(f(boundaries(vbits)), 16))
+
+
+def pack_bits(idx, bits):
+    """idx [..., 256] -> uint32 [..., 8 * bits]: dim d at bit bits * d of the vector's string (4 bits: the words
+    of attn_tq.h's k cache, and the bytes of its v cache)."""
+    idx = np.asarray(idx, np.uint64)
+    out = np.zeros(idx.shape[:-1] + (8 * bits,), np.uint64)
+    for d in range(D):
+        for b in range(bits):
+            p = d * bits + b
+            out[..., p // 32] |= ((idx[..., d] >> np.uint64(b)) & np.uint64(1)) << np.uint64(p % 32)
+    return out.astype(np.uint32)
+
+
+def pack_k_bits(idx, scale, bits):
+    """k cache of one layer and block in the format of shaders/attn_long.h: idx [max_seq, n_kv, 256], scale
+    [max_seq, n_kv] -> words [n_kv][8 * bits][max_seq], then scales [n_kv][max_seq]."""
+    w = pack_bits(idx, bits)                                  # [ms, nkv, 8 * bits]
+    return (np.ascontiguousarray(w.transpose(1, 2, 0)).tobytes() +
+            np.ascontiguousarray(scale.T, dtype=np.float32).tobytes())
+
+
+def pack_v_bits(idx, scale, bits):
+    """v cache: idx [max_seq, n_kv, 256] -> [max_seq][n_kv][32 * bits bytes], then scales [max_seq][n_kv]."""
+    return (np.ascontiguousarray(pack_bits(idx, bits)).tobytes() +
+            np.ascontiguousarray(scale, dtype=np.float32).tobytes())
+
+
 def c_table(bits=4):
     """C text for chat/engine.c (bit patterns, so the floats are exactly these)."""
     w = table_words(bits)

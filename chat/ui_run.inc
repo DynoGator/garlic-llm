@@ -147,6 +147,12 @@ static const Font* pick_font(float px, int bold, float* scale) {
 }
 
 static void blit_scaled(const Glyph* g, float gx, float gy, uint32_t rgb, float scale) {
+    Glyph lg;
+    if (!g->bm) {   // (its image is still in the font file)
+        lg = *g, lg.bm = glyph_bits(g);
+        if (!lg.bm) return;
+        g = &lg;
+    }
     int W = (int)ceilf(g->w * scale), H = (int)ceilf(g->h * scale);
     for (int j = 0; j < H; j++) {
         int py = (int)gy + j;

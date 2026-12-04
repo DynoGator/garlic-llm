@@ -1,6 +1,19 @@
 Garlic LLM
 
-Modelos de lenguaje: Qwen3.5-9B y Qwen3.5-4B (Alibaba Qwen), licencia Apache 2.0.
+Modelos de lenguaje: Qwen3.5-9B y Qwen3.5-4B (Alibaba Qwen), licencia Apache 2.0. Desde 1.22, los pesos
+             cuantizados del 9B están ajustados contra el modelo original.
+             Ternary Bonsai 2.5 27B, Prism ML (https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF), hecho a
+             partir de Qwen3.8-27B (Alibaba Cloud), con su cabeza MTP: licencia Apache 2.0.
+             Created using Bonsai by Prism ML. Su NOTICE.txt dice:
+             «This software is copyright 2026-present Prism ML, Inc. It is available under the Apache 2.0 license.
+             If you publicly deploy or redistribute this software, we would appreciate attribution such as:
+             "Created using Bonsai by Prism ML."
+             This software is built from Qwen3.8-27B, Copyright 2026 Alibaba Cloud, which is available under the
+             Apache 2.0 License: https://huggingface.co/Qwen/Qwen3.8-27B/blob/main/LICENSE
+             The MTP draft head (blk.64) starts from the Bonsai 2 27B MTP head, which was initialised from
+             Qwen3.8-27B's MTP head using Unsloth's UD-Q4_K_M GGUF conversion
+             (https://huggingface.co/unsloth/Qwen3.8-27B-GGUF, Apache 2.0), and was fine-tuned by Prism ML.»
+             Texto de la licencia Apache 2.0 en LICENCIA_APACHE.txt.
 Voz a texto: Parakeet TDT 0.6B v3, NVIDIA (https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3),
              licencia CC-BY 4.0. Pesos cuantizados a 4 bits.
              Nemotron 3.5 ASR, NVIDIA (https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b), para

@@ -404,6 +404,7 @@ int api_message(const JNode* pool, int msg, char* role, size_t rcap, Sb* out) {
     Sb rs;
     sb_init(&rs);
     json_str_sb(pool, r, &rs);
+    if (rs.oom) out->oom = 1;   // (no memory for the role: the caller reads out->oom, never a role guessed)
     size_t k = rs.n < rcap - 1 ? rs.n : rcap - 1;
     if (rs.n) memcpy(role, rs.p, k);
     role[k] = 0;
@@ -540,6 +541,43 @@ void api_json_models(Sb* out, const char* model, long long created, int context_
     sb_str(out, "{\"object\":\"list\",\"data\":[");
     api_json_model(out, model, created, context_length);
     sb_str(out, "]}");
+}
+
+void api_json_model_two(Sb* out, const char* model, long long created, int context_length, int loaded) {
+    sb_str(out, "{\"id\":");
+    sb_json_str(out, model, strlen(model));
+    sb_str(out, ",\"object\":\"model\",\"created\":");
+    sb_int(out, created);
+    sb_str(out, ",\"owned_by\":\"garlic-llm\"");
+    if (context_length > 0) {
+        sb_str(out, ",\"context_length\":");
+        sb_int(out, context_length);
+    }
+    sb_str(out, loaded ? ",\"loaded\":true}" : ",\"loaded\":false}");
+}
+
+void api_json_models_two(Sb* out, const char* loaded, long long created, int context_length, const char* other) {
+    sb_str(out, "{\"object\":\"list\",\"data\":[");
+    api_json_model_two(out, loaded, created, context_length, 1);
+    sb_str(out, ",");
+    api_json_model_two(out, other, created, 0, 0);
+    sb_str(out, "]}");
+}
+
+static int lower(int c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
+
+int api_model_names(const char* asked, const char* id, const char* tag) {
+    if (!asked[0]) return 0;
+    size_t n = strlen(asked), t = tag ? strlen(tag) : 0, i, j;
+    if (n == strlen(id)) {
+        for (i = 0; i < n && lower((unsigned char)asked[i]) == lower((unsigned char)id[i]); i++) {}
+        if (i == n) return 1;
+    }
+    for (i = 0; t && i + t <= n; i++) {
+        for (j = 0; j < t && lower((unsigned char)asked[i + j]) == lower((unsigned char)tag[j]); j++) {}
+        if (j == t) return 1;
+    }
+    return 0;
 }
 
 // "usage":{...} (completion_tokens counts the reasoning too; its own count only when there was reasoning)
@@ -795,8 +833,8 @@ int api_chat_parse(const char* body, size_t len, JNode* pool, int max, ChatReque
     int mt = json_get(pool, req->root, "max_completion_tokens");
     if (mt < 0 || pool[mt].type == J_NULL) mt = json_get(pool, req->root, "max_tokens");
     if (mt >= 0 && pool[mt].type != J_NULL) {
-        if (pool[mt].type != J_NUM || pool[mt].num < 1 || pool[mt].num > 16384) {
-            *err = "'max_tokens' must be a number from 1 to 16384.";
+        if (pool[mt].type != J_NUM || pool[mt].num < 1 || pool[mt].num > 32768) {
+            *err = "'max_tokens' must be a number from 1 to 32768.";
             return -1;
         }
         req->max_tokens = (int)pool[mt].num;
@@ -818,6 +856,12 @@ int api_chat_parse(const char* body, size_t len, JNode* pool, int max, ChatReque
     if (n >= 0 && pool[n].type == J_NUM && pool[n].num != 1) {
         *err = "Only n = 1 is supported.";
         return -1;
+    }
+    int md = json_get(pool, req->root, "model");
+    if (md >= 0 && pool[md].type == J_STR) {
+        size_t k = pool[md].slen < sizeof(req->model) - 1 ? pool[md].slen : sizeof(req->model) - 1;
+        memcpy(req->model, pool[md].s, k);
+        req->model[k] = 0;
     }
     int sd = json_get(pool, req->root, "seed");
     if (sd >= 0 && pool[sd].type == J_NUM && pool[sd].num >= 0) {

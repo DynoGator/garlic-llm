@@ -4,8 +4,10 @@
 // value head). Shared kernels: common.h; full attention: attn.h; Gated DeltaNet below.
 
 #define HEAD_DIM 256
-#define ROPE_DIM 64
-#define MAX_SEQ 8192
+#define QWEN35_ROPE_DIM 64     // (verify.h uses these names: t3.cl, included later, redefines the short ones)
+#define QWEN35_MAX_SEQ 8192
+#define ROPE_DIM QWEN35_ROPE_DIM
+#define MAX_SEQ QWEN35_MAX_SEQ
 #define V_INT8              // value cache in int8 + a scale per position and kv head (attn.h)
 #define ATTN_SPLIT          // the cache in two halves (attn.h): voice mode lends the second one (chat/engine.c)
 

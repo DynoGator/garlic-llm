@@ -43,6 +43,14 @@ const char* api_model(void);
 // The context window GET /v1/models reports (context_length), in tokens: the engine's max_seq. Clients size their
 // prompts by it.
 void api_set_context(int tokens);
+// The package with both models (main.c, dual): the other model's id, the tags a request's "model" names each one by
+// ("27b", "9b"; api_model_names) and how many seconds the switch takes. GET /v1/models then lists both; a chat
+// request for the other one is answered 503 with Retry-After: secs and code "model_loading", and api_switch_wanted
+// turns 1: the main loop restarts the app with that model. Call before api_enable.
+void api_set_other(const char* id, const char* other_tag, const char* own_tag, int secs);
+int api_switch_wanted(void);
+// Main thread, before the switch: every chat request still waiting is answered 503 (Retry-After: secs) with message.
+void api_refuse_waiting(const char* message, int secs);
 
 // (1.21) The API key (Settings > API): requests then need "Authorization: Bearer <key>". api_key copies it into out
 // and returns 1, or 0 when there is none (out ""). api_set_key sets it (NULL or "": none) and keeps it in

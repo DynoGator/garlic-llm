@@ -4,9 +4,12 @@
 
 #include <stdint.h>
 
+#include "conv_disk.h"
+
 // Speculative decoding with the MTP head (engine_spec.inc): the 9B app only. Not the 4B (its own MTP head is not
-// converted). Without mtp.idx or the q4s model it stays off (spec_init fails).
-#if !defined(GARLIC_4B)
+// converted), nor the 27B mode (GARLIC_27B: Ternary Bonsai 2.5 27B, engine_t27.inc). Without mtp.idx or the q4s model
+// it stays off (spec_init fails).
+#if !defined(GARLIC_4B)   // (the 27B: its own head and code, engine_spec27.inc; off unless the engine loads it)
 #define GARLIC_SPEC 1
 #endif
 
@@ -16,11 +19,14 @@ typedef struct {
     uint32_t rsrc1, rsrc2, user_sgprs, kernarg_sgpr;
 } GpuKernel;
 
+#define SWAR8_NV 6   // the 8-token SWAR variants (engine_swar.inc swar8_names)
+
 typedef struct {
     uint64_t off, size;
     uint32_t rows, cols;
     uint64_t scales;
     uint32_t fmt;
+    uint64_t gpu;   // where it lies in GPU memory (in one block or the other: engine_view.inc), 0 if it is not loaded
 } Tensor;
 
 typedef void (*ProgressFn)(void* user, float fraction, const char* what);
@@ -29,6 +35,8 @@ typedef void (*ProgressFn)(void* user, float fraction, const char* what);
 // Parakeet TDT 0.6B v3 (assets/asr.idx, asr_vocab.bin) or Nemotron 3.5 ASR (assets/asr_nm.idx, asr_nm_vocab.bin),
 // which takes the spoken language as a prompt and uses the same work memory.
 enum { ASR_PARAKEET, ASR_NEMOTRON };
+
+#include "asr_lend.h"
 
 typedef struct {
     char name[32];
@@ -46,6 +54,8 @@ typedef struct {
     uint32_t nt;
     char path[129];
     uint64_t size, model;
+    AsrPart part[ASR_PARTS];    // where the weights file's bytes are: one part from `model` on, or the 27B's several
+    int n_part;
     float* mel;                 // [128][257] filter bank (CPU copy)
     uint8_t* vocab;             // "PVOC" blob
     uint32_t* piece;            // offset of each token's piece in vocab
@@ -149,10 +159,12 @@ typedef struct {
     uint32_t n_layers, hidden, inter, n_heads, n_kv, head_dim, vocab, max_seq, eos, eos2;
     float eps, rope_theta;
     // Qwen3.5 (model.idx "PMQ5"): Gated DeltaNet shape, partial RoPE, which layers are full attention
-    int qwen35, neo;
+    int qwen35, neo, neo_hw;   // (neo.h: neo_hw, the system opened the program in Neo mode; neo, the engine works so)
     uint32_t pf_rows;
-    uint32_t n_kh, n_vh, dk, dv, rope_dim, full_mask, im_start, im_end;
+    uint32_t n_kh, n_vh, dk, dv, rope_dim, im_start, im_end;
+    uint64_t full_mask;     // bit i: layer i is full attention (64 bits: the 27B has 64 layers)
     uint32_t* layer_base;   // index in t[] of each layer's first tensor (attn_norm)
+    uint32_t gdn_n;         // tensors per Gated DeltaNet layer: 10; 11 in the 27B (its alpha | beta rows, w_ba, last)
     int has_head;           // untied output head: the last tensor (Qwen3.5-9B), or the one before "ids"
     uint32_t head_idx;      // index of lm_head in t[] (0 = tied to the embedding)
     // The 9B's q4s model (pc/convert_9b_q4s.py): lm_head trimmed to `vocab` rows ordered by frequency; ids[row] is
@@ -166,6 +178,8 @@ typedef struct {
     uint64_t staging;       // one dequantized row per step of a submission (GPU memory)
     char weights_path[129];
     uint64_t weights_size;
+    uint32_t idx_bytes;     // model.idx: its size and a hash of its bytes (what a conversation kept on the disk names
+    uint64_t idx_hash;      // its model by: engine_conv.inc)
     Tensor* t;
     uint32_t n_tensors;
 
@@ -192,9 +206,29 @@ typedef struct {
     uint64_t tq_tab;              // 40 words for the kernels: levels, boundaries, sign bits (pc/turboquant.py)
     const GpuKernel *k_qk_tq, *k_attn_tq, *k_comb_tq;
     // With TurboQuant the context is 16K: positions 0..8191 in the cache block, 8192..16383 at tq_split bytes
-    // further, inside kv_hi (so while kv_hi is lent the context is 8K, lend_ctx)
+    // further, inside kv_hi (so while kv_hi is lent the context is 8K, lend_ctx). With tq32, 32K: four blocks of 8192
+    // positions, tq_split bytes apart; kv_hi is the second one and the beginning of the third.
     uint64_t tq_split;
     int tq16;                     // kernels.bin's TurboQuant kernels take tq_split (16K of context)
+    int tq32;                     // ...and address 4 blocks (its tq_blocks4 kernel): 32K of context
+    int tq64;                     // ...or 8 blocks (tq_blocks8, the 9B's kernels64.bin): 64K of context
+    // The Gated DeltaNet state after the system prompt (engine_snap_save / engine_snap_load): a new conversation
+    // starts from it instead of reading the prompt again. snap_cap bytes at snap_buf; with 32K they are in the
+    // cache's last block, so a conversation that reaches position snap_floor overwrites them (engine_run and the MTP
+    // head's verification then drop the copy).
+    uint64_t snap_buf, snap_cap;
+    int snap_n;                   // positions the saved state stands for (0: none)
+    int snap_carry;               // the MTP head's carry is in it
+    uint32_t snap_floor;
+    // The 27B with 32K: a copy of the whole state after park_n positions (engine_park_save), for the API's prompt
+    // cache and the chat's reasoning ("Pensar"). Besides the Gated DeltaNet state it holds the windowed layers' rings,
+    // which the positions after park_n overwrite. It is parked at the top of the context cache: the last block (where
+    // the system prompt's copy is, so one drops the other) and, when larger than a block, the top of the one before.
+    // A write at park_floor or later reaches it, one before park_n changes what it stands for: either drops it.
+    uint64_t park_buf;
+    uint32_t park_floor;
+    int park_n;                   // positions the parked state stands for (0: none)
+    int park_carry;               // the MTP head's carry is in it
     // The prompt in batches of up to PF_ROWS tokens (shaders/prefill.h): row buffers for the residual (pf_x),
     // its norm (pf_xn), the projections (pf_a: DeltaNet input, q|k|v|gate or gate|up) and their products (pf_h:
     // attention or delta-rule output, SiLU(gate) * up)
@@ -216,14 +250,126 @@ typedef struct {
     const GpuKernel *k_mv3, *k_mv38, *k_copy;    // interleaved Q3 ("q3i", fmt 5); staging row -> x
     uint64_t bsum;                               // block sums of the current matrix-vector input
     // SWAR int4 x int8 products ("q4s", fmt 6; shaders/spec.h): the activations in int8 per block of 32 (x8, dx,
-    // init) for up to PF_ROWS rows, the split-K partial sums, and per matrix shape and number of tokens (1..4) the
-    // fastest kernel variant (swar_tune at start-up)
+    // init) for up to PF_ROWS rows, the split-K partial sums, and per matrix shape and number of tokens (1..4, and
+    // 8: v8) the fastest kernel variant (swar_tune at start-up; engine_swar.inc)
     int swar;
     const GpuKernel *k_qx8, *k_sumsplit, *k_swar[4][5], *k_swar3[4][5];   // q4s (fmt 6), q3s (fmt 8)
+    // 8 tokens a read (shaders/swar8.h); NULL: not in kernels.bin, or /data/garlic_lotes.txt = 0
+    const GpuKernel *k_swar8[SWAR8_NV], *k_swar38[SWAR8_NV];
     uint64_t x8, dx8, init8, yp;
     uint64_t yp_rows;                            // the largest rows x 4 tokens x 4 parts the partial sums take
-    struct { uint32_t rows, cols, fmt; uint8_t v[4]; } swar_tab[24];
+    struct { uint32_t rows, cols, fmt; uint8_t v[4], v8; } swar_tab[24];   // (v8 255: no groups of 8)
     int swar_n;
+    // Ternary Bonsai 2.5 27B (model.idx "PMT5", engine_t27.inc): ternary matrices (fmt 9) on a rotated input, the
+    // embedding rows on the disk (fmt 10), lm_head's rare rows on the disk with one probe row per group of them
+    int t27;
+    uint32_t t27_extra;           // index of the first record after lm_head: signs, margins, rare rows, groups, ids
+    uint32_t had_block;           // the rotation's block (1024)
+    uint64_t had_signs;           // the sign vectors (GPU), sign_w[i] floats each from sign_off[i]
+    uint32_t sign_w[4], sign_off[4];
+    int n_signs;
+    float *cpu_signs, *emb_tmp;   // the signs of the embedding's width; one row being rotated
+    uint64_t xr;                  // the rotated input of a product (pf_rows rows of the widest input)
+    uint32_t head_res, n_groups;  // lm_head: rows in GPU memory, then a probe row per group of rows on the disk
+    uint64_t probe_margin, probe_out;
+    uint32_t rare_rows, *group_first;
+    uint8_t* rare_buf;
+    float *rare_logit, *res_logit, *xr_cpu;
+    int state16;                  // the DeltaNet state in fp16
+    int state8;                   // ... or in int8 with a float per 32 values of a row (shaders/q27.cl delta_*_q8)
+    const GpuKernel *k_delta_q8, *k_deltar_q8;
+    uint32_t kv_kbits, kv_vbits;  // the TurboQuant cache's bits for k and v (4 / 4; the 27B may ask 3 / 3 or 2 / 3)
+    const GpuKernel *k_had, *k_mvh, *k_mvb, *k_probe, *k_delta_h, *k_deltar_h, *k_tmm;
+    // kernels-27b's products (shaders/tern.h, "tl4" layout: fmt 16 t7, 17 t13, 18 cb6, 19 t13 with 8-bit scales and
+    // a float per row after them, 20 t13 with 4-bit scales, each row's largest and the 16 multipliers after them):
+    // had_q8 makes the input int8
+    // per 128 columns (q8, qdx, qxs), then tmv for 1..3 tokens a dispatch, in split parts added by tern_sum (yp27);
+    // the 81 patterns of 4 trits; the sign vectors as bits
+    const GpuKernel *k_hq8, *k_tl4[5][3], *k_tsum;
+    // t13 with 4-bit scales (fmt 20), kernels-27b's faster variants: _x for 1-3 tokens, _pg for one token with 8
+    // waves ([0]) or 4 ([1]); NULL (an older kernels.bin): the base w8_r1 above
+    const GpuKernel *k_tl4x[3], *k_tl4pg[2];
+    // the prompt's batches in fmt 20 (27b-lotes): 6 tokens a dispatch with 16 waves ([0], split 1-2) and 4 with one
+    // block a chunk ([1], split 3-6); NULL (an older kernels.bin, or /data/garlic_lotes.txt = 0: tl4m_off): 3 at a time
+    const GpuKernel* k_tl4m[2];
+    int tl4m_off;
+    uint32_t tl4_waves, tl4_rpl, sign_bits_off[4];
+    uint64_t q8, qdx, qxs, tl4_pat, had_bits, yp27;
+    // float activations instead of int8 in some products (/data/garlic_act.txt; to find what the long context loses):
+    // had_f32 rotates the input into xr and tmv_<code>_n<tokens>_<variant>_f[_s8 | _s4] reads it. act_f32: 1 the
+    // full-attention layers' wqkv, 2 the Gated DeltaNet layers' w_in, 4 every product; tf32[i]: tensor i takes it
+    const GpuKernel *k_hf32, *k_tl4f[5][3];
+    uint32_t act_f32;
+    uint8_t* tf32;
+    // sliding window (model.idx x[14], x[15]): the full-attention layers of win_layers (bit i: layer i) see the last
+    // `win` positions only; their cache is a ring of win_ring = win + 64 positions (shaders/attn_long.h *w_* kernels).
+    // win_bad: one of them could not run (submit then fails)
+    uint32_t win, win_ring, win_bad;
+    uint64_t win_layers;
+    // lm_head's slot (pc/convert_27b.py --slots): its rows pack_r0 .. pack_r0 + pack_rows hold the chat pack (0) or the
+    // code pack (1), read from the weights file by engine_lm_pack; ids_slot: those rows' token ids in each pack
+    int packs, pack_cur;
+    uint32_t pack_r0, pack_rows;
+    uint32_t* ids_slot[2];
+    double s_pack;                // seconds the last swap took
+    // The file's extension (pc/convert_27b.py --ext, engine_view.inc): the layers its core leaves out (ext_layer, in
+    // the whole model's numbering) and lm_head whole (ext_head_rows in use, the ids record's order), records
+    // t[n_tensors .. n_tensors + ext_recs). With a second block of GPU memory the engine loads the whole model (whole:
+    // t27_view); core keeps the file's own view to go back to. win_fa, win_idx: model.idx's window (x[15], x[14]).
+    uint32_t ext_recs, ext_n_layers, ext_layer[4], ext_head_rows, win_fa, win_idx;
+    uint64_t ext_off, ext_size;
+    int whole;
+    struct {
+        uint32_t n_layers, head_idx, head_res, n_groups;
+        int packs;
+        uint64_t full_mask;
+        uint32_t* layer_base;
+    } core;
+    uint32_t* whole_base;         // the whole model's layer_base
+    // The MTP head's section of the file (pc/convert_27b.py --mtp, model.idx flag 128): records
+    // t[n_tensors + ext_recs .. + mtp_recs); mtp_use: the engine loads it (engine_spec27.inc spec27_setup)
+    uint32_t mtp_recs;
+    uint64_t mtp_off, mtp_size;
+    int mtp_use;
+    // the second block (ext_mem.h): only weights go there (engine_place); blk2_next its first free byte
+    uint8_t* blk2;
+    uint64_t blk2_size, blk2_next;
+    // The 9B with a second block (spread): its weights tensor by tensor, those that fill the second block best there
+    // (engine_view.inc spread_pick; spread_n of them), the rest in the engine's block; what that frees there goes to
+    // the context (64K with kernels64.bin), the resident embedding rows and the API's second saved state
+    // (pc/budget_9b.py). Without the block the weights are one piece, as ever.
+    int spread;
+    uint32_t spread_n;
+    // Resident embedding rows (spread): a table of q4row rows in the engine's block. Slots 0 .. row_nd - 1 are the MTP
+    // head's draft rows (lm_head's first rows; read from the head's file by spec_load, row_nd_ok), the next row_nx
+    // the rows of the tokens assets/rows_extra.bin lists (read from the embedding at start-up). row_slot[token]: its
+    // slot, 0xFFFF none. fetch_row and the head take a row from here instead of the disk.
+    uint64_t rowtab;
+    uint32_t row_nd, row_nx;
+    int row_nd_ok;
+    uint16_t* row_slot;
+    uint32_t* row_extra;          // rows_extra.bin's token ids (ascending)
+    uint64_t read_more;           // bytes read after the weights at start-up (the loading bar counts them)
+    // A second saved state for the API (spread, if it fits): the Gated DeltaNet state after the first pin_n
+    // positions, the end of a request's instructions and tools (engine_pin_save / engine_pin_load; api_run.inc)
+    uint64_t pin_buf, pin_cap;
+    int pin_n, pin_carry;
+    // The 27B's dictation on demand (engine_asr27.inc): memory of the engine's block lent to the dictation while the
+    // user dictates. kv_all: the context cache's first block (tq_split bytes each); kv_high: where the last write into
+    // the cache ended (engine_kv_touch): no position from there on holds anything the model will read.
+    uint64_t kv_all;
+    int kv_high;
+    volatile int a27_state;       // 0: the model is whole; 1: lent; 2: being put back; 3: could not be put back
+    volatile int a27_cancel;      // asr27_load gives up between two reads
+    uint32_t a27_lent[16];        // the matrices lent (indices in t[]), read again from the file by asr27_return
+    int a27_n;
+    int a27_head;                 // the MTP head's memory is lent too; after that: the head is not on again yet
+    int a27_nk;                   // the kernels there were before the dictation's (0: none added)
+    // rope_free: the 27B with the windowed kernels: every full-attention layer's cache is written by them, RoPE from
+    // 32 frequencies (attn_long_rope) instead of the [max_seq][rope_dim] table (4 MiB at 16K): engine_t27.inc t27_attn
+    int rope_free;
+    double s_rare;                // seconds spent on lm_head's rows from the disk (diagnostics)
+    uint32_t n_rare_checks, n_rare_rows_read, n_rare_hits;
     uint32_t init_state[256];
     uint64_t tsc_freq;
     double last_gpu_seconds;
@@ -235,6 +381,23 @@ typedef struct {
 
 // Direct memory engine_init leaves to the system (MiB; main.c sets it before engine_init).
 extern int eng_margin_mb;
+// 1: on a PS4 Pro in Neo mode the engine works as on a base PS4 (Settings' Pro mode off; main.c sets it before
+// engine_init). Its memory stays the Neo mode's (neo.h).
+extern int eng_neo_off;
+extern int eng_lean;   // the lean build's kernel arguments (2 MiB, 16 tokens a submission); 0: as the normal build
+// A second block of direct memory the GPU can use (ext_mem.h; main.c asks for it at start-up): its address and size,
+// NULL and 0 without one. (The engine does not lay anything out in it yet.)
+extern void* eng_ext_addr;
+extern uint64_t eng_ext_size;
+// Called by engine_init, if set, when the GPU self-test has ended well, before the weights are read (main.c: the
+// second block's one-try marker, ext_try.inc).
+extern void (*eng_selftest_done)(void);
+// GPU memory engine_init keeps free for what loads after it (MiB: the voice's T3 and the dictation's work memory,
+// main.c): the 32K context is only laid out if it leaves that much, else the context is 16K.
+extern int eng_tail_mb;
+// Positions of context engine_init lays out at most (main.c: 0 = as many as the kernels and the memory allow;
+// /data/garlic_ctx.txt, a test aid, can say 16384)
+extern int eng_ctx_max;
 // The model chosen from the models folder (main.c, models.h), set before engine_init: the weights file model.idx
 // names is read from eng_model_dir instead of the package or /data, and the MTP head's (spec_init) from eng_mtp_dir.
 // NULL = the usual places.
@@ -242,13 +405,22 @@ extern const char* eng_model_dir;
 extern const char* eng_mtp_dir;
 // Reads model.idx and kernels.bin from assets_dir, reserves GPU memory and loads the weights file.
 int engine_init(Engine* e, const char* assets_dir, ProgressFn progress, void* user);
+// Before engine_init: whether assets_dir's model.idx (a 27B one) describes an extension of the weights file and the
+// file has it. Without it the engine does not use a second block of direct memory (engine_view.inc), so the app must
+// not count on that block either.
+int engine_ext_ready(const char* assets_dir);
 // Runs n tokens through the model starting at position pos0 and samples the token after the last one.
 // temperature 0 = greedy. Returns 0 and the sampled token in *next, or -1 with e->error set.
 // (n >= 4 goes through the layers in batches of up to 32 tokens, shaders/prefill.h, unless e->pf_off.)
 int engine_run(Engine* e, const uint32_t* tokens, int n, int pos0, float temperature, uint32_t seed, uint32_t* next);
+// Test aid: one pass of n rows as the prompt's batches run it (the last row's logits, temperature 0)
+int engine_rows_pass(Engine* e, const uint32_t* tokens, int n, int pos0, uint32_t* next);
 // The token id of an lm_head row (rows are ids unless lm_head is trimmed: Engine.ids), and the row of a token id
 // (-1 if that token is not in lm_head: it can be read but not written).
 uint32_t engine_token_of(const Engine* e, uint32_t row);
+// The 27B with a slot in lm_head: the code pack (1) or the chat pack (0) in it, between two engine_run calls. 0 when
+// done or nothing to do (no slot, already that pack), -1 on error.
+int engine_lm_pack(Engine* e, int code);
 int32_t engine_row_of(const Engine* e, uint32_t token);
 // Forget the conversation: clears the Gated DeltaNet states (the KV cache is simply overwritten from position 0).
 void engine_reset(Engine* e);
@@ -256,6 +428,35 @@ void engine_reset(Engine* e);
 // (save 0), so that the conversation can go back to the position where they were saved. 0 = done.
 uint64_t engine_state_size(const Engine* e);
 int engine_state_copy(Engine* e, uint64_t buf, int save);
+// The state after the first n positions (the system prompt) kept in snap_buf, and put back (0 = done; -1: no room,
+// none saved, or overwritten since). engine_snap_drop forgets it.
+int engine_snap_save(Engine* e, int n);
+int engine_snap_load(Engine* e);
+void engine_snap_drop(Engine* e);
+// A second saved state in a buffer of its own (the 9B with a second block; pin_buf 0: none): after the first n
+// positions, kept until a position before n is written. 0 = done; -1: no buffer, none saved, or dropped since.
+int engine_pin_save(Engine* e, int n);
+int engine_pin_load(Engine* e);
+void engine_pin_drop(Engine* e);
+// The whole state after the first n positions parked (park_*; the 27B with 32K only), and put back (0 = done; -1: no
+// place for it, n past its floor, none parked, or overwritten since). engine_park_room says whether a park after n
+// positions can be made, and where its floor is (*reach, if not NULL; 0: no place). engine_park_bytes: its size.
+int engine_park_room(const Engine* e, int n, uint32_t* reach);
+uint64_t engine_park_bytes(const Engine* e);
+int engine_park_save(Engine* e, int n);
+int engine_park_load(Engine* e);
+// Positions [pos0, pos0 + n) of the cache are about to be written (engine_run, the MTP head's verification): drops
+// the saved and the parked states if they overwrite them, and S3Gen's weights kept in kv_hi if they reach it
+void engine_kv_touch(Engine* e, int pos0, int n);
+// The conversation on the disk (conv_disk.h, engine_conv.inc). engine_conv_pos_bytes: the attention cache's bytes per
+// position, 0 when this cache is not one that is kept (then nothing else here is called). engine_conv_runs: the
+// cache's memory for positions [pos0, pos0 + n), as a ConvRunsFn (engine: the Engine). engine_conv_sig: what names
+// the model, the cache and the app. engine_conv_loaded: positions [0, n) were just read from the disk into the cache
+// (the states the engine keeps there are dropped as for any write, and the MTP head follows from position n).
+uint32_t engine_conv_pos_bytes(const Engine* e);
+int engine_conv_runs(void* engine, uint32_t pos0, uint32_t n, ConvRunFn run, void* io);
+void engine_conv_sig(const Engine* e, const char* app, ConvSig* sig);
+void engine_conv_loaded(Engine* e, int n);
 // Load the dictation model (ASR_PARAKEET or ASR_NEMOTRON; prompt: Nemotron's language) into the GPU memory still
 // free (after engine_init). 0 if ready, -1 if missing or too big (nothing is kept then: the other one can be tried).
 int asr_init(Engine* e, const char* assets_dir, int model, int prompt);
@@ -299,6 +500,14 @@ void asr_release(Engine* e);
 // While released (the 9B): the weights' memory, still mapped, for Python's heap and stack (NULL and 0 otherwise).
 void* asr_lent(Engine* e, uint64_t* size);
 int asr_reload(Engine* e);
+// The 27B's dictation on demand (the whole model with its second block only). asr27_load: the dictation model (as
+// asr_init's) loaded into memory the model lends; the model does not run until asr27_return has read back what was
+// lent (engine_run waits for a return under way and fails while the memory is lent). Both may run in a thread of
+// their own while the model is idle. 0, or -1 with e->error: after a failed asr27_load the model is whole again.
+// asr27_busy: 1 while lent, 2 while being put back, 3 if it could not be put back, 0 when the model is whole.
+int asr27_load(Engine* e, const char* assets_dir, int model, int prompt);
+int asr27_return(Engine* e);
+int asr27_busy(const Engine* e);
 
 // Speculative decoding with Qwen3.5's MTP head (GARLIC_SPEC; engine_spec.inc). spec_init reads mtp.idx from the
 // engine's assets; spec_load puts the head, its draft rows and its cache into [base, base + size) (T3's weights
@@ -308,6 +517,8 @@ int spec_init(Engine* e, const char* dir);
 int spec_load(Engine* e, uint64_t base, uint64_t size, int start);
 void spec_unload(Engine* e);
 int spec_active(const Engine* e);
+// The head follows the conversation from pos on, without what its cache holds of the positions before (engine.c)
+void spec_follow(Engine* e, int pos);
 // One cycle: feeds tok (drawn last, at pos) and the draft's tokens, keeps what the exact acceptance keeps (out[0..*n_out),
 // at most max_new - 1 of them) and draws the next token. Same distribution as engine_run one token at a time.
 int engine_spec_step(Engine* e, uint32_t tok, int pos, float temperature, uint32_t seed, int max_new, uint32_t* out,

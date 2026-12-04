@@ -7,6 +7,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 #ifndef _WIN32   // (this file also builds for Windows, which uses malloc instead)
 #include <orbis/libkernel.h>
 #endif
@@ -353,6 +359,52 @@ static void line(float x0, float y0, float x1, float y1, float wd, uint32_t rgb,
         }
 }
 
+// ---- memory ----------------------------------------------------------------------------------------------------
+// The text's allocations (messages, layouts, tables) are checked: without memory a piece of text is left out, never
+// written to NULL. 8 pieces of 128 KiB taken at start-up (ui_mem_reserve) are given back one by one when an
+// allocation fails, then the modal screens' copies (ui_drop_copies); ui_mem_low then says so once, and main.c drops
+// old messages and takes the reserve again. A failure with nothing left to give says so too. Layouts that lost text
+// are laid out again once memory has been given back (ui_freed). The 27B leaves the program almost no system memory.
+// ui_alloc_fail_every (tests): every Nth allocation here fails.
+int ui_alloc_fail_every;
+static uint32_t ui_alloc_n, ui_oom;
+static uint32_t ui_freed;   // times memory was given back here (messages dropped, copies freed)
+static void* ui_res[8];
+static int ui_low;
+static int ui_drop_copies(void);
+
+static void* ui_realloc(void* p, size_t n) {
+    if (ui_alloc_fail_every && ++ui_alloc_n % (uint32_t)ui_alloc_fail_every == 0) {
+        ui_oom++, ui_low = 1;
+        return NULL;
+    }
+    void* q;
+    for (int k = 0; !(q = realloc(p, n)) && k < 8; k++)
+        if (ui_res[k]) free(ui_res[k]), ui_res[k] = NULL, ui_low = 1;
+    if (!q && ui_drop_copies()) q = realloc(p, n);
+    if (!q) ui_oom++, ui_low = 1;
+    return q;
+}
+
+static void* ui_malloc(size_t n) { return ui_realloc(NULL, n); }
+
+void ui_mem_reserve(void) {
+    for (int k = 0; k < 8; k++)
+        if (!ui_res[k]) ui_res[k] = malloc(128 << 10);
+}
+
+int ui_mem_low(void) {
+    int l = ui_low;
+    ui_low = 0;
+    return l;
+}
+
+void ui_mem_stats(unsigned* failed, int* reserve) {
+    int n = 0;
+    for (int k = 0; k < 8; k++) n += ui_res[k] != NULL;
+    *failed = ui_oom, *reserve = n;
+}
+
 // ---- background: a dark blue gradient with a soft glow, computed once --------------------------------------------
 
 static uint32_t* bg;
@@ -363,7 +415,15 @@ static uint32_t* bg;
 // The engine then leaves 32 MiB less for the system (ui_screen_pool_mb). Without the block: malloc.
 static uint8_t* scr_pool;
 static int scr_tried, scr_used;
-#define SCR_POOL (32u << 20)
+// The 27B's lean build (build_chat.py --lean): two copies here, the other two in malloc, no keyboard picture, the
+// backdrop only if it was taken at start-up. ui_lean: so far; main.c clears it when a second block of direct memory
+// gives the room back (the normal mode, ext_mem.h), before anything is laid out.
+#ifdef GARLIC_LEAN
+int ui_lean = 1;
+#else
+int ui_lean;
+#endif
+#define SCR_POOL ((ui_lean ? 16u : 32u) << 20)
 #define SCR_ONE (((size_t)SCREEN_W * SCREEN_H * 4 + 0xFFFF) & ~(size_t)0xFFFF)
 
 int ui_screen_pool_mb(void) {
@@ -488,8 +548,13 @@ static int kb_cache_sig = -1;
 static uint32_t* kb_cache;
 void ui_backdrop_save(void) {
     kb_cache_sig = -1;   // the keyboard's cached picture contains the old backdrop
-    if (!backdrop) backdrop = ui_screen_buf();
+    if (!ui_lean && !backdrop) backdrop = ui_screen_buf();   // (lean: only the one ui_backdrop_reserve took)
     if (backdrop) memcpy(backdrop, back, SCREEN_W * SCREEN_H * 4);
+}
+int ui_backdrop_reserve(void) {   // 1: it was there, 2: taken now, 0: no memory
+    if (backdrop) return 1;
+    backdrop = ui_screen_buf();
+    return backdrop ? 2 : 0;
 }
 void ui_backdrop_draw(void) {
     if (backdrop) memcpy(back, backdrop, SCREEN_W * SCREEN_H * 4);
@@ -498,9 +563,19 @@ void ui_backdrop_draw(void) {
 // Gives back the two 8 MB screen copies (they come back when next needed, if there is room); those in the screen
 // block are not system RAM and stay.
 void ui_free_caches(void) {
+    if ((backdrop && !in_pool(backdrop)) || (kb_cache && !in_pool(kb_cache))) ui_freed++;
     if (backdrop && !in_pool(backdrop)) free(backdrop), backdrop = NULL;
     if (kb_cache && !in_pool(kb_cache)) free(kb_cache), kb_cache = NULL;
     kb_cache_sig = -1;
+}
+// The text's last reserve (ui_realloc): those copies, when they are system RAM. Only the thread that draws allocates
+// text, no modal screen is open while the chat's own thread draws, and every use of a copy reads its pointer again,
+// so none is left pointing at freed memory. The lean build takes its backdrop again when there is room (main.c).
+static int ui_drop_copies(void) {
+    if (!(backdrop && !in_pool(backdrop)) && !(kb_cache && !in_pool(kb_cache))) return 0;
+    ui_free_caches();
+    ui_low = 1;
+    return 1;
 }
 
 // Darkens the area between the header and the footer by half (cheap: one shift per pixel).
@@ -554,6 +629,9 @@ typedef struct Font {
     int space;                 // advance of ' '
     int has_ui;                // holds interface characters (UI_VAR)
     int embolden;              // bold: a glyph it borrows from the regular font is drawn twice, a pixel apart
+    int fd;                    // FONT_LAZY: the file, open, when some glyphs' images stay in it
+    uint64_t bm_file;          // where the images start in the file
+    uint32_t* lazy_at;         // per glyph: its place in lazy_ring + 1, 0 = not read (FONT_LAZY)
 } Font;
 
 typedef struct {
@@ -561,7 +639,10 @@ typedef struct {
     int16_t bx, by;
     uint8_t kind;
     uint8_t borrowed;   // from a font further down the chain (font->next...)
-    const uint8_t* bm;
+    const uint8_t* bm;  // NULL: still in the font file (FONT_LAZY: glyph_bits reads it)
+    const struct Font* src;
+    int gi;
+    uint32_t off;
 } Glyph;
 
 static Font font, font_bold, font_italic, font_small, font_big, font_head, mono;
@@ -586,6 +667,70 @@ static int utf8_put(uint32_t c, char* o) {
     return 4;
 }
 
+// The 27B (GARLIC_27B): the images of Chinese, Japanese and Korean characters and of emoji (17 MB of the fonts'
+// 29) stay in the font files and are read when first drawn, into lazy_ring (2 MiB, reused in turn). Kana, the
+// interface's own characters and every alphabet stay in memory, so text in them never waits for the disk.
+#ifdef GARLIC_27B
+#define FONT_LAZY 1
+#endif
+#define LAZY_RING (2u << 20)
+#define FONT_CHUNK (1u << 20)
+
+static uint32_t glyph_bytes(int kind, int w, int h) {
+    return kind == 1 ? (uint32_t)w * h * 4 : kind == 2 ? ((uint32_t)w * h + 1) / 2 : (uint32_t)w * h;
+}
+
+static int font_lazy_glyph(uint32_t cp, int kind) {
+#ifdef FONT_LAZY
+    if (cp >= UI_VAR) return 0;   // (the interface's own characters)
+    if (kind == 1) return 1;      // emoji
+    uint32_t c = cp & 0x1FFFFFu;   // (VAR_JP, VAR_TC: other forms of the same character)
+    return (c >= 0x2E80 && c <= 0x2FFF) || (c >= 0x3100 && c <= 0x9FFF) || (c >= 0xAC00 && c <= 0xD7A3) ||
+           (c >= 0xF900 && c <= 0xFAFF) || (c >= 0x1100 && c <= 0x11FF) || (c >= 0x20000 && c <= 0x3FFFF);
+#else
+    (void)cp, (void)kind;
+    return 0;
+#endif
+}
+
+static long long ui_pread(int fd, void* buf, size_t n, uint64_t off) {
+#ifdef _WIN32
+    if (_lseeki64(fd, (long long)off, SEEK_SET) < 0) return -1;
+    return _read(fd, buf, (unsigned)n);
+#else
+    return pread(fd, buf, n, (off_t)off);
+#endif
+}
+
+static uint8_t* lazy_ring;
+static uint32_t lazy_head;           // bytes put in the ring so far (32 bits: it wraps, the differences stay right)
+static uint32_t lazy_reads, lazy_failed;
+
+// The image of a glyph left in its font file: from the ring if it is still there, else read into the ring's next
+// free place (a glyph never crosses the ring's end). Only one thread draws at a time (main.c), so no lock.
+static const uint8_t* lazy_bits(const Glyph* g) {
+    const Font* f = g->src;
+    uint32_t size = glyph_bytes(g->kind, g->w, g->h);
+    if (!lazy_ring || !f || !f->lazy_at || !size || size > LAZY_RING) return NULL;
+    uint32_t at = f->lazy_at[g->gi];
+    if (at && (uint32_t)(lazy_head - (at - 1)) <= LAZY_RING) return lazy_ring + (at - 1) % LAZY_RING;
+    uint32_t p = lazy_head;
+    if (p % LAZY_RING + size > LAZY_RING) p += LAZY_RING - p % LAZY_RING;
+    uint8_t* dst = lazy_ring + p % LAZY_RING;
+    lazy_head = p + size;   // (before the read: one that fails may have written over the older images there)
+    if (ui_pread(f->fd, dst, size, f->bm_file + g->off) != (long long)size) {
+        lazy_failed++;
+        return NULL;
+    }
+    f->lazy_at[g->gi] = p + 1;
+    lazy_reads++;
+    return dst;
+}
+
+static inline const uint8_t* glyph_bits(const Glyph* g) { return g->bm ? g->bm : lazy_bits(g); }
+
+void ui_font_stats(unsigned* reads, unsigned* failed) { *reads = lazy_reads, *failed = lazy_failed; }
+
 static void glyph_at(const Font* f, int i, Glyph* g) {
     const uint8_t* r = f->recs + i * FONT_REC;
     uint32_t off;
@@ -596,7 +741,10 @@ static void glyph_at(const Font* f, int i, Glyph* g) {
     memcpy(&g->adv, r + 12, 2);
     g->kind = r[14];
     memcpy(&off, r + 16, 4);
-    g->bm = f->bitmaps + off;
+    g->src = f, g->gi = i, g->off = off;
+    uint32_t cp;
+    memcpy(&cp, r, 4);
+    g->bm = f->lazy_at && font_lazy_glyph(cp, g->kind) ? NULL : f->bitmaps + off;
 }
 
 // Coverage (0-255) of pixel k (row by row) of an alpha glyph.
@@ -637,32 +785,23 @@ static int find_glyph(const Font* f, uint32_t cp) {
     return -1;
 }
 
-static int font_load(Font* f, const char* path) {
-    size_t size;
-    uint8_t* d = read_all(path, &size);
-    if (!d || size < FONT_HEADER || memcmp(d, "PFN2", 4)) return -1;
-    memset(f, 0, sizeof(*f));
-    uint32_t bitmap_bytes;
-    memcpy(&f->line, d + 4, 2);
-    memcpy(&f->ascent, d + 6, 2);
-    memcpy(&f->n, d + 8, 4);
-    memcpy(&bitmap_bytes, d + 12, 4);
-    f->recs = d + FONT_HEADER;
-    f->bitmaps = d + FONT_HEADER + f->n * FONT_REC;
+// The codepoints, the sequences ("SEQS" at p, avail bytes) and the space's advance, once recs and bitmaps are set
+static int font_finish(Font* f, const uint8_t* p, size_t avail) {
     f->cps = malloc(f->n * 4);
+    if (!f->cps) return -1;
     for (uint32_t i = 0; i < f->n; i++) {
         memcpy(&f->cps[i], f->recs + i * FONT_REC, 4);
         if (f->cps[i] == 0xFFFD) f->fallback = (int)i;
     }
     f->has_ui = f->n && f->cps[f->n - 1] >= UI_VAR;
-    const uint8_t* p = f->bitmaps + bitmap_bytes;
-    if ((size_t)(p - d) + 8 <= size && !memcmp(p, "SEQS", 4)) {
+    if (avail >= 8 && !memcmp(p, "SEQS", 4)) {
         memcpy(&f->n_seq, p + 4, 4);
         p += 8;
         f->seq_first = malloc(f->n_seq * 4);
         f->seq_len = malloc(f->n_seq);
         f->seq_glyph = malloc(f->n_seq * 4);
         f->seq_cps = malloc(f->n_seq * sizeof(*f->seq_cps));
+        if (!f->seq_first || !f->seq_len || !f->seq_glyph || !f->seq_cps) return -1;
         for (uint32_t k = 0; k < f->n_seq; k++) {
             f->seq_len[k] = p[0];
             memcpy(&f->seq_glyph[k], p + 4, 4);
@@ -676,6 +815,132 @@ static int font_load(Font* f, const char* path) {
     if (sp >= 0) glyph_at(f, sp, &g), f->space = g.adv;
     else f->space = f->line / 4;
     return 0;
+}
+
+// What font_finish allocates (after it failed)
+static void font_drop_tables(Font* f) {
+    free(f->cps), free(f->seq_first), free(f->seq_len), free(f->seq_glyph), free(f->seq_cps);
+    f->cps = NULL, f->seq_first = NULL, f->seq_len = NULL, f->seq_glyph = NULL, f->seq_cps = NULL;
+}
+
+// The whole file in memory
+static int font_load_whole(Font* f, const char* path) {
+    size_t size;
+    uint8_t* d = read_all(path, &size);
+    if (!d || size < FONT_HEADER || memcmp(d, "PFN2", 4)) {
+        free(d);
+        return -1;
+    }
+    memset(f, 0, sizeof(*f));
+    f->fd = -1;
+    uint32_t bitmap_bytes;
+    memcpy(&f->line, d + 4, 2);
+    memcpy(&f->ascent, d + 6, 2);
+    memcpy(&f->n, d + 8, 4);
+    memcpy(&bitmap_bytes, d + 12, 4);
+    f->recs = d + FONT_HEADER;
+    f->bitmaps = d + FONT_HEADER + f->n * FONT_REC;
+    const uint8_t* p = f->bitmaps + bitmap_bytes;
+    if (!font_finish(f, p, (size_t)(p - d) <= size ? size - (size_t)(p - d) : 0)) return 0;
+    font_drop_tables(f);
+    free(d);
+    memset(f, 0, sizeof(*f));
+    f->fd = -1;
+    return -1;
+}
+
+#ifdef FONT_LAZY
+// The records, the sequences and the images of the glyphs that stay (font_lazy_glyph) in memory, read from the file
+// a piece at a time; the others are read when drawn (lazy_bits), so the file stays open.
+static int font_load_lazy(Font* f, const char* path) {
+#ifdef _WIN32
+    int fd = open(path, O_RDONLY | O_BINARY);
+#else
+    int fd = open(path, O_RDONLY);
+#endif
+    if (fd < 0) return -1;
+    uint8_t h[FONT_HEADER], *recs = NULL, *tail = NULL, *bits = NULL, *buf = NULL;
+    long long size = (long long)lseek(fd, 0, SEEK_END);
+    memset(f, 0, sizeof(*f));
+    f->fd = -1;
+    uint32_t bitmap_bytes, n;
+    if (size < FONT_HEADER || ui_pread(fd, h, FONT_HEADER, 0) != FONT_HEADER || memcmp(h, "PFN2", 4)) goto bad;
+    memcpy(&f->line, h + 4, 2);
+    memcpy(&f->ascent, h + 6, 2);
+    memcpy(&n, h + 8, 4);
+    memcpy(&bitmap_bytes, h + 12, 4);
+    f->n = n;
+    uint64_t bm0 = FONT_HEADER + (uint64_t)n * FONT_REC, tail0 = bm0 + bitmap_bytes;
+    if ((uint64_t)size < tail0) goto bad;
+    size_t tail_n = (size_t)((uint64_t)size - tail0), rec_n = (size_t)n * FONT_REC;
+    recs = malloc(rec_n), tail = malloc(tail_n + 1);
+    if (!recs || !tail || ui_pread(fd, recs, rec_n, FONT_HEADER) != (long long)rec_n ||
+        (tail_n && ui_pread(fd, tail, tail_n, tail0) != (long long)tail_n))
+        goto bad;
+    uint64_t keep = 0;
+    uint32_t n_lazy = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        const uint8_t* r = recs + (size_t)i * FONT_REC;
+        uint32_t cp, off;
+        uint16_t w, gh;
+        memcpy(&cp, r, 4), memcpy(&w, r + 4, 2), memcpy(&gh, r + 6, 2), memcpy(&off, r + 16, 4);
+        uint32_t sz = glyph_bytes(r[14], w, gh);
+        if ((uint64_t)off + sz > bitmap_bytes) goto bad;
+        if (font_lazy_glyph(cp, r[14])) n_lazy++;
+        else keep += sz;
+    }
+    bits = malloc(keep ? keep : 1), buf = malloc(FONT_CHUNK);
+    if (!bits || !buf) goto bad;
+    uint64_t c0 = 0, c1 = 0, at = 0;   // (buf holds the images' bytes c0..c1)
+    for (uint32_t i = 0; i < n; i++) {
+        uint8_t* r = recs + (size_t)i * FONT_REC;
+        uint32_t cp, off;
+        uint16_t w, gh;
+        memcpy(&cp, r, 4), memcpy(&w, r + 4, 2), memcpy(&gh, r + 6, 2), memcpy(&off, r + 16, 4);
+        if (font_lazy_glyph(cp, r[14])) continue;
+        uint32_t sz = glyph_bytes(r[14], w, gh);
+        for (uint32_t done = 0; done < sz;) {
+            uint64_t pos = (uint64_t)off + done;
+            if (pos < c0 || pos >= c1) {
+                c0 = pos, c1 = pos + FONT_CHUNK < bitmap_bytes ? pos + FONT_CHUNK : bitmap_bytes;
+                if (ui_pread(fd, buf, (size_t)(c1 - c0), bm0 + c0) != (long long)(c1 - c0)) goto bad;
+            }
+            uint32_t m = (uint32_t)(c1 - pos < sz - done ? c1 - pos : sz - done);
+            memcpy(bits + at + done, buf + (pos - c0), m);
+            done += m;
+        }
+        uint32_t at32 = (uint32_t)at;
+        memcpy(r + 16, &at32, 4);   // (the image's place in bits now)
+        at += sz;
+    }
+    free(buf), buf = NULL;
+    f->recs = recs, f->bitmaps = bits;
+    if (n_lazy) {
+        f->lazy_at = calloc(n, 4);
+        if (!f->lazy_at) goto bad;
+        f->fd = fd, f->bm_file = bm0;
+    } else
+        close(fd), fd = -1;
+    say("font %s: %u glyphs, %u KiB of images, %u KiB in memory, %u glyphs read when drawn", path, n,
+        bitmap_bytes >> 10, (unsigned)(keep >> 10), n_lazy);
+    if (!font_finish(f, tail, tail_n)) return 0;
+    font_drop_tables(f);
+    free(f->lazy_at);
+bad:
+    if (fd >= 0) close(fd);
+    free(recs), free(tail), free(bits), free(buf);
+    memset(f, 0, sizeof(*f));
+    f->fd = -1;
+    return -1;
+}
+#endif
+
+static int font_load(Font* f, const char* path) {
+#ifdef FONT_LAZY
+    if (!font_load_lazy(f, path)) return 0;
+    say("font %s: read whole (the glyphs could not stay in the file)", path);
+#endif
+    return font_load_whole(f, path);
 }
 
 // Joiners, variation selectors, keycap marks, skin-tone modifiers outside a known sequence and the bidirectional
@@ -865,6 +1130,12 @@ static int str_width(const Font* f, const char* s) { return text_width(f, s, s +
 
 static void blit_glyph(const Glyph* g, int gx, int gy, uint32_t rgb) {
     if (gx + g->w <= clip_x0 || gx >= clip_x1 || gy + g->h <= clip_y0 || gy >= clip_y1) return;
+    Glyph lg;
+    if (!g->bm) {   // (its image is still in the font file)
+        lg = *g, lg.bm = glyph_bits(g);
+        if (!lg.bm) return;
+        g = &lg;
+    }
     rgb = tc(rgb);
     for (int j = 0; j < g->h; j++) {
         int py = gy + j;
@@ -1212,6 +1483,15 @@ int ui_init(const char* dir) {
             return -1;
         }
     }
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++)
+        if (files[i].f->lazy_at && !lazy_ring) {   // (some glyphs stay in their files: the ring they are read into)
+            lazy_ring = malloc(LAZY_RING);
+            if (!lazy_ring) {
+                ui_error = "font cache";
+                return -1;
+            }
+        }
+    ui_mem_reserve();
     font_bold.next = font_italic.next = font_small.next = font_big.next = mono.next = &font;
     font_head = font_big;   // the headings' copy: without the interface's own characters (UI_VAR, at the end)
     while (font_head.n && font_head.cps[font_head.n - 1] >= UI_VAR) font_head.n--;
@@ -1229,20 +1509,32 @@ Msg msgs[MAX_MSGS];
 int n_msgs;
 static void layout_free(Layout* L);
 
+static char msg_none[1];   // (the text of a message that got no memory of its own: never written, never freed)
+
 void msg_append(Msg* m, const char* s, size_t n) {
+    if (!m->text) m->text = msg_none, m->len = m->cap = 0;
     if (m->len + n + 1 > m->cap) {
-        m->cap = (m->len + n + 1) * 2;
-        m->text = realloc(m->text, m->cap);
+        size_t cap = (m->len + n + 1) * 2;
+        char* t = ui_realloc(m->cap ? m->text : NULL, cap);
+        if (!t) return;   // (no memory: this piece of text is left out, the message stays as it was)
+        if (!m->cap) t[0] = 0;
+        m->text = t, m->cap = cap;
     }
     memcpy(m->text + m->len, s, n);
     m->len += n;
     m->text[m->len] = 0;
 }
 
+static void msg_free(Msg* m) {
+    if (m->cap) free(m->text);
+    m->text = msg_none, m->len = m->cap = 0;
+    layout_free(m->lay);
+    m->lay = NULL;
+}
+
 Msg* msg_new(int who) {
     if (n_msgs == MAX_MSGS) {
-        free(msgs[0].text);
-        layout_free(msgs[0].lay);
+        msg_free(&msgs[0]);
         memmove(msgs, msgs + 1, sizeof(Msg) * (MAX_MSGS - 1));
         n_msgs--;
     }
@@ -1254,8 +1546,19 @@ Msg* msg_new(int who) {
 }
 
 void msgs_clear(void) {
-    for (int i = 0; i < n_msgs; i++) free(msgs[i].text), layout_free(msgs[i].lay);
+    for (int i = 0; i < n_msgs; i++) msg_free(&msgs[i]);
+    if (n_msgs) ui_freed++;
     n_msgs = 0;
+}
+
+// The oldest messages out, the last `keep` stay (main.c: when the text's memory ran short, ui_mem_low)
+void msgs_drop_old(int keep) {
+    if (n_msgs <= keep) return;
+    int drop = n_msgs - keep;
+    for (int i = 0; i < drop; i++) msg_free(&msgs[i]);
+    memmove(msgs, msgs + drop, sizeof(Msg) * (size_t)keep);
+    n_msgs = keep;
+    ui_freed++;   // (the layouts that lost text are laid out again: layout_get)
 }
 
 // ---- markdown tables -------------------------------------------------------------------------------------------
@@ -1319,8 +1622,13 @@ static void put_row(char** o, char kind, const int* widths, int ncols) {
 }
 
 static char* format_tables(const char* text) {
-    size_t len = strlen(text);
-    char* out = malloc(len * 2 + 4096);
+    // Each line becomes at most itself and its row's marks (put_row: 2 bytes, up to MAX_COLS widths of up to 7
+    // characters, ';', the cells' separators): <= 100 bytes more; each table adds its top and bottom rows. A table of
+    // short lines ("|a|") grows several times over, so the size counts lines rather than doubling the text.
+    size_t len = strlen(text), lines = 1;
+    for (const char* c = text; (c = strchr(c, '\n')); c++) lines++;
+    char* out = ui_malloc(len + lines * 200 + 4096);
+    if (!out) return NULL;
     char* o = out;
     const char* s = text;
     char cell[512];
@@ -1451,8 +1759,8 @@ typedef struct {
 
 struct Layout {
     char* src;                 // copy of the source, to see whether it changed
-    size_t src_len;
-    char* text;                // source with the tables converted; runs point into it
+    size_t src_len, src_cap;
+    char* text;                // source with the tables converted (src itself without tables); runs point into it
     int width, plain;
     const Palette* pal;
     Line* lines;
@@ -1462,6 +1770,8 @@ struct Layout {
     int height, max_w;
     int line_start;            // first run of the line being built
     int para_rtl;              // the paragraph being laid out reads right to left
+    int partial;               // an allocation failed while it was built: some text is not in it
+    uint32_t freed;            // ui_freed then: it is built again once memory has been given back
 };
 
 #define TEXT_LINE_H (font.line + 7)
@@ -1470,7 +1780,8 @@ struct Layout {
 
 static void layout_free(Layout* L) {
     if (!L) return;
-    free(L->src), free(L->text), free(L->lines), free(L->runs), free(L);
+    if (L->text != L->src) free(L->text);
+    free(L->src), free(L->lines), free(L->runs), free(L);
 }
 
 static void add_run(Layout* L, const Font* f, uint32_t color, int x, int w, const char* s, const char* e, int style) {
@@ -1484,8 +1795,10 @@ static void add_run(Layout* L, const Font* f, uint32_t color, int x, int w, cons
         }
     }
     if (L->n_runs == L->cap_runs) {
-        L->cap_runs = L->cap_runs ? L->cap_runs * 2 : 64;
-        L->runs = realloc(L->runs, L->cap_runs * sizeof(Run));
+        int cap = L->cap_runs ? L->cap_runs * 2 : 16;   // (a short message: a few runs)
+        Run* t = ui_realloc(L->runs, (size_t)cap * sizeof(Run));
+        if (!t) return;   // (no memory: this run is left out)
+        L->runs = t, L->cap_runs = cap;
     }
     Run* r = &L->runs[L->n_runs++];
     r->f = f, r->color = color, r->x = x, r->w = w, r->s = s, r->e = e, r->style = (uint8_t)style, r->rtl = 0;
@@ -1516,8 +1829,10 @@ static void layout_bidi(Layout* L, Line* ln) {
         total += wseg[i];
     }
     if (ln->run0 + m > L->cap_runs) {
-        L->cap_runs = ln->run0 + m + 64;
-        L->runs = realloc(L->runs, L->cap_runs * sizeof(Run));
+        int cap = ln->run0 + m + 64;
+        Run* t = ui_realloc(L->runs, (size_t)cap * sizeof(Run));
+        if (!t) return;   // (no memory: the line keeps its runs in the order they came)
+        L->runs = t, L->cap_runs = cap;
     }
     int x = ln->rtl ? L->width - old[0].x - total : old[0].x;
     L->n_runs = ln->run0;
@@ -1533,11 +1848,14 @@ static void layout_bidi(Layout* L, Line* ln) {
 }
 
 static Line* end_line(Layout* L, int h, int base, int deco, int quote) {
+    static Line spare;   // (no memory for the line: it is laid out here and not drawn)
+    Line* ln = &spare;
     if (L->n_lines == L->cap_lines) {
-        L->cap_lines = L->cap_lines ? L->cap_lines * 2 : 32;
-        L->lines = realloc(L->lines, L->cap_lines * sizeof(Line));
+        int cap = L->cap_lines ? L->cap_lines * 2 : 8;
+        Line* t = ui_realloc(L->lines, (size_t)cap * sizeof(Line));
+        if (t) L->lines = t, L->cap_lines = cap;
     }
-    Line* ln = &L->lines[L->n_lines++];
+    if (L->n_lines < L->cap_lines) ln = &L->lines[L->n_lines++];
     memset(ln, 0, sizeof(*ln));
     ln->y = L->height, ln->h = h, ln->base = base, ln->deco = (uint8_t)deco, ln->quote = (uint8_t)quote;
     ln->run0 = L->line_start, ln->nrun = L->n_runs - L->line_start;
@@ -1818,13 +2136,42 @@ static int is_rule(const char* t, const char* e) {
     return n >= 3;
 }
 
+// Whether text has a table for format_tables: two lines in a row that start with '|' (after spaces), each ended by a
+// line break, as it reads them. Other text with a '|' (code, "a | b") is laid out as it is, without a copy.
+static int has_table(const char* s, size_t len) {
+    const char* e = s + len;
+    int run = 0;
+    for (const char* p = s; p < e;) {
+        const char* q = p;
+        while (q < e && *q == ' ') q++;
+        const char* nl = memchr(p, '\n', (size_t)(e - p));
+        if (!nl) break;
+        run = q < nl && *q == '|' ? run + 1 : 0;
+        if (run >= 2) return 1;
+        p = nl + 1;
+    }
+    return 0;
+}
+
 static void layout_build(Layout* L, const char* src, size_t len, int width, const Palette* pal, int plain) {
-    free(L->src), free(L->text);
-    L->src = malloc(len + 1);
+    uint32_t oom0 = ui_oom;
+    if (L->text != L->src) free(L->text);
+    L->text = NULL;
+    L->n_lines = L->n_runs = L->height = L->max_w = L->line_start = 0;
+    if (!L->src || len + 1 > L->src_cap) {   // (the copy grows with the message, by half again each time)
+        size_t cap = len + 1 + len / 2 + 64;
+        char* t = ui_realloc(L->src, cap);
+        if (!t) {   // (no memory: nothing to draw now; it is laid out again next time)
+            L->src_len = (size_t)-1;
+            return;
+        }
+        L->src = t, L->src_cap = cap;
+    }
     memcpy(L->src, src, len + 1);
     L->src_len = len, L->width = width, L->pal = pal, L->plain = plain;
-    L->text = plain ? strdup(src) : format_tables(src);
-    L->n_lines = L->n_runs = L->height = L->max_w = L->line_start = 0;
+    // (format_tables changes only tables: without one, the text is the source itself)
+    if (!plain && has_table(src, len)) L->text = format_tables(src);
+    if (!L->text) L->text = L->src;
     int in_code = 0, blank = 0, header = 0, table_rtl = 0;
     const int code_pad = 24;
     for (const char* s = L->text; *s;) {
@@ -1935,13 +2282,22 @@ static void layout_build(Layout* L, const char* src, size_t len, int width, cons
         s = nl ? nl + 1 : e;
     }
     if (in_code) end_line(L, 16, 0, DECO_CODE_BOT, 0);   // a code block still being written
+    L->partial = ui_oom != oom0, L->freed = ui_freed;
 }
+
+static Layout layout_none;   // (no memory for a layout: nothing is drawn, the text takes no height)
 
 // The layout of text at this width, rebuilt only when something changed.
 static Layout* layout_get(Layout** pl, const char* text, size_t len, int width, const Palette* pal, int plain) {
     Layout* L = *pl;
-    if (!L) L = *pl = calloc(1, sizeof(Layout));
-    if (!L->src || L->src_len != len || L->width != width || L->pal != pal || L->plain != plain || memcmp(L->src, text, len))
+    if (!L) {
+        L = ui_malloc(sizeof(Layout));
+        if (!L) return &layout_none;
+        memset(L, 0, sizeof(*L));
+        *pl = L;
+    }
+    if (!L->src || L->src_len != len || L->width != width || L->pal != pal || L->plain != plain ||
+        (L->partial && L->freed != ui_freed) || memcmp(L->src, text, len))
         layout_build(L, text, len, width, pal, plain);
     return L;
 }
@@ -2293,7 +2649,7 @@ void draw_chat(ChatView* v) {
             Msg* m = &msgs[i];
             int h = heights[i];
             if (y + h >= top && y <= bottom) {
-                Layout* L = m->lay;
+                Layout* L = m->lay ? m->lay : &layout_none;
                 if (m->who == MSG_USER) {
                     int bw = L->max_w + 2 * BUB_PAD_X;
                     if (bw < 96) bw = 96;
@@ -2355,7 +2711,9 @@ void draw_chat(ChatView* v) {
     else h[n++] = (Hint){BTN_CROSS, S_WRITE}, h[n++] = (Hint){BTN_SQUARE, S_TALK_HOLD};
     h[n++] = (Hint){BTN_TRIANGLE, S_NEW_CHAT};
     if (n_msgs) h[n++] = (Hint){BTN_UPDOWN, S_SCROLL};
+#ifndef GARLIC_27B   // (the 27B has no voice mode: L1 only says so)
     if (!v->generating) h[n++] = (Hint){BTN_L1, S_VOICE_MODE};
+#endif
     if (v->can_run && !v->generating) h[n++] = (Hint){BTN_R1, S_PY_RUN};
     if (!v->generating) h[n++] = (Hint){BTN_OPTIONS, S_SETTINGS};   // (1.21)
     char right[64];
@@ -2411,8 +2769,14 @@ void draw_loading(float frac, const char* what) {
     // the credits, quiet, under a short line (the same place and spacing as Garlic Imagine's)
     int ccy = SCREEN_H - 72;
     fill(cx - 240, ccy - 22, 480, 1, C_LINE);
+#ifdef GARLIC_27B   // (no voice: no Chatterbox)
+    draw_center(&font_small, cx, ccy, "Ternary Bonsai  ·  Qwen3.5  ·  Parakeet  ·  Nemotron", C_TEXT_MUTED);
+#else
     draw_center(&font_small, cx, ccy, "Qwen3.5  ·  Parakeet  ·  Nemotron  ·  Chatterbox", C_TEXT_MUTED);
+#endif
 }
+
+int ui_error_other;
 
 void draw_error(const char* what) {
     draw_background();
@@ -2423,6 +2787,10 @@ void draw_error(const char* what) {
     Layout* l = layout_get(&L, what, strlen(what), 1200, &PAL_AI, 1);
     draw_layout_w(l, cx - l->max_w / 2, y + font_big.line + 20, l->max_w);
     draw_center(&font_small, cx, y + font_big.line + 40 + l->height, tr(S_ERROR_HINT), C_TEXT_MUTED);
+    if (ui_error_other) {
+        const Hint h[] = {{BTN_CROSS, S_DUAL_OTHER}};
+        draw_footer(h, 1, NULL);
+    }
 }
 
 // ---- the models folder: which weights the model starts with (main.c model_choose) --------------------------------
@@ -2882,7 +3250,7 @@ void draw_keyboard(const Kb* kb, const char* text, double time) {
     int x0 = px + PANEL_PAD, y = PANEL_Y + PANEL_PAD, y0 = y + FIELD_H + 24;
     int sig = kb->layout | kb->page << 4 | kb->shift << 7 | ui_lang << 8 |
               (kb->dead ? 1 + (int)((uintptr_t)kb->dead % 4093) : 0) << 12;
-    if (!kb_cache) kb_cache = ui_screen_buf();
+    if (!ui_lean && !kb_cache) kb_cache = ui_screen_buf();   // (lean: no memory for it, drawn whole every frame)
     if (sig != kb_cache_sig || !kb_cache) {
         ui_backdrop_draw();
         int rad[4] = {30, 30, 0, 0};

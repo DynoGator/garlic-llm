@@ -26,12 +26,17 @@ void say(const char* fmt, ...);   // the log (main.c)
 // (128 bytes at 52), the size of the part that goes to GPU memory (8 at 180) and the number of tensors (4 at 188);
 // "PMQ5" has 8 uint32 more, the last one flags (bit 2: the last record is the table of token ids, fmt 7); then 36
 // bytes per tensor: offset and size (8 each), rows and columns (4 each), scales (8), format (4).
+// The 27B's (pc/convert_27b.py): "PMT5", the same first 192 bytes, then 16 uint32 (the 9th flags, at 224: 4 the ids
+// record, 64 the extension's table "PEXT" after the records, 128 the MTP head's "PMTP" after that), the records from
+// 256. The file goes on past the records' last byte: the extension's range (8 + 8 at 32 of "PEXT", 48 bytes and its
+// records) and the head's (8 + 8 at 8 of "PMTP").
 #define IDX_PATH 52
 // mtp.idx (pc/convert_9b_q4s.py --mtp): "PMTP", the draft rows (4), the weights path (128 at 8), the size of the
 // tensors (8 at 136) and of the draft table (8 at 144), the number of tensors (4 at 152), then their records.
 #define MTP_PATH 8
 #define PATH_LEN 128
 #define FMT_EMBED_ROWS 4
+#define FMT_T27_EMBED 10   // (the 27B's embedding rows on the disk, the first record as the 9B's)
 
 static uint8_t* slurp(const char* path, size_t* size) {   // a whole index; NULL if missing, empty or unreadable
     int f = open(path, O_RDONLY | O_BINARY);
@@ -89,15 +94,21 @@ static int path_file(const uint8_t* p, char* out, int n) {
 typedef struct {
     uint8_t* d;
     size_t size;
-    uint32_t n, rec0, flags;
+    uint32_t n, rec0, flags, t27;
 } Idx;
 
+static int idx_magic(const uint8_t* d) {   // 1 for a model index's magic
+    return !memcmp(d, "PMQ5", 4) || !memcmp(d, "PMDL", 4) || !memcmp(d, "PMT5", 4);
+}
+
 static int idx_parse(Idx* x) {
-    if (!x->d || x->size < 192 || (memcmp(x->d, "PMQ5", 4) && memcmp(x->d, "PMDL", 4))) return -1;
+    if (!x->d || x->size < 192 || !idx_magic(x->d)) return -1;
     int q5 = !memcmp(x->d, "PMQ5", 4);
+    x->t27 = !memcmp(x->d, "PMT5", 4);
     x->n = u32_at(x->d + 188);
-    x->rec0 = q5 ? 224 : 192;
-    x->flags = q5 && x->size >= 224 ? u32_at(x->d + 220) : 0;
+    x->rec0 = x->t27 ? 256 : q5 ? 224 : 192;
+    if (x->size < x->rec0) return -1;
+    x->flags = x->t27 ? u32_at(x->d + 224) : q5 ? u32_at(x->d + 220) : 0;
     if (!x->n || x->n > 1000000 || x->size < x->rec0 + (size_t)x->n * 36) return -1;
     return 0;
 }
@@ -110,6 +121,16 @@ static uint64_t idx_end(const Idx* x) {   // the end of the last tensor: the wei
         const uint8_t* r = idx_rec(x, i);
         uint64_t e = u64_at(r) + u64_at(r + 8);
         if (e > end) end = e;
+    }
+    size_t at = x->rec0 + (size_t)x->n * 36;   // (the 27B: its extension, then its MTP head, after the core)
+    if (x->t27 && (x->flags & 64) && at + 48 <= x->size && !memcmp(x->d + at, "PEXT", 4)) {
+        uint64_t e = u64_at(x->d + at + 32) + u64_at(x->d + at + 40);
+        if (e > end) end = e;
+        at += 48 + (size_t)u32_at(x->d + at + 4) * 36;
+        if ((x->flags & 128) && at + 24 <= x->size && !memcmp(x->d + at, "PMTP", 4)) {
+            e = u64_at(x->d + at + 8) + u64_at(x->d + at + 16);
+            if (e > end) end = e;
+        }
     }
     return end;
 }
@@ -137,7 +158,7 @@ int model_idx_file(const char* idx_path, char* out, int n) {
     size_t size;
     uint8_t* d = slurp(idx_path, &size);
     int r = -1;
-    if (d && size >= 192 && (!memcmp(d, "PMQ5", 4) || !memcmp(d, "PMDL", 4))) r = path_file(d + IDX_PATH, out, n);
+    if (d && size >= 192 && idx_magic(d)) r = path_file(d + IDX_PATH, out, n);
     else if (d && size >= 156 && !memcmp(d, "PMTP", 4)) r = path_file(d + MTP_PATH, out, n);
     free(d);
     return r;
@@ -225,7 +246,7 @@ int model_check(const char* idx_path, const char* dir, char* why, int why_n, cha
         const uint8_t* ids = idx_rec(&b, b.n - 1);
         const uint8_t* emb = idx_rec(&b, 0);
         uint64_t off = u64_at(ids), count = u32_at(ids + 16);
-        uint32_t bound = u32_at(emb + 32) == FMT_EMBED_ROWS ? u32_at(emb + 16) : 0;   // the input embedding's rows
+        uint32_t bound = u32_at(emb + 32) == (b.t27 ? FMT_T27_EMBED : FMT_EMBED_ROWS) ? u32_at(emb + 16) : 0;
         int f = bound ? open(p, O_RDONLY | O_BINARY) : -1;
         uint32_t* buf = f >= 0 ? malloc(1 << 16) : NULL;
         uint64_t done = 0, bad = 0;

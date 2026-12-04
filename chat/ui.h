@@ -46,7 +46,9 @@ typedef enum {
     S_THINK_SHORT, S_THINK_NORMAL, S_THINK_LONG, S_API_AUTOSTART, S_API_NOW_ON, S_API_NOW_OFF, S_API_KEY_SWITCH, S_API_KEY_DESC, S_API_KEY,
     S_API_NO_KEY, S_API_NEW_KEY, S_API_NEW_KEY_DESC, S_API_KEY_MADE, S_API_QR_ROW, S_API_QR_DESC, S_QR_TITLE,
     S_QR_SCAN, S_QR_APPS, S_HELP_CROSS, S_HELP_SQUARE, S_HELP_CIRCLE, S_HELP_L1, S_HELP_R1, S_HELP_R3, S_HELP_L2R2,
-    S_HELP_L3, S_HELP_UPDOWN, S_HELP_KB,
+    S_HELP_L3, S_HELP_UPDOWN, S_HELP_KB, S_PY_NO_MEMORY, S_PY_UNAVAILABLE, S_MEM_LOW,
+    S_DUAL_ROW, S_DUAL_ROW_DESC, S_DUAL_FAST, S_DUAL_SMART, S_DUAL_SWITCHING, S_DUAL_FAILED, S_DUAL_OTHER,
+    S_NEO_ROW, S_NEO_ROW_DESC, S_NEO_NEXT_START,
     N_STRINGS
 } StrId;
 const char* tr(StrId id);
@@ -108,8 +110,22 @@ void ui_backdrop_draw(void);
 uint32_t* ui_screen_buf(void);
 int ui_screen_pool_mb(void);
 void ui_free_caches(void);      // gives back the backdrop and keyboard copies (8 MB each); they return when needed
+// The lean build: the backdrop of modal screens only when taken here (at the end of start-up, if there is room)
+int ui_backdrop_reserve(void);
+// The lean build's savings (screen copies 16 MiB, no keyboard picture, backdrop at start-up only): 1 in the lean build
+// until main.c finds a second block of direct memory (the normal mode), 0 otherwise
+extern int ui_lean;
+// Memory of the text (ui.c): the reserve taken again, whether it was used since the last call, and how many
+// allocations failed and how many of the 8 reserve pieces are left; the glyphs read from the font files.
+void ui_mem_reserve(void);
+int ui_mem_low(void);
+void ui_mem_stats(unsigned* failed, int* reserve);
+void ui_font_stats(unsigned* reads, unsigned* failed);
+void msgs_drop_old(int keep);
+extern int ui_alloc_fail_every;   // (tests: every Nth allocation of the text fails)
 void draw_loading(float frac, const char* what);
 void draw_error(const char* what);
+extern int ui_error_other;   // (main.c show_error, the package with both models) its footer: Cross opens the other one
 // The models folder (main.c): the list of models to start (names[0] is the built-in one), a smaller line under each
 // name (notes), sel selected; then, for a chosen model that cannot be used, its name and the file at fault (detail).
 void draw_models(const char* const* names, const char* const* notes, int n, int sel);

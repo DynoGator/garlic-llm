@@ -1,8 +1,15 @@
 // Host test for chat/api_run.inc (the API's model side), with a mock engine and tokenizer, so the job logic runs
 // without the PS4. The real file is included as main.c includes it. Every test runs twice: one token per step
 // (engine_run), and several per step as with the MTP head (engine_spec_step).
-// Build and run: gcc -std=gnu99 -Wall -Wextra -g -fsanitize=address,undefined -I chat tests/api_run_test.c chat/api_proto.c -o build/api_run_test && build/api_run_test
+// chat/api_proto.c is included too, so that its allocations can be made to fail (test_alloc_failures).
+// Build and run: gcc -std=gnu99 -Wall -Wextra -g -fsanitize=address,undefined -I chat tests/api_run_test.c -o build/api_run_test && build/api_run_test
 // (on Windows: zig cc instead of gcc, -fsanitize=undefined only)
+// The 27B's side: the same with -DGARLIC_27B (-o build/api_run27_test). Its kept state is the engine's parked state
+// (engine_park_save), and a mock model with a state of its own answers (test27_*): every request is run twice from the
+// same point, from the kept state and reading the whole prompt, and the two answers must be the same.
+// The 9B's second kept state (the engine's pin, with a second block of GPU memory) has a mock model too (test_pin).
+// The 9B's conversation on the disk (chat/conv_disk.c, included here with its real files, in the folder given as the
+// first argument, or build): test_conv.
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -27,21 +34,174 @@ typedef struct {
     struct {
         uint64_t ws_begin, ws_end;   // the dictation's work memory (0, 0: none, so the API keeps no state)
     } asr;
+#ifdef GARLIC_27B
+    int packs, pack_cur;          // (no lm_head slot: engine_lm_pack is never called)
+    int park_n;                   // the parked state (engine.h park_*)
+    uint32_t park_floor;
+    uint32_t park_reach;          // the test's: the park's floor, 0 = no place for it
+#else
+    uint64_t pin_cap;             // the second kept state's place (engine.h pin_*; 0: none, as without a second block)
+    int pin_n;
+#endif
 } MockEngine;
-static MockEngine eng = {1, 4096, 1005, EOS2, "", {0, 0}};
+static MockEngine eng = {.qwen35 = 1, .ctx_limit = 4096, .eos = 1005, .eos2 = EOS2};
 static int api_snap_n;   // (main.c's)
 static int saves, restores, restored_at;   // the state copies of the mock engine, and where reading went on after one
+#ifndef GARLIC_27B
+// ---- the 9B: a mock model with a state worth keeping ---------------------------------------------------------------
+// The model's state is a hash of every id fed, in order (m_state); its attention cache the ids by position (m_kv).
+// With model_on it draws every token from both (m_draw): a state put back at the wrong place, or a cache that
+// something else wrote meanwhile, gives another reply than reading the whole prompt. The two kept states are copies
+// of m_state: the dictation memory's (m_snap) and the engine's pin (m_pin), which a write before it drops.
+static int model_on, pin_saves, pin_loads;
+static uint32_t m_state, m_kv[65536], m_snap, m_pin;
+static uint32_t m_mix(uint32_t h, uint32_t v) {
+    h ^= v + 0x9e3779b9u + (h << 6) + (h >> 2);
+    return h * 0x85ebca6bu;
+}
+static void m_feed(uint32_t id, int p) {
+    m_state = m_mix(m_state, id);
+    m_kv[p] = id;
+}
+static uint32_t m_draw(int p, float temperature, unsigned sd) {   // the token after position p
+    (void)temperature, (void)sd;   // (the 9B's seed moves on with every piece read: the tests draw at temperature 0)
+    uint32_t h = m_state;
+    for (int q = 0; q <= p; q++) h = m_mix(h, m_kv[q]);
+    h = m_mix(h, 7);
+    return h % 40 == 0 ? IM_END : 'a' + 1 + h % 26;
+}
+static void m_touch(MockEngine* e, int pos0, int n) {   // (engine_kv_touch)
+    (void)n;
+    if (e->pin_n && pos0 < e->pin_n) e->pin_n = 0;
+}
 static uint64_t engine_state_size(const MockEngine* e) {
     (void)e;
     return 4096;
 }
+// (with a real work memory, test_conv's m_ws, the state's 4096 bytes are there: the state itself and words that
+// follow from it, so a state read back from the disk is the one that was kept or is seen not to be)
 static int engine_state_copy(MockEngine* e, uint64_t buf, int save) {
     (void)e;
-    (void)buf;
-    if (save) saves++;
-    else restores++, restored_at = -2;   // (the next prompt call says where it goes on)
+    uint32_t* w = (uint32_t*)(uintptr_t)buf;
+    if (save) {
+        saves++, m_snap = m_state;
+        for (int i = 0; w && i < 1024; i++) w[i] = i ? m_mix(m_state, (uint32_t)i) : m_state;
+    } else {
+        if (w) m_snap = w[0];
+        for (int i = 1; w && i < 1024; i++)
+            if (w[i] != m_mix(m_snap, (uint32_t)i)) m_snap ^= 0x5a5a5a5au;
+        restores++, restored_at = -2, m_state = m_snap;   // (the next prompt call says where it goes on)
+    }
     return 0;
 }
+// ---- the conversation on the disk: the real files, the mock model's cache and state --------------------------------
+#include "../chat/conv_disk.c"
+static char conv_prefix[400] = "build/api_run_test_conv";
+#define API_CONV_PREFIX conv_prefix
+static int conv_on, conv_loads;        // the mock's cache is one that is kept; caches read back from the disk
+static uint32_t m_model = 1;           // (another model: another name in the files)
+static uint64_t m_weights = 5;         // (the hash of the weights file's pieces; 0: the file cannot be read)
+static const char* m_app = "1.21";
+static uint32_t m_ws[1024];            // the dictation's work memory, when the test gives it one
+static const char* app_version(void) { return m_app; }
+static uint32_t engine_conv_pos_bytes(const MockEngine* e) {
+    (void)e;
+    return conv_on ? 4 : 0;
+}
+static int engine_conv_runs(void* e, uint32_t pos0, uint32_t n, ConvRunFn run, void* io) {
+    (void)e;
+    return pos0 + n > 65536 ? -1 : run(io, &m_kv[pos0], 4ull * n);
+}
+static void engine_conv_sig(const MockEngine* e, const char* app, ConvSig* sig) {
+    memset(sig, 0, sizeof(*sig));
+    sig->format = CONV_FORMAT, sig->per_pos = 4, sig->state_bytes = (uint32_t)engine_state_size(e);
+    sig->idx_hash = m_model, sig->weights_hash = m_weights;
+    if (!m_weights) sig->per_pos = 0;
+    snprintf(sig->app, sizeof(sig->app), "%s", app);
+}
+static void engine_conv_loaded(MockEngine* e, int n) {
+    m_touch(e, 0, n);
+    conv_loads++;
+}
+static int engine_pin_save(MockEngine* e, int n) {
+    e->pin_n = 0;
+    if (!e->pin_cap || n <= 0) return -1;
+    m_pin = m_state;
+    e->pin_n = n;
+    pin_saves++;
+    return 0;
+}
+static int engine_pin_load(MockEngine* e) {
+    if (!e->pin_n) return -1;
+    m_state = m_pin;
+    pin_loads++, restored_at = -2;
+    return 0;
+}
+static void engine_pin_drop(MockEngine* e) { e->pin_n = 0; }
+#endif
+#ifdef GARLIC_27B
+#include "code_mode.h"
+static int engine_lm_pack(MockEngine* e, int code) {
+    (void)e, (void)code;
+    return 0;
+}
+
+// ---- the 27B: the engine's parked state, and a mock model with a state worth keeping ------------------------------
+// The model's "Gated DeltaNet state" is a hash of every id fed, in order (m_state); its attention cache the ids by
+// position (m_kv); its windowed layers a ring of M_RING slots that a position sees M_WIN back (m_ring: position, id).
+// With model_on it draws every token from all three (m_draw): a state put back at the wrong place, a cache that
+// something else wrote meanwhile, a ring not put back or a seed that differs give another reply than reading the whole
+// prompt. The park is where the engine's is: writes past park_reach reach it (they spoil m_park, and drop it).
+#define M_WIN 48
+#define M_RING 64
+static int model_on, park_rings_off;   // (park_rings_off: a park without the rings, to see that the test notices)
+static uint32_t m_state, m_kv[32768], m_ring[M_RING][2];
+static struct {
+    uint32_t state, ring[M_RING][2];
+} m_park;
+static uint32_t m_mix(uint32_t h, uint32_t v) {
+    h ^= v + 0x9e3779b9u + (h << 6) + (h >> 2);
+    return h * 0x85ebca6bu;
+}
+static void m_feed(uint32_t id, int p) {
+    m_state = m_mix(m_state, id);
+    m_kv[p] = id;
+    m_ring[p % M_RING][0] = (uint32_t)p, m_ring[p % M_RING][1] = id;
+}
+static uint32_t m_draw(int p, float temperature, unsigned sd) {   // the token after position p
+    uint32_t h = m_state;
+    for (int q = 0; q <= p; q++) h = m_mix(h, m_kv[q]);
+    for (int q = p - M_WIN + 1 > 0 ? p - M_WIN + 1 : 0; q <= p; q++)
+        h = m_mix(h, m_ring[q % M_RING][0] == (uint32_t)q ? m_ring[q % M_RING][1] : 0xdeadu);
+    if (temperature > 0.0f) h = m_mix(h, sd);
+    h = m_mix(h, 7);
+    return h % 40 == 0 ? IM_END : 'a' + 1 + h % 26;
+}
+static void m_touch(MockEngine* e, int pos0, int n) {   // (engine_kv_touch)
+    if (e->park_n && (pos0 < e->park_n || pos0 + n > (int)e->park_floor)) e->park_n = 0;
+    if (e->park_reach && pos0 + n > (int)e->park_reach) m_park.state ^= 0x5bd1e995u;   // (the cache wrote there)
+}
+static int engine_park_room(const MockEngine* e, int n, uint32_t* reach) {
+    if (reach) *reach = e->park_reach;
+    return e->park_reach && n > 0 && n <= (int)e->park_reach;
+}
+static int engine_park_save(MockEngine* e, int n) {
+    e->park_n = 0;
+    if (!engine_park_room(e, n, NULL)) return -1;
+    m_park.state = m_state;
+    memcpy(m_park.ring, m_ring, sizeof(m_ring));
+    e->park_n = n, e->park_floor = e->park_reach;
+    saves++;
+    return 0;
+}
+static int engine_park_load(MockEngine* e) {
+    if (!e->park_n) return -1;
+    m_state = m_park.state;
+    if (!park_rings_off) memcpy(m_ring, m_park.ring, sizeof(m_ring));
+    restores++, restored_at = -2;
+    return 0;
+}
+#endif
 typedef struct {
     int dummy;
 } Tokenizer;
@@ -69,6 +229,7 @@ static int think_on, think_cap = 1024;
 static float first_temp, last_temp;   // the temperature of the prompt, and of the last step
 static int close_fed;                 // ids fed in one go after the prompt (the closing sentence of a cut reasoning)
 static uint32_t prompt_last;          // the prompt's last id
+static uint32_t prompt_hash;          // all of the prompt's ids (test_alloc_failures: never a prompt cut short)
 
 // Scripted reply: the model emits script[k], then IM_END. Tokens 500/501 are the two halves of "é".
 static const uint32_t* script;
@@ -103,7 +264,7 @@ static double now(void) { return 0; }
 static int prompt_phase;   // between api_chat_begin and api_chat_reply: the engine reads the prompt
 static void api_chat_begin(void) {   // (the real one clears the conversation)
     chat_begun++, msgs_cleared++;
-    prompt_phase = 1, prompt_len_seen = 0;
+    prompt_phase = 1, prompt_len_seen = 0, prompt_hash = 0;
 }
 static void api_chat_reply(void) {   // (the reply begins with the token the prompt's last piece drew)
     chat_replies++, prompt_phase = 0;
@@ -114,7 +275,10 @@ static void api_chat_end(void) { chat_ended++, prompt_phase = 0; }
 static int tok_encode(const Tokenizer* t, const char* s, uint32_t* out, int max);
 // as main.c
 static int encode_into(uint32_t* ids, int n, int max, const char* text) { return n + tok_encode(&tok, text, ids + n, max - n); }
-static void engine_reset(MockEngine* e) { (void)e; }
+static void engine_reset(MockEngine* e) {
+    (void)e;
+    m_state = 0;
+}
 
 // one byte per token (id = byte + 1), so prompts are easy to count
 static int tok_encode(const Tokenizer* t, const char* s, uint32_t* out, int max) {
@@ -156,6 +320,7 @@ static int engine_run(MockEngine* e, const uint32_t* tokens, int n, int pos0, fl
         if (pos0 == 0) next_pos = 0;
         if (restored_at == -2) restored_at = pos0, next_pos = pos0;
         prompt_len_seen += n, first_temp = temperature, prompt_last = tokens[n - 1];
+        for (int k = 0; k < n; k++) prompt_hash = prompt_hash * 31 + tokens[k];
     } else {
         if (n > 1) close_fed++;
         fed += n;
@@ -167,6 +332,9 @@ static int engine_run(MockEngine* e, const uint32_t* tokens, int n, int pos0, fl
     if (prompt_phase) *next = script_k < script_len ? script[script_k] : IM_END;   // (taken when the reply begins)
     else if (script_k < script_len) *next = script[script_k++];
     else *next = IM_END;
+    m_touch(e, pos0, n);
+    for (int k = 0; k < n; k++) m_feed(tokens[k], pos0 + k);
+    if (model_on) *next = m_draw(pos0 + n - 1, temperature, sd);
     return 0;
 }
 
@@ -186,7 +354,27 @@ static int engine_spec_step(MockEngine* e, uint32_t tk, int pos0, float temperat
         return -1;
     }
     int k = 0;
+    // as engine_spec27.inc: rows pos0 .. pos0 + K checked (written), row r drawn with seed + r, no special token drafted
+    m_touch(e, pos0, 1 + (spec_keep < max_new - 1 ? spec_keep : max_new - 1));
+    m_feed(tk, pos0);
+    if (model_on) {
+        uint32_t d = m_draw(pos0, temperature, sd);
+        while (k < spec_keep && k < max_new - 1 && d < 1000) {
+            out[k] = d;
+            m_feed(d, pos0 + 1 + k);
+            k++;
+            d = m_draw(pos0 + k, temperature, sd + (unsigned)k);
+        }
+        *n_out = k;
+        if (pos0 != next_pos) pos_errors++;
+        if (pos0 + 1 + k > e->ctx_limit) ctx_errors++;
+        next_pos += 1 + k;
+        fed += 1 + k;
+        *next = d;
+        return 0;
+    }
     while (k < spec_keep && k < max_new - 1 && script_k < script_len) out[k++] = script[script_k++];
+    for (int i = 0; i < k; i++) m_feed(out[i], pos0 + 1 + i);
     *n_out = k;
     if (pos0 != next_pos) pos_errors++;
     if (pos0 + 1 + k > e->ctx_limit) ctx_errors++;
@@ -197,7 +385,20 @@ static int engine_spec_step(MockEngine* e, uint32_t tk, int pos0, float temperat
     return 0;
 }
 
+static int caches_freed;   // (ui.c's: the modal screens' copies given back, before a request is read once more)
+static void ui_free_caches(void) { caches_freed++; }
+
+// Allocations of api_proto.c and api_run.inc: the fail_alloc_at-th one fails (0: none)
+static int fail_alloc_at, alloc_n;
+static int alloc_fails(void) { return fail_alloc_at && ++alloc_n == fail_alloc_at; }
+static void* test_malloc(size_t n) { return alloc_fails() ? NULL : malloc(n); }
+static void* test_realloc(void* p, size_t n) { return alloc_fails() ? NULL : realloc(p, n); }
+#define malloc(n) test_malloc(n)
+#define realloc(p, n) test_realloc(p, n)
+#include "api_proto.c"
 #include "api_run.inc"
+#undef malloc
+#undef realloc
 
 // ---- test helpers --------------------------------------------------------------------------------------------------
 static int fails, checks;
@@ -220,6 +421,9 @@ static void run_job(const char* body, const uint32_t* sc, int sc_len) {
     fed = 0;
     close_fed = 0;
     saves = restores = 0, restored_at = -1;
+#ifndef GARLIC_27B
+    pin_saves = pin_loads = 0;
+#endif
     ApiJob job;
     memset(&job, 0, sizeof(job));
     job.body = (char*)body;
@@ -435,7 +639,7 @@ static void test_stop(void) {
 }
 
 // The prompt's limit is counted in tokens, and nothing is ever written past api_ids.
-static char big[40000];
+static char big[API_IDS + 16384];
 static const char* long_body(int text_bytes, int empty_messages, int max_tokens) {
     size_t n = (size_t)sprintf(big, "{\"messages\":[{\"role\":\"user\",\"content\":\"");
     memset(big + n, 'x', (size_t)text_bytes);
@@ -449,10 +653,12 @@ static const char* long_body(int text_bytes, int empty_messages, int max_tokens)
 static void test_long_prompt(void) {
     int cleared = msgs_cleared, begun = chat_begun;
     // many messages without text after a long one: once more ids than api_ids holds (it used to write past it)
-    run_job(long_body(15000, 509, 1), NULL, 0);
+    run_job(long_body(API_IDS - 1768, 509, 1), NULL, 0);
     CHECK(strncmp(wire, "HTTP/1.1 400 Bad Request", 23) == 0);
     CHECK(strstr(wire, "context_length_exceeded") != NULL);
-    CHECK(strstr(error_message(), "However, your messages take more than 16256 tokens.") != NULL);
+    char over[96];
+    snprintf(over, sizeof(over), "However, your messages take more than %d tokens.", API_IDS - API_TAIL);
+    CHECK(strstr(error_message(), over) != NULL);
     CHECK(engine_calls == 0);
     CHECK(msgs_cleared == cleared && chat_begun == begun);
 
@@ -466,7 +672,7 @@ static void test_long_prompt(void) {
     CHECK(strstr(wire, "\"content\":\"OK\"") != NULL);
 
     // text that does not fit the ids at all (the encoder stops at the limit: never a cut prompt)
-    run_job(long_body(16400, 0, 1), NULL, 0);
+    run_job(long_body(API_IDS + 16, 0, 1), NULL, 0);
     CHECK(strstr(wire, "context_length_exceeded") != NULL);
     eng.ctx_limit = 4096;
 
@@ -829,9 +1035,17 @@ static void test_big_agent_request(void) {
 }
 
 // ---- the kept state of the prompt's beginning -------------------------------------------------------------------------
+static void snap_room(int on) {   // room for the copy (the 9B: the dictation's memory; the 27B: a place for the park)
+#ifdef GARLIC_27B
+    eng.park_reach = on ? 3072 : 0;
+#else
+    eng.asr.ws_end = on ? 1 << 20 : 0;
+#endif
+}
+
 static void test_kept_state(void) {
     static const uint32_t plain[] = {'O' + 1, 'K' + 1};
-    eng.asr.ws_end = 1 << 20;   // (room for the copy)
+    snap_room(1);
     api_snap_n = 0;
     run_job("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", plain, 2);
     CHECK(prompt_len_seen == 27 && saves == 1 && restores == 0);
@@ -864,11 +1078,644 @@ static void test_kept_state(void) {
             "{\"role\":\"tool\",\"content\":\"18 C\"}]," WEATHER_TOOL "}", plain, 2);
     CHECK(kept > 0 && restores == 1 && restored_at == kept && saves == 0 && api_snap_n == kept);
 
-    eng.asr.ws_end = 0;   // no room: nothing is kept
+    snap_room(0);   // no room: nothing is kept
     api_snap_n = 0;
     run_job("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", plain, 2);
     CHECK(saves == 0 && api_snap_n == 0 && prompt_len_seen == 27);
 }
+
+#ifndef GARLIC_27B
+// ---- the 9B: the second kept state, where the instructions end (the engine's pin) ---------------------------------
+// The reply's text of the last answer
+static void reply_text(char* out, size_t cap) {
+    const char* m = strstr(wire, "\"content\":\"");
+    const char* e = m ? strchr(m + 11, '"') : NULL;
+    out[0] = 0;
+    if (m && e && (size_t)(e - m - 11) < cap) snprintf(out, cap, "%.*s", (int)(e - m - 11), m + 11);
+}
+
+// A request whose system message is sys_len bytes of fill, with the messages after it and the rest of the body
+static const char* pin_body(char* b, size_t cap, int sys_len, char fill, const char* messages, const char* rest) {
+    size_t n = (size_t)snprintf(b, cap, "{\"messages\":[{\"role\":\"system\",\"content\":\"");
+    memset(b + n, fill, (size_t)sys_len);
+    n += (size_t)sys_len;
+    snprintf(b + n, cap - n, "\"},%s],\"temperature\":0,\"max_tokens\":24%s}", messages, rest);
+    return b;
+}
+
+static void pin_none(void) {   // nothing kept from the requests before
+    api_snap_n = 0, api_pin_n = 0, eng.pin_n = 0;
+}
+
+static void test_pin(void) {
+    static char b1[4096], b2[4096], b3[4096], bt[4096], r_pin[256], r_all[256], r_bad[256];
+    const char* q1 = "{\"role\":\"user\",\"content\":\"the first task\"}";
+    const char* q2 = "{\"role\":\"user\",\"content\":\"another task entirely\"}";
+    const int S = 600 + 10;   // <im_start> "system\n" 600 bytes <im_end> "\n"
+    snap_room(1);
+    eng.pin_cap = 1 << 20;
+    pin_none();
+    model_on = 1;
+
+    // the first request: the state after the instructions goes to the second place, the conversation's to the first
+    run_job(pin_body(b1, sizeof(b1), 600, 's', q1, ""), NULL, 0);
+    CHECK(strncmp(wire, "HTTP/1.1 200 OK", 15) == 0);
+    CHECK(pin_saves == 1 && api_pin_n == S && eng.pin_n == S && pin_loads == 0);
+    CHECK(saves == 1 && restores == 0 && api_snap_n > S);
+    int whole1 = prompt_len_seen;
+
+    // another conversation with the same instructions: the first copy does not match, the reading begins at the
+    // instructions' end, and this conversation's state is kept in its turn
+    run_job(pin_body(b2, sizeof(b2), 600, 's', q2, ""), NULL, 0);
+    reply_text(r_pin, sizeof(r_pin));
+    int read_pin = prompt_len_seen, snap2 = api_snap_n;
+    CHECK(pin_loads == 1 && restores == 0 && restored_at == S && pin_saves == 0 && eng.pin_n == S);
+    CHECK(saves == 1 && snap2 > S);
+    CHECK(strstr(wire, "\"cached_tokens\":610") != NULL || strstr(wire, "cached_tokens") == NULL);
+    // the same request with nothing kept: the whole prompt read, the same reply
+    pin_none();
+    run_job(b2, NULL, 0);
+    reply_text(r_all, sizeof(r_all));
+    CHECK(pin_loads == 0 && restores == 0 && prompt_len_seen == read_pin + S);
+    CHECK(r_all[0] && !strcmp(r_pin, r_all));
+    CHECK(pin_saves == 1 && api_pin_n == S && api_snap_n == snap2);
+
+    // that conversation goes on: its own copy is the one used, and the instructions' state stays
+    snprintf(b3, sizeof(b3), "%s,{\"role\":\"assistant\",\"content\":\"done\"},"
+             "{\"role\":\"user\",\"content\":\"and now?\"}", q2);
+    run_job(pin_body(bt, sizeof(bt), 600, 's', b3, ""), NULL, 0);
+    CHECK(restores == 1 && restored_at == snap2 && pin_loads == 0 && pin_saves == 0 && eng.pin_n == S);
+
+    // back to the first conversation: from the instructions' end again
+    run_job(b1, NULL, 0);
+    CHECK(pin_loads == 1 && restored_at == S && prompt_len_seen == whole1 - S && pin_saves == 0);
+
+    // (the test notices a second state that is not the one after the instructions: another reply)
+    api_snap_n = 0;
+    m_pin ^= 0x1234u;
+    run_job(b2, NULL, 0);
+    reply_text(r_bad, sizeof(r_bad));
+    CHECK(pin_loads == 1 && strcmp(r_bad, r_all) != 0);
+    m_pin ^= 0x1234u;
+
+    // other instructions: read from the start (the engine drops the state: a write before it), and theirs kept
+    run_job(pin_body(b3, sizeof(b3), 600, 't', q1, ""), NULL, 0);
+    CHECK(pin_loads == 0 && restores == 0 && prompt_len_seen == whole1);
+    CHECK(pin_saves == 1 && api_pin_n == S && eng.pin_n == S && api_pin_ids[10] == (uint32_t)'t' + 1);
+
+    // the chat ran the model from the start meanwhile (main.c sets api_snap_n to 0; the engine drops its state)
+    api_snap_n = 0;
+    m_touch(&eng, 0, 1);
+    run_job(b3, NULL, 0);
+    CHECK(pin_loads == 0 && restores == 0 && prompt_len_seen == whole1 && pin_saves == 1 && api_pin_n == S);
+
+    // dictation or the voice used the first copy's memory, not the model's cache: the instructions' state stands
+    api_snap_n = 0;
+    run_job(b3, NULL, 0);
+    CHECK(pin_loads == 1 && restored_at == S && prompt_len_seen == whole1 - S);
+
+    // instructions shorter than API_PIN_MIN: read from the start, and no second state for them
+    run_job(pin_body(bt, sizeof(bt), API_PIN_MIN - 11, 'u', q1, ""), NULL, 0);
+    CHECK(pin_loads == 0 && pin_saves == 0 && eng.pin_n == 0 && saves == 1);
+    run_job(pin_body(bt, sizeof(bt), API_PIN_MIN - 10, 'u', q1, ""), NULL, 0);
+    CHECK(pin_saves == 1 && api_pin_n == API_PIN_MIN);
+
+    // with tools, the instructions are the message that holds them, with the request's system text
+    const char* weather = "{\"role\":\"user\",\"content\":\"Weather?\"}";
+    run_job(pin_body(bt, sizeof(bt), 600, 's', weather, "," WEATHER_TOOL), NULL, 0);
+    int T = api_pin_n;
+    CHECK(pin_saves == 1 && T > S && eng.pin_n == T && pin_loads == 0);
+    run_job(pin_body(bt, sizeof(bt), 600, 's', q2, "," WEATHER_TOOL), NULL, 0);
+    CHECK(pin_loads == 1 && restored_at == T && pin_saves == 0);
+    // tool results at the prompt's end after the instructions' state: this conversation's state is kept too
+    api_snap_n = 0;
+    snprintf(b3, sizeof(b3), "%s,{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_1\",\"type\":"
+             "\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{}\"}}]},"
+             "{\"role\":\"tool\",\"content\":\"18 C\"}", weather);
+    run_job(pin_body(bt, sizeof(bt), 600, 's', b3, "," WEATHER_TOOL), NULL, 0);
+    CHECK(pin_loads == 1 && restored_at == T && saves == 1 && api_snap_n > T);
+    // the same system text without the tools is another message: read from the start
+    run_job(pin_body(bt, sizeof(bt), 600, 's', q2, ""), NULL, 0);
+    CHECK(pin_loads == 0 && restores == 0 && pin_saves == 1 && api_pin_n == S);
+
+    // an engine error while the prompt is read: neither state is kept
+    api_snap_n = 0;
+    fail_engine_at = 2;
+    run_job(b1, NULL, 0);
+    fail_engine_at = -1;
+    CHECK(strncmp(wire, "HTTP/1.1 500", 12) == 0 && api_pin_n == 0 && eng.pin_n == 0 && api_snap_n == 0);
+
+    // the client leaves while the instructions are read: nothing is kept of a prompt half read
+    run_job(pin_body(bt, sizeof(bt), 600, 'v', q1, ""), NULL, 0);   // (other instructions: from the start)
+    CHECK(pin_saves == 1 && api_pin_n == S);
+    pin_none();
+    client_left = 1;
+    run_job(b1, NULL, 0);
+    client_left = 0;
+    CHECK(pin_saves == 0 && api_pin_n == 0 && saves == 0);
+
+    // no place for the second state (no second block of GPU memory): read and kept as ever
+    eng.pin_cap = 0;
+    pin_none();
+    run_job(b1, NULL, 0);
+    reply_text(r_pin, sizeof(r_pin));
+    CHECK(pin_saves == 0 && pin_loads == 0 && api_pin_n == 0 && saves == 1 && prompt_len_seen == whole1);
+    run_job(b2, NULL, 0);
+    reply_text(r_bad, sizeof(r_bad));
+    CHECK(pin_loads == 0 && restores == 0 && prompt_len_seen == read_pin + S && !strcmp(r_bad, r_all));
+
+    model_on = 0;
+    pin_none();
+    snap_room(0);
+}
+
+// ---- the 9B: the conversation on the disk ---------------------------------------------------------------------------
+static void conv_wipe(void) {   // no file, nothing in memory, the store not opened yet
+    char path[512];
+    for (int s = 0; s < CONV_SLOTS_MAX; s++) {
+        snprintf(path, sizeof(path), "%s%d.pt", conv_prefix, s), remove(path);
+        snprintf(path, sizeof(path), "%s%d.kv", conv_prefix, s), remove(path);
+        snprintf(path, sizeof(path), "%s%d.pt.tmp", conv_prefix, s), remove(path);
+    }
+    snprintf(path, sizeof(path), "%s.use", conv_prefix), remove(path);
+    api_conv_state = 0, api_conv_n = 0;
+    pin_none();
+}
+// The app closes and opens again: nothing of the model's memory is left, the files are
+static void conv_restart(void) {
+    pin_none();
+    api_conv_state = 0, api_conv_n = 0;
+    m_state = 0x77777777u;
+    memset(m_kv, 0xAB, sizeof(m_kv));
+    memset(m_ws, 0xCD, sizeof(m_ws));
+}
+static void conv_job(const char* body, char* reply, size_t cap) {   // a request, then what main.c does after it
+    conv_loads = 0;
+    run_job(body, NULL, 0);
+    reply_text(reply, cap);
+    api_conv_keep();
+}
+static long conv_file(int slot, const char* ext) {
+    char path[512];
+    snprintf(path, sizeof(path), "%s%d.%s", conv_prefix, slot, ext);
+    FILE* f = fopen(path, "rb");
+    if (!f) return -1;
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fclose(f);
+    return n;
+}
+
+static void test_conv(void) {
+    static char b1[4096], b1b[4096], b2[4096], b3[4096], hist[4096];
+    static char r1[256], r1b[256], r2[256], r[256], want1b[256], want2[256];
+    const char* q1 = "{\"role\":\"user\",\"content\":\"the first task\"}";
+    const char* q2 = "{\"role\":\"user\",\"content\":\"another task entirely\"}";
+    const int S = 600 + 10;   // (the instructions, as test_pin)
+    eng.asr.ws_begin = (uint64_t)(uintptr_t)m_ws, eng.asr.ws_end = eng.asr.ws_begin + sizeof(m_ws);
+    eng.pin_cap = 0;
+    model_on = 1, conv_on = 1;
+    api_conv_slots = 2, api_conv_quota = 64, api_conv_min = 64;
+    conv_wipe();
+    pin_body(b1, sizeof(b1), 600, 's', q1, "");
+    snprintf(hist, sizeof(hist), "%s,{\"role\":\"assistant\",\"content\":\"done\"},"
+             "{\"role\":\"user\",\"content\":\"and now?\"}", q1);
+    pin_body(b1b, sizeof(b1b), 600, 's', hist, "");
+    pin_body(b2, sizeof(b2), 600, 's', q2, "");
+
+    // what each request answers with nothing kept anywhere (the whole prompt read)
+    conv_on = 0;
+    api_conv_state = 0;
+    run_job(b1b, NULL, 0), reply_text(want1b, sizeof(want1b));
+    pin_none();
+    run_job(b2, NULL, 0), reply_text(want2, sizeof(want2));
+    conv_on = 1;
+    conv_wipe();
+
+    // a first request: read whole, and its copy goes to the disk once it is answered
+    conv_job(b1, r1, sizeof(r1));
+    int whole1 = prompt_len_seen, kept1 = api_snap_n;
+    CHECK(strncmp(wire, "HTTP/1.1 200 OK", 15) == 0 && r1[0]);
+    CHECK(saves == 1 && restores == 0 && conv_loads == 0 && kept1 > S);
+    CHECK(api_conv.slot[0].used && api_conv.slot[0].n == (uint32_t)kept1 && !api_conv.slot[1].used);
+    CHECK(conv_file(0, "pt") == 256 + 4 * kept1 + 4096 && conv_file(0, "kv") == 64 + 4 * kept1 + 16);
+    // the same request again: the copy in memory serves it, and nothing is written again
+    long pt0 = conv_file(0, "pt");
+    conv_job(b1, r, sizeof(r));
+    CHECK(restores == 1 && restored_at == kept1 && conv_loads == 0 && !strcmp(r, r1) && conv_file(0, "pt") == pt0);
+
+    // the app starts again: the same request goes on from the disk, with the same reply
+    conv_restart();
+    conv_job(b1, r, sizeof(r));
+    CHECK(conv_loads == 1 && restores == 1 && restored_at == kept1 && prompt_len_seen == whole1 - kept1);
+    CHECK(!strcmp(r, r1) && api_snap_n == kept1);
+    CHECK(strstr(wire, "\"cached_tokens\"") == NULL || strstr(wire, "\"cached_tokens\":0") == NULL);
+
+    // the conversation goes on: from the copy in memory; the cache file grows by the new positions only
+    conv_job(b1b, r1b, sizeof(r1b));
+    int kept1b = api_snap_n, whole1b = prompt_len_seen + kept1;
+    CHECK(restores == 1 && restored_at == kept1 && conv_loads == 0 && kept1b > kept1 && !strcmp(r1b, want1b));
+    CHECK(api_conv.slot[0].n == (uint32_t)kept1b && !api_conv.slot[1].used);
+    CHECK(conv_file(0, "kv") == 64 + 4 * kept1b + 32);
+
+    // another conversation takes the model: read whole (nothing of it anywhere), kept in the second slot
+    conv_job(b2, r2, sizeof(r2));
+    int kept2 = api_snap_n;
+    CHECK(conv_loads == 0 && restores == 0 && !strcmp(r2, want2));
+    CHECK(api_conv.slot[1].used && api_conv.slot[1].n == (uint32_t)kept2 && api_conv.slot[0].n == (uint32_t)kept1b);
+    // back to the first one: its copy in memory is gone, the disk has it
+    conv_job(b1b, r, sizeof(r));
+    CHECK(conv_loads == 1 && restored_at == kept1b && prompt_len_seen == whole1b - kept1b && !strcmp(r, want1b));
+    // and to the second
+    conv_job(b2, r, sizeof(r));
+    CHECK(conv_loads == 1 && restored_at == kept2 && !strcmp(r, want2));
+
+    // the chat ran the model meanwhile (main.c: api_snap_n = 0; its tokens are in the cache's first positions)
+    api_snap_n = 0;
+    for (int i = 0; i < 200; i++) m_kv[i] = 9000u + (uint32_t)i;
+    m_state = 0x1111u;
+    conv_job(b1b, r, sizeof(r));
+    CHECK(conv_loads == 1 && restored_at == kept1b && !strcmp(r, want1b));
+
+    // (the test notices a cache or a state that is not the conversation's: another reply)
+    conv_restart();
+    conv_loads = 0;
+    run_job(b1b, NULL, 0);
+    CHECK(conv_loads == 1);
+    conv_restart();
+    api_conv_slots = 0;   // (nothing read from the disk, and the memory is not the conversation's: the whole prompt)
+    conv_job(b1b, r, sizeof(r));
+    CHECK(conv_loads == 0 && restores == 0 && prompt_len_seen == whole1b && !strcmp(r, want1b));
+    api_conv_slots = 2;
+
+    // with the second state (the instructions' end): the disk is used when it reaches further, the second state
+    // when the disk has nothing of the conversation
+    eng.pin_cap = 1 << 20;
+    conv_restart();
+    snprintf(hist, sizeof(hist), "{\"role\":\"user\",\"content\":\"a third task, new\"}");
+    pin_body(b3, sizeof(b3), 600, 's', hist, "");
+    api_conv_min = 100000;   // (this one is not kept: too short to be worth it)
+    conv_job(b3, r, sizeof(r));
+    CHECK(conv_loads == 0 && pin_saves == 1 && eng.pin_n == S && api_conv.slot[0].used);
+    CHECK(api_conv.slot[0].n == (uint32_t)kept1b && api_conv.slot[1].n == (uint32_t)kept2);   // (nothing new there)
+    api_conv_min = 64;
+    conv_job(b1b, r, sizeof(r));   // on the disk up to its last question: further than the instructions' end
+    CHECK(conv_loads == 1 && pin_loads == 0 && restored_at == kept1b && !strcmp(r, want1b));
+    CHECK(eng.pin_n == 0);         // (the cache's first positions were written: the engine dropped the second state)
+    api_snap_n = 0;                // (the chat ran)
+    api_conv_min = 100000;
+    conv_job(b3, r, sizeof(r));    // read whole: the second state is made again
+    CHECK(conv_loads == 0 && pin_saves == 1 && eng.pin_n == S);
+    snprintf(hist, sizeof(hist), "{\"role\":\"user\",\"content\":\"a fourth one\"}");
+    pin_body(b3, sizeof(b3), 600, 's', hist, "");
+    conv_job(b3, r, sizeof(r));    // same instructions, a conversation the disk does not have: the second state
+    CHECK(conv_loads == 0 && pin_loads == 1 && restored_at == S);
+    api_conv_min = 64;
+    eng.pin_cap = 0;
+    pin_none();
+
+    // a byte of the cache file changed: the request is answered from the whole prompt, rightly, the file is
+    // removed, and the conversation is kept anew
+    conv_restart();
+    {
+        char path[512];
+        snprintf(path, sizeof(path), "%s0.kv", conv_prefix);
+        FILE* f = fopen(path, "r+b");
+        CHECK(f != NULL);
+        if (f) {
+            fseek(f, 64 + 12 + 300, SEEK_SET);
+            int ch = fgetc(f);
+            fseek(f, 64 + 12 + 300, SEEK_SET);
+            fputc(ch ^ 1, f);
+            fclose(f);
+        }
+    }
+    conv_job(b1b, r, sizeof(r));
+    CHECK(conv_loads == 1 && prompt_len_seen == whole1b && !strcmp(r, want1b));   // (tried, then read from the start)
+    CHECK(api_conv.slot[0].used && api_conv.slot[0].n == (uint32_t)kept1b);       // (kept again after the reply)
+    conv_restart();
+    conv_job(b1b, r, sizeof(r));
+    CHECK(conv_loads == 1 && restored_at == kept1b && !strcmp(r, want1b));
+
+    // the app starts again with other weights, or as another version: the files are removed, nothing of them is read
+    for (int what = 0; what < 3; what++) {
+        conv_restart();
+        if (what == 0) m_model = 2;
+        else if (what == 1) m_app = "1.22";
+        else m_weights = 6;   // (the same index, size and time: weights trained again)
+        conv_job(b1b, r, sizeof(r));
+        CHECK(api_conv.removed >= 1 && conv_loads == 0 && restores == 0 && prompt_len_seen == whole1b);
+        CHECK(!strcmp(r, want1b) && api_conv.slot[0].used + api_conv.slot[1].used == 1);   // (and kept for this one)
+        conv_restart();
+        conv_job(b1b, r, sizeof(r));
+        CHECK(conv_loads == 1 && restored_at == kept1b && !strcmp(r, want1b));
+        conv_job(b2, r, sizeof(r));   // (two conversations there again, for the next round)
+    }
+    m_model = 1, m_app = "1.21", m_weights = 5;
+
+    // the weights file cannot be read to tell these weights from others: nothing kept, nothing read, nothing removed
+    conv_restart();
+    conv_job(b1b, r, sizeof(r));   // (kept anew for these weights: the files of the round before were of others)
+    conv_job(b2, r, sizeof(r));
+    CHECK(api_conv.slot[0].used && api_conv.slot[1].used);
+    conv_restart();
+    m_weights = 0;
+    long w_pt0 = conv_file(0, "pt"), w_kv0 = conv_file(0, "kv");
+    long w_pt1 = conv_file(1, "pt"), w_kv1 = conv_file(1, "kv");
+    conv_job(b1b, r, sizeof(r));
+    CHECK(conv_loads == 0 && prompt_len_seen == whole1b && !strcmp(r, want1b));
+    conv_job(b2, r, sizeof(r));
+    CHECK(api_conv_state == -1 && conv_loads == 0 && !strcmp(r, want2));
+    CHECK(w_pt0 == conv_file(0, "pt") && w_kv0 == conv_file(0, "kv") && w_pt1 == conv_file(1, "pt") &&
+          w_kv1 == conv_file(1, "kv") && w_pt0 > 0 && w_pt1 > 0);
+    m_weights = 5;
+    conv_restart();
+    conv_job(b1b, r, sizeof(r));
+    CHECK(conv_loads == 1 && restored_at == kept1b && !strcmp(r, want1b));   // (the files were still there)
+
+    // a conversation whose copy is as long as the one before it, token for token, is another copy: kept too
+    conv_wipe();
+    snprintf(hist, sizeof(hist), "{\"role\":\"user\",\"content\":\"the other task\"}");   // (as long as q1)
+    pin_body(b3, sizeof(b3), 600, 's', hist, "");
+    conv_job(b1, r, sizeof(r));
+    conv_job(b3, r, sizeof(r));
+    CHECK(api_snap_n == kept1 && api_conv.slot[0].n == (uint32_t)kept1 && api_conv.slot[1].n == (uint32_t)kept1);
+    conv_restart();
+    conv_job(b3, r, sizeof(r));
+    CHECK(conv_loads == 1 && restored_at == kept1);
+    // a conversation on the disk shorter than what is worth reading from it now: the prompt is read whole
+    conv_restart();
+    api_conv_min = kept1 + 1;
+    conv_job(b1, r, sizeof(r));
+    CHECK(conv_loads == 0 && restores == 0 && prompt_len_seen == whole1 && !strcmp(r, r1));
+    api_conv_min = kept1;
+    conv_restart();
+    conv_job(b1, r, sizeof(r));
+    CHECK(conv_loads == 1 && restored_at == kept1 && !strcmp(r, r1));
+    api_conv_min = 64;
+
+    // no room for the state in memory (the dictation's work memory is not there): nothing kept, nothing read
+    conv_restart();
+    eng.asr.ws_begin = eng.asr.ws_end = 0;
+    conv_job(b1, r, sizeof(r));
+    CHECK(conv_loads == 0 && saves == 0 && prompt_len_seen == whole1 && !strcmp(r, r1));
+
+    conv_wipe();
+    conv_on = 0, api_conv_state = 0, api_conv_min = 1024;
+    model_on = 0;
+    snap_room(0);
+}
+
+// The 9B's prompts at 64K: as long as the context the engine came up with
+#if API_IDS >= 65536
+static void test_64k(void) {
+    static const uint32_t sc[] = {'O' + 1, 'K' + 1};
+    eng.ctx_limit = 65536;
+    run_job(long_body(60000, 0, 2), sc, 2);
+    CHECK(strncmp(wire, "HTTP/1.1 200 OK", 15) == 0);
+    CHECK(prompt_len_seen == 60000 + 8 + 17);   // (the user's message and the assistant's turn, see test_long_prompt)
+    CHECK(strstr(wire, "\"content\":\"OK\"") != NULL);
+    run_job(long_body(API_IDS - API_TAIL - 10, 0, 2), sc, 2);   // the longest messages: they end API_TAIL before 64K
+    CHECK(strncmp(wire, "HTTP/1.1 200 OK", 15) == 0 && prompt_len_seen == API_IDS - API_TAIL - 2 + 17);
+    run_job(long_body(API_IDS - API_TAIL - 9, 0, 2), sc, 2);    // one token more
+    CHECK(strstr(wire, "context_length_exceeded") != NULL && engine_calls == 0);
+    // without the second block the context is 32K: the same request is refused, with its count
+    eng.ctx_limit = 32768;
+    run_job(long_body(60000, 0, 2), sc, 2);
+    CHECK(strncmp(wire, "HTTP/1.1 400 Bad Request", 23) == 0 && engine_calls == 0);
+    CHECK(strstr(error_message(), "maximum context length is 32768 tokens") != NULL);
+    CHECK(strstr(error_message(), "60027 tokens (60025 in the messages, 2 in the completion)") != NULL);
+    // a kept state past 32K: the next request of the conversation reads only its end
+    eng.ctx_limit = 65536;
+    snap_room(1);
+    api_snap_n = 0;
+    run_job(long_body(50000, 0, 2), sc, 2);
+    CHECK(saves == 1 && api_snap_n == 50000 + 8 + 11);
+    run_job(long_body(50000, 0, 3), sc, 2);   // (the same messages)
+    CHECK(restores == 1 && restored_at == 50019 && prompt_len_seen == 6);
+    snap_room(0);
+    api_snap_n = 0;
+    eng.ctx_limit = 4096;
+}
+#endif
+#endif
+
+#ifdef GARLIC_27B
+// ---- the 27B: the kept state is the engine's parked state ----------------------------------------------------------
+// What a run leaves that the next one reads: the model, the park, the API's ids and the seed.
+typedef struct {
+    uint32_t state, kv[32768], ring[M_RING][2], park_state, park_ring[M_RING][2], snap_ids[API_IDS];
+    int park_n, snap_n;
+    uint32_t park_floor;
+    unsigned seed;
+} World;
+static World w_before;
+static void world_save(World* w) {
+    w->state = m_state, w->park_state = m_park.state;
+    memcpy(w->kv, m_kv, sizeof(m_kv));
+    memcpy(w->ring, m_ring, sizeof(m_ring));
+    memcpy(w->park_ring, m_park.ring, sizeof(m_ring));
+    memcpy(w->snap_ids, api_snap_ids, sizeof(api_snap_ids));
+    w->park_n = eng.park_n, w->park_floor = eng.park_floor, w->snap_n = api_snap_n, w->seed = seed;
+}
+static void world_load(const World* w) {
+    m_state = w->state, m_park.state = w->park_state;
+    memcpy(m_kv, w->kv, sizeof(m_kv));
+    memcpy(m_ring, w->ring, sizeof(m_ring));
+    memcpy(m_park.ring, w->park_ring, sizeof(m_ring));
+    memcpy(api_snap_ids, w->snap_ids, sizeof(api_snap_ids));
+    eng.park_n = w->park_n, eng.park_floor = w->park_floor, api_snap_n = w->snap_n, seed = w->seed;
+}
+
+// The answer without what differs from one run to the next (the reply's id and time, the calls' ids)
+static void answer_of(const char* w, char* out, size_t cap) {
+    size_t n = 0;
+    for (const char* p = w; *p && n + 1 < cap;) {
+        if (!strncmp(p, "chatcmpl-", 9)) {
+            while (*p && *p != '"') p++;
+        } else if (!strncmp(p, "\"created\":", 10)) {
+            p += 10;
+            while (*p >= '0' && *p <= '9') p++;
+        } else {
+            out[n++] = *p++;
+        }
+    }
+    out[n] = 0;
+}
+
+static char ans_whole[1 << 16], ans_kept[1 << 16];
+static int whole_len, kept_read;   // the prompt's tokens read without the copy, and with it
+
+// The request run from the kept state and reading its whole prompt, from the same point: 1 if the answers are the
+// same (and a whole 200 reply). After it, the world is the kept run's. *at: where the kept run read from (-1: 0).
+static int kept_vs_whole(const char* body, int* at) {
+    world_save(&w_before);
+    api_snap_n = 0;   // (main.c's way to have the prompt read whole)
+    run_job(body, NULL, 0);
+    answer_of(wire, ans_whole, sizeof(ans_whole));
+    whole_len = prompt_len_seen;
+    world_load(&w_before);
+    run_job(body, NULL, 0);
+    answer_of(wire, ans_kept, sizeof(ans_kept));
+    kept_read = prompt_len_seen;
+    *at = restores ? restored_at : -1;
+    return !strncmp(wire, "HTTP/1.1 200 OK", 15) && !strcmp(ans_whole, ans_kept);
+}
+
+// main.c's chat between two requests: a conversation from position 0. start_turn sets api_snap_n to 0 first; with
+// zero 0 it does not, and only the engine can tell that the park is gone.
+static void chat_turn(int zero) {
+    if (zero) api_snap_n = 0;
+    engine_reset(&eng);
+    m_touch(&eng, 0, 40);
+    for (int i = 0; i < 40; i++) m_feed('c' + 1 + i % 3, i);
+}
+
+#define T27_SYS "{\"role\":\"system\",\"content\":\"You are a careful assistant. Answer briefly.\"}"
+#define T27_Q1 "{\"role\":\"user\",\"content\":\"What is a delta rule?\"}"
+#define T27_A1 "{\"role\":\"assistant\",\"content\":\"An update of a state by an error.\"}"
+#define T27_Q2 "{\"role\":\"user\",\"content\":\"And a ring of keys?\"}"
+#define T27_A2 "{\"role\":\"assistant\",\"content\":\"The last positions only, written in turn.\"}"
+#define T27_Q3 "{\"role\":\"user\",\"content\":\"Thanks.\"}"
+
+static void t27_begin(void) {
+    model_on = 1, park_rings_off = 0;
+    snap_room(1);
+    engine_reset(&eng);
+    api_snap_n = 0, eng.park_n = 0;
+}
+
+// The same request again; then the conversation one turn longer, twice: each read from where the last one's question
+// was kept, with the same answer as reading it whole.
+static void test27_repeat_extend(const char* extra) {
+    t27_begin();
+    static char b[4096];
+    int at;
+    snprintf(b, sizeof(b), "{\"messages\":[" T27_SYS "," T27_Q1 "],\"max_tokens\":30%s}", extra);
+    CHECK(kept_vs_whole(b, &at) && at == -1 && saves == 1);
+    int head1 = api_snap_n, n1 = whole_len;
+    CHECK(head1 > 0 && eng.park_n == head1);
+    CHECK(kept_vs_whole(b, &at) && at == head1 && kept_read == n1 - head1 && saves == 0);   // only the turn's start
+    snprintf(b, sizeof(b), "{\"messages\":[" T27_SYS "," T27_Q1 "," T27_A1 "," T27_Q2 "],\"max_tokens\":30%s}", extra);
+    CHECK(kept_vs_whole(b, &at) && at == head1 && kept_read == whole_len - head1 && saves == 1);
+    int head2 = api_snap_n;
+    CHECK(head2 > head1 && eng.park_n == head2);
+    snprintf(b, sizeof(b), "{\"messages\":[" T27_SYS "," T27_Q1 "," T27_A1 "," T27_Q2 "," T27_A2 "," T27_Q3
+             "],\"max_tokens\":30%s}", extra);
+    CHECK(kept_vs_whole(b, &at) && at == head2 && api_snap_n > head2);
+    // another conversation: read from the start, its own state kept
+    snprintf(b, sizeof(b), "{\"messages\":[" T27_Q2 "],\"max_tokens\":30%s}", extra);
+    CHECK(kept_vs_whole(b, &at) && at == -1 && kept_read == whole_len && saves == 1 && api_snap_n > 0);
+}
+
+// An agent's run of tool calls: every request after the question goes on from the question's state (the next one
+// begins the same way); a new question after the run is read from it too, and kept in its place.
+static void test27_tools(void) {
+    t27_begin();
+    static const char* q = "{\"role\":\"user\",\"content\":\"Weather in Lima?\"}";
+    static const char* call1 = "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_1\",\"type\":"
+                               "\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":"
+                               "\\\"Lima\\\"}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"call_1\",\"content\":\"18 C\"}";
+    static const char* call2 = "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_2\",\"type\":"
+                               "\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":"
+                               "\\\"Cusco\\\"}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"call_2\",\"content\":\"9 C\"}";
+    static char b[8192];
+    int at;
+    snprintf(b, sizeof(b), "{\"messages\":[%s]," WEATHER_TOOL ",\"max_tokens\":30}", q);
+    CHECK(kept_vs_whole(b, &at) && at == -1 && saves == 1);
+    int head_q = api_snap_n;
+    snprintf(b, sizeof(b), "{\"messages\":[%s,%s]," WEATHER_TOOL ",\"max_tokens\":30}", q, call1);
+    CHECK(kept_vs_whole(b, &at) && at == head_q && saves == 0 && api_snap_n == head_q);
+    snprintf(b, sizeof(b), "{\"messages\":[%s,%s,%s]," WEATHER_TOOL ",\"max_tokens\":30}", q, call1, call2);
+    CHECK(kept_vs_whole(b, &at) && at == head_q && saves == 0 && api_snap_n == head_q);
+    snprintf(b, sizeof(b), "{\"messages\":[%s,%s,%s,{\"role\":\"assistant\",\"content\":\"18 C and 9 C.\"},"
+             "{\"role\":\"user\",\"content\":\"And Arequipa?\"}]," WEATHER_TOOL ",\"max_tokens\":30}", q, call1, call2);
+    CHECK(kept_vs_whole(b, &at) && at == head_q && saves == 1 && api_snap_n > head_q);
+}
+
+// The park's floor: a reply that writes past it drops the copy (the next request reads its prompt whole); a prompt
+// that passes it keeps nothing. The answers are the same as reading whole, only slower.
+static void test27_floor(void) {
+    t27_begin();
+    static char b[8192];
+    int at;
+    snprintf(b, sizeof(b), "{\"messages\":[" T27_SYS "," T27_Q1 "],\"max_tokens\":30}");
+    CHECK(kept_vs_whole(b, &at) && saves == 1);
+    int head1 = api_snap_n;
+    t27_begin();
+    eng.park_reach = (uint32_t)head1 + 8;   // the floor just past the prompt's beginning: the reply reaches it
+    CHECK(kept_vs_whole(b, &at) && at == -1 && saves == 1 && api_snap_n == 0 && eng.park_n == 0);
+    snprintf(b, sizeof(b), "{\"messages\":[" T27_SYS "," T27_Q1 "," T27_A1 "," T27_Q2 "],\"max_tokens\":30}");
+    CHECK(kept_vs_whole(b, &at) && at == -1 && kept_read == whole_len);   // read whole: the copy was overwritten
+    CHECK(saves == 0 && api_snap_n == 0);   // (and this prompt's beginning is past the floor: nothing kept)
+    // a long prompt past the floor, its next turn: read whole, the same answers
+    eng.park_reach = 200;
+    static char longq[1200];
+    memset(longq, 'x', 700);
+    longq[700] = 0;
+    snprintf(b, sizeof(b), "{\"messages\":[{\"role\":\"user\",\"content\":\"%s\"}],\"max_tokens\":20}", longq);
+    CHECK(kept_vs_whole(b, &at) && at == -1 && saves == 0 && api_snap_n == 0);
+    snprintf(b, sizeof(b), "{\"messages\":[{\"role\":\"user\",\"content\":\"%s\"}," T27_A1 "," T27_Q2
+             "],\"max_tokens\":20}", longq);
+    CHECK(kept_vs_whole(b, &at) && at == -1 && saves == 0);
+    // the floor exactly at the prompt's beginning: kept, then dropped by the turn's own start
+    snprintf(b, sizeof(b), "{\"messages\":[" T27_Q1 "],\"max_tokens\":20}");
+    eng.park_reach = 3072;
+    CHECK(kept_vs_whole(b, &at) && saves == 1);
+    int head = api_snap_n;
+    t27_begin();
+    eng.park_reach = (uint32_t)head;
+    CHECK(kept_vs_whole(b, &at) && at == -1 && saves == 1 && eng.park_n == 0 && api_snap_n == 0);
+    snap_room(1);
+}
+
+// The chat between two requests: the copy is not used (main.c says so, or the engine has dropped it), the answers
+// stay the same; the system prompt's state saved meanwhile takes the park's place.
+static void test27_chat(void) {
+    static char b1[4096], b2[4096];
+    int at;
+    snprintf(b1, sizeof(b1), "{\"messages\":[" T27_SYS "," T27_Q1 "],\"max_tokens\":30}");
+    snprintf(b2, sizeof(b2), "{\"messages\":[" T27_SYS "," T27_Q1 "," T27_A1 "," T27_Q2 "],\"max_tokens\":30}");
+    for (int how = 0; how < 5; how++) {
+        t27_begin();
+        CHECK(kept_vs_whole(b1, &at) && saves == 1 && api_snap_n > 0);
+        if (how == 0) chat_turn(1);                  // a chat turn (start_turn sets api_snap_n to 0)
+        if (how == 1) chat_turn(0);                  // one that writes from 0 without saying so
+        if (how == 2) eng.park_n = 0, m_park.state ^= 1;   // the system prompt's state saved (engine_snap_save)
+        if (how == 3) {                              // "Pensar": the chat's reasoning parks its own state
+            chat_turn(1);
+            CHECK(engine_park_save(&eng, 30) == 0);
+        }
+        if (how == 4) {   // both without a word to the API: the park is another one now, for another place
+            chat_turn(0);
+            CHECK(engine_park_save(&eng, 30) == 0 && api_snap_n > 30);
+        }
+        CHECK(kept_vs_whole(b2, &at) && at == -1 && kept_read == whole_len && saves == 1);
+        CHECK(kept_vs_whole(b2, &at) && at > 0);   // (and kept again)
+        chat_turn(1);
+        CHECK(kept_vs_whole(b1, &at) && at == -1);   // back to the API after the chat
+    }
+}
+
+// A park without the rings (the 9B's copy) would not do: the window's keys that the reply overwrote are wrong after
+// it. The mock model sees it, so the checks above would.
+static void test27_rings_needed(void) {
+    t27_begin();
+    static char b[4096];
+    int at, differ = 0;
+    for (int i = 0; i < 6; i++) {
+        snprintf(b, sizeof(b), "{\"messages\":[" T27_SYS ",{\"role\":\"user\",\"content\":\"Question %d?\"}],"
+                 "\"max_tokens\":40}", i);
+        api_snap_n = 0;
+        park_rings_off = 0;
+        kept_vs_whole(b, &at);
+        park_rings_off = 1;
+        differ += !kept_vs_whole(b, &at) && at > 0;
+    }
+    park_rings_off = 0;
+    CHECK(differ > 0);
+}
+#endif
 
 static void test_utf8(void) {
     CHECK(api_utf8_whole((const uint8_t*)"\xc3", 1) == 0);
@@ -878,7 +1725,62 @@ static void test_utf8(void) {
     CHECK(api_utf8_whole((const uint8_t*)"ab", 2) == 2);
 }
 
-int main(void) {
+// Every allocation of a request made to fail in turn: the client gets the whole reply, or an error with its status
+// line ("HTTP/1.1 500", out of memory), or nothing; never a JSON cut short with 200, a reply to a prompt that lost
+// some of its text, nor a valid request called malformed (400).
+static void test_alloc_failures(void) {
+    static const uint32_t sc[] = {'A' + 1, 'B' + 1, 'C' + 1};
+    static const char* bodies[] = {
+        "{\"messages\":[{\"role\":\"system\",\"content\":\"Be brief.\"},{\"role\":\"user\",\"content\":\"Hi <tool_call> x\"}]}",
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"Weather?\"}],\"tools\":[{\"type\":\"function\",\"function\":"
+        "{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}}}}}],"
+        "\"tool_choice\":\"required\"}",
+        "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Two parts, \"},"
+        "{\"type\":\"text\",\"text\":\"one text.\"}]},{\"role\":\"assistant\",\"content\":\"ok\"},"
+        "{\"role\":\"user\",\"content\":\"again\"}],\"max_tokens\":3}"};
+    int runs = 0, whole = 0, errors = 0, silent = 0, bad = 0;
+    for (int b = 0; b < 3; b++) {
+        fail_alloc_at = 0;
+        run_job(bodies[b], sc, 3);
+        CHECK(!strncmp(wire, "HTTP/1.1 200 OK", 15));
+        uint32_t want_hash = prompt_hash;
+        int want_len = prompt_len_seen;
+        alloc_n = 0, fail_alloc_at = 1 << 30;
+        run_job(bodies[b], sc, 3);
+        int total = alloc_n;
+        for (int at = 1; at <= total; at++) {
+            alloc_n = 0, fail_alloc_at = at;
+            run_job(bodies[b], sc, 3);
+            fail_alloc_at = 0;
+            const char* bd = body_of(wire);
+            size_t bn = strlen(bd);
+            runs++;
+            if (!wire_n) silent++;
+            else if (!strncmp(wire, "HTTP/1.1 200 OK", 15)) {
+                int ok = bn && bd[bn - 1] == '}' && strstr(bd, "\"finish_reason\"") && prompt_hash == want_hash &&
+                         prompt_len_seen == want_len;
+                whole += ok, bad += !ok;
+                if (!ok) printf("allocation %d of %d (request %d): cut reply %.120s\n", at, total, b, bd);
+            } else if (!strncmp(wire, "HTTP/1.1 500", 12) && strstr(bd, "Out of memory")) {
+                errors++;
+            } else {
+                bad++;
+                printf("allocation %d of %d (request %d): %.160s\n", at, total, b, wire);
+            }
+            CHECK(pos == 0);
+        }
+    }
+    CHECK(bad == 0 && runs > 30);
+    printf("allocation failures: %d runs, %d whole replies, %d out-of-memory errors, %d with nothing sent\n", runs,
+           whole, errors, silent);
+}
+
+int main(int argc, char** argv) {
+#ifndef GARLIC_27B
+    if (argc > 1) snprintf(conv_prefix, sizeof(conv_prefix), "%s/api_run_test_conv", argv[1]);
+#else
+    (void)argc, (void)argv;
+#endif
     test_utf8();
     for (spec_on = 0; spec_on <= 1; spec_on++) {
         test_completion();
@@ -907,6 +1809,26 @@ int main(void) {
         test_tool_choice_more();
         test_big_agent_request();
         test_kept_state();
+#ifndef GARLIC_27B
+        test_pin();
+        test_conv();
+#if API_IDS >= 65536
+        test_64k();
+#endif
+#endif
+#ifdef GARLIC_27B
+        test27_repeat_extend("");
+        test27_repeat_extend(",\"temperature\":0.8,\"seed\":7");   // (a seed: the same draws either way)
+        test27_repeat_extend(",\"stream\":true,\"temperature\":0.6");
+        test27_repeat_extend(",\"think\":true,\"temperature\":0.6");   // (reasoning, then the answer)
+        test27_tools();
+        test27_floor();
+        test27_chat();
+        test27_rings_needed();
+        model_on = 0;
+        snap_room(0);
+#endif
+        test_alloc_failures();
         CHECK(pos_errors == 0);           // every token went in at the position after the one before
         CHECK(ctx_errors == 0);           // and none past the context window
         CHECK(chat_begun == chat_ended);   // every request that took the screen gave it back

@@ -2,11 +2,12 @@
 
   python upload_model.py models/a.bin [models/b.bin ...]    -> /data/<file>: the built-in model's files
   python upload_model.py --model models/<name> [--name=<name>] [--dry-run]
-      -> /data/garlic/models/<name>/: a folder pc/convert_9b_q4s.py --out made (another Qwen3.5-9B), which the app
-         then offers at start. <name> is the folder's name unless --name gives another: 1 to 32 bytes, without '/'
-         or '\\', not starting with '.'. The folder is checked first, as the app checks it (chat/models.c): its
-         weights file against chat/assets_9b/model.idx, and its model.idx and MTP head if it has them. --dry-run
-         only checks it and says what would be copied.
+      -> /data/garlic/models/<name>/: a folder pc/convert_9b_q4s.py --out made (another Qwen3.5-9B) or
+         pc/variant_27b.py --out made (another Ternary Bonsai 2.5 27B), which the app then offers at start. <name> is
+         the folder's name unless --name gives another: 1 to 32 bytes, without '/' or '\\', not starting with '.'.
+         The folder is checked first, as the app checks it (chat/models.c): its weights file against
+         chat/assets_9b/model.idx (or chat/assets_27b/model.idx, by the file's name), and its model.idx and MTP head
+         if it has them. --dry-run only checks it and says what would be copied.
 
 Each file goes up as NAME.part and is renamed when complete; LIST checks the size, since GoldHEN's SIZE truncates to
 32 bits."""
@@ -21,6 +22,7 @@ import build as b  # noqa: E402
 
 MODELS_DIR = "/data/garlic/models"   # chat/models.h
 ASSETS = b.ROOT / "chat" / "assets_9b"
+ASSETS27 = b.ROOT / "chat" / "assets_27b"
 
 
 def upload_plain(paths):
@@ -60,17 +62,37 @@ def idx_file(idx, at):   # the file name at the end of an index's weights path (
     return idx[at:at + 128].split(b"\0")[0].decode().rsplit("/", 1)[-1]
 
 
+def idx_info(idx):
+    """As chat/models.c reads a model.idx: (records, flags, the weights file's whole length, the bound of its ids:
+    the embedding's rows, its first record). The 9B's (PMQ5): records from 224, flags at 220. The 27B's (PMT5): records
+    from 256, flags at 224, the file going on with its extension and its MTP head."""
+    t27 = idx[:4] == b"PMT5"
+    rec0 = 256 if t27 else 224
+    n, flags = struct.unpack_from("<I", idx, 188)[0], struct.unpack_from("<I", idx, 224 if t27 else 220)[0]
+    recs = [struct.unpack_from("<QQIIQI", idx, rec0 + 36 * i) for i in range(n)]
+    end = max(off + size for off, size, *_ in recs)
+    at = rec0 + 36 * n
+    if t27 and flags & 64 and idx[at:at + 4] == b"PEXT":
+        end = max(end, sum(struct.unpack_from("<QQ", idx, at + 32)))
+        at += 48 + 36 * struct.unpack_from("<I", idx, at + 4)[0]
+        if flags & 128 and idx[at:at + 4] == b"PMTP":
+            end = max(end, sum(struct.unpack_from("<QQ", idx, at + 8)))
+    return recs, flags, end, recs[0][2]
+
+
 def check_folder(folder):
     """The folder's files as the app checks them: [(file, what it is)] to copy, or the program ends saying what does
-    not match."""
-    builtin = (ASSETS / "model.idx").read_bytes()
+    not match. A 27B's folder is told by its weights file's name."""
+    assets = ASSETS
+    i27 = ASSETS27 / "model.idx"
+    if i27.is_file() and (folder / idx_file(i27.read_bytes(), 52)).is_file():
+        assets = ASSETS27
+    builtin = (assets / "model.idx").read_bytes()
     weights = idx_file(builtin, 52)
-    n, flags = struct.unpack_from("<I", builtin, 188)[0], struct.unpack_from("<I", builtin, 220)[0]
-    recs = [struct.unpack_from("<QQIIQI", builtin, 224 + 36 * i) for i in range(n)]
-    end = max(off + size for off, size, *_ in recs)
+    recs, flags, end, bound = idx_info(builtin)
     w = folder / weights
     if not w.is_file():
-        sys.exit(f"{folder}: no {weights} (pc/convert_9b_q4s.py --out makes the folder)")
+        sys.exit(f"{folder}: no {weights} (pc/convert_9b_q4s.py --out or pc/variant_27b.py --out makes the folder)")
     if w.stat().st_size != end:
         sys.exit(f"{w}: {w.stat().st_size} bytes, the built-in model's file has {end}: incomplete, or another "
                  "conversion")
@@ -79,17 +101,17 @@ def check_folder(folder):
     if own.is_file():
         mine = own.read_bytes()
         if len(mine) != len(builtin) or mine[:52] != builtin[:52] or mine[180:] != builtin[180:]:
-            sys.exit(f"{own} differs from chat/assets_9b/model.idx (beyond the weights path): another shape, format "
-                     "or conversion, which the app does not load")
+            sys.exit(f"{own} differs from chat/{assets.name}/model.idx (beyond the weights path): another shape, "
+                     "format or conversion, which the app does not load")
         files.append((own, "its index"))
-    if flags & 4:   # the vocabulary table: every entry a token (below the input embedding's rows)
-        off, size, rows = recs[-1][0], recs[-1][1], recs[0][2]
+    if flags & 4:   # the vocabulary table: every entry a token
+        off, size = recs[-1][0], recs[-1][1]
         with open(w, "rb") as f:
             f.seek(off)
             ids = struct.unpack(f"<{size // 4}I", f.read(size))
-        if max(ids) >= rows:
+        if max(ids) >= bound:
             sys.exit(f"{w}: its vocabulary table has an entry that is not a token ({max(ids)})")
-    mtp_idx = ASSETS / "mtp.idx"
+    mtp_idx = assets / "mtp.idx"   # (the 9B's head of its own; the 27B's is in its weights file)
     if mtp_idx.is_file():
         bm = mtp_idx.read_bytes()
         m = folder / idx_file(bm, 8)

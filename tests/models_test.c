@@ -222,6 +222,101 @@ static void test_mtp(void) {
     CHECK(model_check_mtp(at("mtp.idx"), at("models/b-model"), why, sizeof(why)) == -1);
 }
 
+// A 27B index like chat/assets_27b/model.idx: PMT5, an embedding of 40 rows, flags 199 (untied head, embedding rows on
+// the disk, ids, the extension's table, the MTP head's), three core records (a GPU tensor, the embedding rows, the
+// ids), then "PEXT" with one record and "PMTP" with one: the file is the core (to 12 448), the extension (16 384 to
+// 20 480) and the head (20 480 to 28 672).
+enum { T_N = 3, T_IDX = 256 + T_N * 36 + 48 + 36 + 24 + 36, T_CORE = 12448, T_EXT = 20480, T_WHOLE = 28672 };
+enum { T_IDS_OFF = 12288, T_VOCAB = 40 };
+static uint8_t t_idx[T_IDX];
+
+static void make_t27_index(const char* weights_path, uint32_t flags) {
+    memset(t_idx, 0, sizeof(t_idx));
+    memcpy(t_idx, "PMT5", 4);
+    put_u32(t_idx + 4, 1), put_u32(t_idx + 8, 64), put_u32(t_idx + 28, T_VOCAB);
+    snprintf((char*)t_idx + 52, 128, "%s", weights_path);
+    put_u64(t_idx + 180, 8192);
+    put_u32(t_idx + 188, T_N);
+    put_u32(t_idx + 224, flags);
+    const uint64_t rec[T_N][6] = {{8192, 4000, T_VOCAB, 64, 0, 10}, {0, 8192, 64, 64, 4096, 20},
+                                  {T_IDS_OFF, T_VOCAB * 4, T_VOCAB, 1, 0, 7}};
+    uint8_t* r = t_idx + 256;
+    for (int i = 0; i < T_N; i++, r += 36) {
+        put_u64(r, rec[i][0]), put_u64(r + 8, rec[i][1]), put_u32(r + 16, (uint32_t)rec[i][2]);
+        put_u32(r + 20, (uint32_t)rec[i][3]), put_u64(r + 24, rec[i][4]), put_u32(r + 32, (uint32_t)rec[i][5]);
+    }
+    memcpy(r, "PEXT", 4), put_u32(r + 4, 1), put_u32(r + 8, 1), put_u64(r + 32, 16384), put_u64(r + 40, 4096);
+    r += 48;
+    put_u64(r, 16384), put_u64(r + 8, 4096), put_u32(r + 32, 20);
+    r += 36;
+    memcpy(r, "PMTP", 4), put_u32(r + 4, 1), put_u64(r + 8, T_EXT), put_u64(r + 16, 8192);
+    r += 24;
+    put_u64(r, T_EXT), put_u64(r + 8, 8192), put_u32(r + 32, 20);
+}
+
+static void make_t27_model(const char* name, size_t size, uint32_t bad_id) {   // ids: every token once, mixed
+    make_dir(at(name));
+    char p[600];
+    snprintf(p, sizeof(p), "%s/test-27b.bin", at(name));
+    uint8_t* w = calloc(1, size);
+    for (int i = 0; i < T_VOCAB && T_IDS_OFF + (i + 1) * 4 <= (int)size; i++)
+        put_u32(w + T_IDS_OFF + i * 4, (uint32_t)(i * 7 % T_VOCAB));
+    if (bad_id && T_IDS_OFF + 40 <= (int)size) put_u32(w + T_IDS_OFF + 36, bad_id);
+    put(p, w, size);
+    free(w);
+}
+
+static void test_t27(void) {
+    char names[MODELS_MAX][MODEL_NAME_MAX], why[300], shown[160], file[64];
+    make_t27_index("/data/test-27b.bin", 199);
+    put(at("t27.idx"), t_idx, sizeof(t_idx));
+    CHECK(model_idx_file(at("t27.idx"), file, sizeof(file)) == 0 && !strcmp(file, "test-27b.bin"));
+    make_dir(at("models27"));
+    make_t27_model("models27/uncensored", T_WHOLE, 0);
+    make_model("models27/a-9b", WEIGHTS_SIZE, 0);   // (a 9B's folder: not listed for the 27B)
+    int n = models_scan(at("models27"), "test-27b.bin", names, MODELS_MAX);
+    CHECK(n == 1 && !strcmp(names[0], "uncensored"));
+    CHECK(models_scan(at("models27"), "test-q4s.bin", names, MODELS_MAX) == 1 && !strcmp(names[0], "a-9b"));
+    // the whole file: core, extension and MTP head
+    CHECK(model_check(at("t27.idx"), at("models27/uncensored"), why, sizeof(why), shown, sizeof(shown)) == 0);
+    printf("  27B: %s\n", why);
+    // the core alone, the core and the extension, a byte more: not the file the index gives
+    make_t27_model("models27/core", T_CORE, 0);
+    CHECK(model_check(at("t27.idx"), at("models27/core"), why, sizeof(why), shown, sizeof(shown)) == -1);
+    make_t27_model("models27/ext", T_EXT, 0);
+    CHECK(model_check(at("t27.idx"), at("models27/ext"), why, sizeof(why), shown, sizeof(shown)) == -1);
+    printf("  27B without its head: %s | %s\n", why, shown);
+    CHECK(strstr(shown, "20 480 / 28 672 B") != NULL);
+    make_t27_model("models27/long", T_WHOLE + 1, 0);
+    CHECK(model_check(at("t27.idx"), at("models27/long"), why, sizeof(why), shown, sizeof(shown)) == -1);
+    // its ids: the embedding's rows bound them (the last row is a token, the number of rows is not)
+    make_t27_model("models27/ids-last", T_WHOLE, T_VOCAB - 1);
+    CHECK(model_check(at("t27.idx"), at("models27/ids-last"), why, sizeof(why), shown, sizeof(shown)) == 0);
+    make_t27_model("models27/ids-bad", T_WHOLE, T_VOCAB);
+    CHECK(model_check(at("t27.idx"), at("models27/ids-bad"), why, sizeof(why), shown, sizeof(shown)) == -1);
+    CHECK(strstr(shown, "ids") != NULL);
+    // its own model.idx: the same but for the path; another extension's range
+    make_t27_index("/data/garlic/models/uncensored/test-27b.bin", 199);
+    put(at("models27/uncensored/model.idx"), t_idx, sizeof(t_idx));
+    CHECK(model_check(at("t27.idx"), at("models27/uncensored"), why, sizeof(why), shown, sizeof(shown)) == 0);
+    make_t27_index("/data/test-27b.bin", 199);
+    put_u64(t_idx + 256 + T_N * 36 + 40, 8192);
+    put(at("models27/ext/model.idx"), t_idx, sizeof(t_idx));
+    make_t27_model("models27/ext", T_WHOLE, 0);
+    CHECK(model_check(at("t27.idx"), at("models27/ext"), why, sizeof(why), shown, sizeof(shown)) == -1);
+    CHECK(!strcmp(shown, "model.idx"));
+    // a built-in index without the head's flag: its file ends with the extension
+    make_t27_index("/data/test-27b.bin", 71);
+    put(at("t27-noh.idx"), t_idx, sizeof(t_idx));
+    make_t27_model("models27/no-head", T_EXT, 0);
+    CHECK(model_check(at("t27-noh.idx"), at("models27/no-head"), why, sizeof(why), shown, sizeof(shown)) == 0);
+    // an index cut inside its tables: the core's length, and nothing read past it
+    make_t27_index("/data/test-27b.bin", 199);
+    put(at("t27-cut.idx"), t_idx, 256 + T_N * 36 + 20);
+    make_t27_model("models27/cut", T_CORE, 0);
+    CHECK(model_check(at("t27-cut.idx"), at("models27/cut"), why, sizeof(why), shown, sizeof(shown)) == 0);
+}
+
 static void test_last(void) {
     char name[MODEL_NAME_MAX];
     model_last_get(at("no-such-file.txt"), name, sizeof(name));
@@ -260,6 +355,7 @@ int main(int argc, char** argv) {
     test_names();
     test_scan_and_check();
     test_mtp();
+    test_t27();
     test_last();
     if (argc > 2) test_real(argv[2]);
     printf("%d checks, %d failed\n", checks, fails);

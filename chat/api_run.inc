@@ -28,8 +28,32 @@
 // next request that begins with those same ids starts from the copy and reads only the rest. Attention layers keep
 // their cache by position, so they need no copy. Anything else that runs the model or uses that memory (the chat,
 // dictation, voice, Python) sets api_snap_n to 0.
+//
+// The 27B has no dictation memory: its copy is the engine's parked state (engine_park_save), at the top of the context
+// cache, and it holds the windowed layers' rings too (the reply after the copy's place overwrites them). It lasts
+// while nothing writes before it or past its floor (16384 positions with the 32K cache: the copy is larger than the
+// cache's last block); the engine drops it then, and the next request reads its prompt whole. Every piece of a
+// prompt is read with the same seed, so a reply with a seed does not depend on where the reading began.
+//
+// The 9B with a second block of GPU memory keeps a second state (engine_pin_save, a buffer of its own in the engine's
+// block): the state where the prompt's first system message ends -- with tools, the message that holds them. An
+// agent's instructions and tools are the same in every request and thousands of tokens long, while its conversation
+// changes (a new task, a history the client cut): then the copy above does not match, and the prompt is read from the
+// end of the instructions on. That state lasts until something writes a position before it (the engine drops it,
+// engine_kv_touch), so the chat, dictation or the voice do not spoil it unless they run the model from the start.
+//
+// The 9B also keeps the first copy on the disk (conv_disk.h): after a request is answered, the state of its copy and
+// the attention cache of the positions before it go to a file (a turn more of the same conversation only adds its new
+// positions and a new state). A later prompt that begins with a conversation kept there -- after the app started
+// again, or after another conversation took the model in between -- has both read back (seconds) instead of being
+// read again from its first token (minutes for a long one). A few conversations at most, within a fixed quota, the
+// least recently used one leaving first; prompts shorter than api_conv_min tokens are not worth the file.
 
-#define API_IDS 16384             // tokens a job's prompt may have: the longest context of the app
+#if defined(GARLIC_27B) || defined(GARLIC_4B)
+#define API_IDS 32768             // tokens a job's prompt may have: the longest context of the app
+#else
+#define API_IDS 65536             // (the 9B's context with a second block of GPU memory)
+#endif
 #define API_TAIL 128              // kept free for the assistant's turn after the messages (and a named tool's start)
 #define API_THINK_MIN 64          // the least reasoning worth starting; with less room the reply comes without
 #define API_ANSWER_MIN 512        // without max_tokens: the room reasoning leaves for the answer at least
@@ -37,6 +61,24 @@
 #define API_LOOK 32               // tokens between two looks at a connection that nothing is sent to meanwhile
 static uint32_t api_ids[API_IDS];        // the prompt of a job
 static uint32_t api_snap_ids[API_IDS];   // the ids the saved state stands for (api_snap_n of them, main.c)
+static int api_sys_end;                  // where the prompt's first system message ends (api_prompt; 0: it has none)
+#ifndef GARLIC_27B
+#define API_PIN_MIN 256                  // the shortest instructions worth a state of their own
+static uint32_t api_pin_ids[API_IDS];    // the ids the second state stands for
+static int api_pin_n;                    // how many (0: none); the engine's pin_n says whether it still stands
+// The conversation on the disk. main.c sets the four numbers from /data/garlic_conv.txt before the first request.
+#ifndef API_CONV_PREFIX
+#define API_CONV_PREFIX "/data/garlic_conv"   // its files: garlic_conv0.pt, garlic_conv0.kv, ... garlic_conv.use
+#endif
+static int api_conv_reserve = 1024;      // MiB of the disk that stay free whatever is kept
+static int api_conv_slots = 2;           // conversations kept at most (0: nothing is kept on the disk)
+static int api_conv_quota = 768;         // MiB all their files may take together
+static int api_conv_min = 1024;          // tokens of the shortest state worth keeping there
+static Conv api_conv;
+static int api_conv_state;               // 0: not opened yet, 1: open, -1: off (this cache is not one that is kept)
+static int api_conv_n;                   // api_snap_n when the copy last went to the disk or came from it (0: neither)
+static const char* app_version(void);    // (main.c: the version Settings shows)
+#endif
 
 // Qwen's tool tokens, by their place after <|im_start|> in its vocabulary
 #define TOOL_CALL (IM_START + 13)        // <tool_call>
@@ -72,6 +114,8 @@ static size_t api_trim_end(const char* p, size_t n) {
     return n;
 }
 
+static int api_oom;   // a request's prompt could not be written whole for want of memory (api_job answers 500)
+
 // Text into ids, with the tool tags as Qwen's special tokens (the tokenizer reads them as plain text).
 static int api_encode_text(uint32_t* ids, int n, int max, const char* text) {
     static const struct {
@@ -96,7 +140,10 @@ static int api_encode_text(uint32_t* ids, int n, int max, const char* text) {
         if (best > p) {
             span.n = 0;
             sb_add(&span, p, (size_t)(best - p));
-            if (span.oom) break;
+            if (span.oom) {
+                api_oom = 1;
+                break;
+            }
             n = encode_into(ids, n, max, span.p);
         }
         if (n < max) ids[n++] = IM_START + tags[bk].off;
@@ -158,12 +205,14 @@ static int api_prompt(const JNode* pool, const ChatRequest* cr, int* think_switc
     int n = 0, i = 0, query = -1;
     *think_switch = -1;
     *tool_turn = 0;
+    api_sys_end = 0;
     // the question this reply answers: the last user message that is not only tool results
     for (int m = pool[cr->messages].first; m >= 0; m = pool[m].next, i++) {
         Sb c;
         sb_init(&c);
         char role[16] = "user";
         if (api_message(pool, m, role, sizeof(role), &c) == 0) {
+            if (c.oom) api_oom = 1;   // (which message is the question would be a guess)
             api_role(role);
             api_trim(&c);
             int results = c.n >= 31 && !strncmp(c.p, "<tool_response>", 15) && !strcmp(c.p + c.n - 16, "</tool_response>");
@@ -180,6 +229,7 @@ static int api_prompt(const JNode* pool, const ChatRequest* cr, int* think_switc
         char role[16] = "user";
         int own_ok = m >= 0 && api_message(pool, m, role, sizeof(role), &own) == 0;
         if (own_ok) api_role(role);
+        if (own.oom) api_oom = 1;   // (never a system message left out)
         if (own_ok && api_role_is(role, "system")) {   // (it goes in this message: the loop below skips it)
             m = pool[m].next;
             i++;
@@ -191,7 +241,7 @@ static int api_prompt(const JNode* pool, const ChatRequest* cr, int* think_switc
         sb_free(&own);
         if (sys.oom) {
             sb_free(&sys);
-            return -1;
+            return -4;
         }
         api_ids[n++] = IM_START;
         n = encode_into(api_ids, n, cap, "system\n");
@@ -200,6 +250,7 @@ static int api_prompt(const JNode* pool, const ChatRequest* cr, int* think_switc
         if (n + 2 > cap) return -2;
         api_ids[n++] = IM_END;
         n = encode_into(api_ids, n, cap, "\n");
+        api_sys_end = n;
     }
     int in_results = 0;   // inside the user turn that holds tool results
     for (; m >= 0; m = pool[m].next, i++) {
@@ -213,10 +264,11 @@ static int api_prompt(const JNode* pool, const ChatRequest* cr, int* think_switc
         int assistant = api_role_is(role, "assistant");
         int n_calls = ok && assistant ? api_assistant_tool_calls(pool, m, &calls) : 0;
         if (!ok || n_calls < 0 || content.oom || calls.oom) {
+            int r = content.oom || calls.oom ? -4 : ok && n_calls < 0 ? -3 : -1;   // (before sb_free clears them)
             sb_free(&content);
             sb_free(&calls);
             sb_free(&reasoning);
-            return ok && n_calls < 0 ? -3 : -1;
+            return r;
         }
         api_trim(&content);
         if (assistant) {   // its reasoning: the message's reasoning_content, else what its text holds before </think>
@@ -228,6 +280,7 @@ static int api_prompt(const JNode* pool, const ChatRequest* cr, int* think_switc
             } else {
                 api_drop_think(&content, &reasoning);
             }
+            if (reasoning.oom) api_oom = 1;
         }
         if (i == query) *think_switch = api_think_switch(&content);
         if (in_results && !api_role_is(role, "tool")) {
@@ -267,6 +320,7 @@ static int api_prompt(const JNode* pool, const ChatRequest* cr, int* think_switc
             if (n + 2 <= cap) {
                 api_ids[n++] = IM_END;
                 n = encode_into(api_ids, n, cap, "\n");
+                if (!has_tools && i == 0 && api_role_is(role, "system")) api_sys_end = n;
             }
         }
         sb_free(&content);
@@ -302,14 +356,21 @@ static int api_turn(int n, int think, const ChatRequest* cr, Sb* forced, int* he
             sb_str(forced, cr->tool_name);
             sb_str(forced, ">\n");
         }
-        n = api_encode_text(api_ids, n, API_IDS, forced->p);
+        if (forced->p && !forced->oom) n = api_encode_text(api_ids, n, API_IDS, forced->p);
+        else api_oom = 1;
     }
     return n;
 }
 
-static int api_can_snap(void) {
+// Whether the state after head positions can be kept
+static int api_can_snap(int head) {
+#ifdef GARLIC_27B
+    return eng.qwen35 && engine_park_room(&eng, head, NULL);
+#else
+    (void)head;
     uint64_t need = engine_state_size(&eng);
     return eng.qwen35 && eng.asr.ws_end && eng.asr.ws_end - eng.asr.ws_begin >= need;
+#endif
 }
 
 // Reads ids[from, to) of the prompt in pieces of API_CHUNK, the last one drawing next_token at temperature temp.
@@ -318,38 +379,183 @@ static int api_read(int fd, int from, int to, float temp) {
     for (int at = from; at < to; at += API_CHUNK) {
         if (at > from && (api_client_gone(fd) || api_chat_step(0))) return 1;
         int k = to - at < API_CHUNK ? to - at : API_CHUNK;
-        if (engine_run(&eng, api_ids + at, k, at, temp, seed++, &next_token)) return -1;
+#ifdef GARLIC_27B
+        unsigned sd = seed;   // (one seed for the whole prompt: api_job moves it on once it is read)
+#else
+        unsigned sd = seed++;
+#endif
+        if (engine_run(&eng, api_ids + at, k, at, temp, sd, &next_token)) return -1;
     }
     return 0;
 }
 
 // The state after ids[0, head) saved for the next request.
 static void api_snap_save(int head) {
+#ifdef GARLIC_27B
+    if (engine_park_save(&eng, head)) {
+#else
     if (engine_state_copy(&eng, eng.asr.ws_begin, 1)) {
+#endif
         api_snap_n = 0;
         return;
     }
     memcpy(api_snap_ids, api_ids, (size_t)head * sizeof(uint32_t));
     api_snap_n = head;
+#ifndef GARLIC_27B
+    api_conv_n = 0;   // (a new copy: not on the disk yet)
+#endif
 }
+
+#ifndef GARLIC_27B
+// Whether the state after at positions, the end of the instructions, can have the second place
+static int api_can_pin(int at) { return eng.qwen35 && eng.pin_cap && at >= API_PIN_MIN; }
+
+// The second state put back, if the prompt begins with the ids it stands for (and they end before head)
+static int api_pin_use(int head) {
+    if (api_pin_n > 0 && eng.pin_n != api_pin_n) api_pin_n = 0;   // (something wrote before it: the engine dropped it)
+    if (api_pin_n <= 0 || api_pin_n >= head) return 0;
+    if (memcmp(api_ids, api_pin_ids, (size_t)api_pin_n * sizeof(uint32_t))) return 0;
+    if (engine_pin_load(&eng)) {
+        api_pin_n = 0;
+        return 0;
+    }
+    return 1;
+}
+
+// The state after ids[0, at) saved in the second place
+static void api_pin_save(int at) {
+    api_pin_n = 0;
+    if (engine_pin_save(&eng, at)) return;
+    memcpy(api_pin_ids, api_ids, (size_t)at * sizeof(uint32_t));
+    api_pin_n = at;
+    say("api: the state after the instructions (%d tokens) kept apart for other conversations", at);
+}
+
+// How far the second state would take this prompt (0: it would not be used)
+static int api_pin_at(int head) {
+    if (api_pin_n <= 0 || eng.pin_n != api_pin_n || api_pin_n >= head) return 0;
+    return memcmp(api_ids, api_pin_ids, (size_t)api_pin_n * sizeof(uint32_t)) ? 0 : api_pin_n;
+}
+
+// ---- the conversation on the disk -----------------------------------------------------------------------------------
+// Whether conversations are kept on the disk; the first call opens the store (files of another model, cache or
+// version of the app are removed then)
+static int api_conv_open(void) {
+    if (api_conv_state) return api_conv_state > 0;
+    if (!engine_conv_pos_bytes(&eng) || api_conv_slots <= 0) {
+        api_conv_state = -1;
+        return 0;
+    }
+    if (!api_can_snap(0)) return 0;   // (no place for the state now: asked again at the next request)
+    ConvSig sig;
+    engine_conv_sig(&eng, app_version(), &sig);
+    if (!sig.per_pos) {   // (the weights file could not be read to tell these weights from others)
+        api_conv_state = -1;
+        say("api: no conversation is kept on the disk: the weights file could not be read for its hash");
+        return 0;
+    }
+    conv_open(&api_conv, API_CONV_PREFIX, api_conv_slots, (uint64_t)api_conv_quota << 20,
+              (uint64_t)api_conv_reserve << 20, &sig);
+    api_conv_state = 1;
+    long long room = conv_free(&api_conv);
+    say("api: conversations kept on the disk: %d at most, %d MiB in all; %u MiB there now%s; %lld MiB free on the "
+        "disk, %d must stay free; weights %016llx", api_conv.slots, api_conv_quota,
+        (unsigned)(conv_bytes(&api_conv) >> 20),
+        api_conv.removed ? "; files of another model or version, or cut short, were removed" : "",
+        room < 0 ? -1 : room >> 20, api_conv_reserve, (unsigned long long)sig.weights_hash);
+    return 1;
+}
+
+// The state size the files were opened with is the engine's now (the MTP head's carry is part of it: while the head
+// is away nothing is kept or read)
+static int api_conv_fits(void) { return api_can_snap(0) && engine_state_size(&eng) == api_conv.sig.state_bytes; }
+
+// A conversation kept on the disk that the prompt (n ids) begins with, ending past `beyond` and not past head: its
+// cache and state read back, and the first copy made of it. Returns its positions, or 0 (nothing read, or a file that
+// does not read whole: the caller starts from nothing).
+static int api_conv_use(int n, int head, int beyond) {
+    uint32_t at;
+    if (!api_conv_open() || !api_conv_fits()) return 0;
+    int slot = conv_find(&api_conv, api_ids, (uint32_t)n, (uint32_t)head, &at);
+    if (slot < 0 || (int)at <= beyond || (int)at < api_conv_min) return 0;
+    double t0 = now();
+    int bad = conv_load(&api_conv, slot, (void*)(uintptr_t)eng.asr.ws_begin, engine_conv_runs, &eng);
+    engine_conv_loaded(&eng, (int)at);   // (also when it stopped half way: those positions were written)
+    if (!bad) bad = engine_state_copy(&eng, eng.asr.ws_begin, 0);
+    if (bad) {
+        say("api: %s", api_conv.note[0] ? api_conv.note : "the conversation kept on the disk could not be put back");
+        return 0;
+    }
+    memcpy(api_snap_ids, api_ids, (size_t)at * sizeof(uint32_t));
+    api_snap_n = api_conv_n = (int)at;
+    say("api: a conversation kept on the disk put back (%u tokens) in %.2f s", at, now() - t0);
+    return (int)at;
+}
+
+// After a request is answered (main.c): the first copy, when it is a new one and long enough, goes to the disk with
+// the cache of its positions. Nothing has run the model since the reply, so both are still the request's.
+static void api_conv_keep(void) {
+    if (api_snap_n < api_conv_min || api_snap_n == api_conv_n || !api_conv_open() || !api_conv_fits()) return;
+    double t0 = now();
+    int r = conv_save(&api_conv, api_snap_ids, (uint32_t)api_snap_n, (const void*)(uintptr_t)eng.asr.ws_begin,
+                      engine_conv_runs, &eng);
+    api_conv_n = api_snap_n;   // (kept or not: not tried again for the same copy)
+    if (r == 0)
+        say("api: the conversation (%d tokens) kept on the disk in %.2f s; %u MiB there now", api_snap_n, now() - t0,
+            (unsigned)(conv_bytes(&api_conv) >> 20));
+    else if (r < 0)
+        say("api: %s", api_conv.note[0] ? api_conv.note : "the conversation could not be kept on the disk");
+}
+#endif
 
 // Reads the prompt (n ids), starting from the saved state where the prompt begins with it. Returns as api_read.
 static int api_read_prompt(int fd, int n, int head, int tool_turn, float temp, int* cached) {
-    int same = 0;
+    int same = 0, hit = 0;
     while (same < api_snap_n && same < head && api_ids[same] == api_snap_ids[same]) same++;
     *cached = 0;
-    if (api_snap_n > 0 && same == api_snap_n && api_can_snap() && engine_state_copy(&eng, eng.asr.ws_begin, 0) == 0) {
-        *cached = api_snap_n;
+#ifdef GARLIC_27B
+    // (the engine's park must still stand for those ids: anything that wrote before it or past its floor dropped it)
+    if (api_snap_n > 0 && same == api_snap_n && eng.park_n == api_snap_n && engine_park_load(&eng) == 0) {
+#else
+    if (api_snap_n > 0 && same == api_snap_n && api_can_snap(0) && engine_state_copy(&eng, eng.asr.ws_begin, 0) == 0) {
+#endif
+        *cached = api_snap_n, hit = 1;
+#ifndef GARLIC_27B
+    } else if ((*cached = api_conv_use(n, head, api_pin_at(head))) > 0) {
+        hit = 1;   // (kept on the disk, further than the second state reaches: it is the first copy now)
+    } else if (api_pin_use(head)) {   // (another conversation with the same instructions)
+        api_snap_n = 0;
+        *cached = api_pin_n;
+#endif
     } else {
         api_snap_n = 0;
         engine_reset(&eng);
     }
-    int keep = head > *cached && head < n && api_can_snap();   // (a new state to keep: up to this turn's assistant)
-    int r = api_read(fd, *cached, keep ? head : n, temp);
+    int from = *cached;
+#ifndef GARLIC_27B
+    if (api_sys_end > from && api_sys_end < head && api_can_pin(api_sys_end)) {   // (reading passes their end)
+        int r = api_read(fd, from, api_sys_end, temp);
+        if (r) return r;
+        api_pin_save(api_sys_end);
+        from = api_sys_end;
+    }
+#endif
+    int keep = head > from && head < n && api_can_snap(head);   // (a new state to keep: up to this turn's assistant)
+    int r = api_read(fd, from, keep ? head : n, temp);
     if (r || !keep) return r;
     // (in a run of tool calls the state of the question is kept: the next request begins the same way)
-    if (!tool_turn || !*cached) api_snap_save(head);
+    if (!tool_turn || !hit) api_snap_save(head);
     return api_read(fd, head, n, temp);
+}
+
+// After an engine error: neither kept state is trusted
+static void api_keep_none(void) {
+    api_snap_n = 0;
+#ifndef GARLIC_27B
+    api_pin_n = 0;
+    engine_pin_drop(&eng);
+    api_conv_n = 0;
+#endif
 }
 
 static void api_error(int fd, const char* status_line, const char* message, const char* type, const char* code) {
@@ -410,6 +616,21 @@ static void api_too_long(int fd, const JNode* pool, const ChatRequest* cr, int p
     api_error(fd, "HTTP/1.1 400 Bad Request", msg, "invalid_request_error", "context_length_exceeded");
 }
 
+#ifdef GARLIC_27B
+// Whether the end of a prompt (its last 1024 tokens, read back as text) has code in it (code_mode.h)
+static int api_code_prompt(int n) {
+    static char buf[16384];
+    int len = 0;
+    for (int i = n > 1024 ? n - 1024 : 0; i < n; i++) {
+        const uint8_t* b;
+        int nb = tok_piece(&tok, api_ids[i], &b);
+        if (nb > 0 && len + nb < (int)sizeof(buf) - 1) memcpy(buf + len, b, (size_t)nb), len += nb;
+    }
+    buf[len] = 0;
+    return code_signals(buf);
+}
+#endif
+
 static int api_is_blank(const uint8_t* p, int n) {
     for (int i = 0; i < n; i++)
         if (p[i] != '\n' && p[i] != '\r' && p[i] != ' ') return 0;
@@ -425,6 +646,10 @@ static void api_job(ApiJob* job) {
     ChatRequest cr;
     const char* err = NULL;
     JNode* pool = api_chat_parse_pool(job->body, job->body_len, &cr, &err);
+    if (!pool && !err) {   // (no memory: the modal screens' copies go, 8 MB each, and it is read once more)
+        ui_free_caches();
+        pool = api_chat_parse_pool(job->body, job->body_len, &cr, &err);
+    }
     if (!pool) {
         say("api: request refused: %s", err ? err : "out of memory");
         if (err) api_error(job->fd, "HTTP/1.1 400 Bad Request", err, "invalid_request_error", "invalid_body");
@@ -432,7 +657,14 @@ static void api_job(ApiJob* job) {
         return;
     }
     int think_switch, tool_turn;
+    api_oom = 0;
     int n = api_prompt(pool, &cr, &think_switch, &tool_turn);
+    if (n == -4 || api_oom) {
+        free(pool);
+        say("api: request refused: out of memory while writing its prompt");
+        api_error(job->fd, "HTTP/1.1 500 Internal Server Error", "Out of memory.", "server_error", NULL);
+        return;
+    }
     if (n == -1 || n == -3) {
         free(pool);
         const char* why = n == -1 ? "A message is malformed: it needs a 'role', and 'content' must be a string or an "
@@ -450,6 +682,13 @@ static void api_job(ApiJob* job) {
     }
     int has_tools = cr.n_tools > 0 && cr.tool_choice != TOOL_NONE;
     int forced_call = has_tools && (cr.tool_choice == TOOL_REQUIRED || cr.tool_choice == TOOL_NAMED);
+#ifdef GARLIC_27B
+    if (eng.packs && engine_lm_pack(&eng, has_tools || api_code_prompt(n))) {   // (lm_head's code pack: main.c)
+        api_error(job->fd, "HTTP/1.1 500 Internal Server Error", eng.error, "server_error", NULL);
+        free(pool);
+        return;
+    }
+#endif
     int auto_max = !cr.max_tokens;   // no max_tokens: the answer may use the rest of the context window
     // Reasoning, when asked for and when the context has room for it besides the answer and the closing sentence
     // (not when tool_choice makes the reply begin with a call).
@@ -464,6 +703,13 @@ static void api_job(ApiJob* job) {
     Sb text;   // the reply (all of it), beginning with the call tool_choice asked for
     sb_init(&text);
     n = api_turn(n, think, &cr, &text, &head);
+    if (api_oom) {
+        sb_free(&text);
+        free(pool);
+        say("api: request refused: out of memory while writing its prompt");
+        api_error(job->fd, "HTTP/1.1 500 Internal Server Error", "Out of memory.", "server_error", NULL);
+        return;
+    }
     if (auto_max) cr.max_tokens = (int)eng.ctx_limit - n - 2 - (think ? think_budget + 64 : 0);
     if (cr.max_tokens < 1 || n + cr.max_tokens + 2 > (int)eng.ctx_limit) {
         sb_free(&text);
@@ -490,11 +736,20 @@ static void api_job(ApiJob* job) {
     int fd = job->fd, cached = 0;
     double tp = now();
     int read = api_read_prompt(fd, n, head, tool_turn, think ? THINK_T : (float)cr.temperature, &cached);
+#ifdef GARLIC_27B
+    seed++;   // (the prompt's seed, api_read)
+    if (read == 0 && !api_snap_n && eng.qwen35) {
+        uint32_t reach;
+        engine_park_room(&eng, 1, &reach);
+        if (reach && head > (int)reach)
+            say("api: nothing kept for the next request: the prompt passes position %u, where the copy goes", reach);
+    }
+#endif
     say("api: prompt of %d tokens (%d kept from the last request) in %.2f s, up to %d new, T %.2f%s%s%s", n, cached,
         now() - tp, cr.max_tokens, cr.temperature, think ? ", reasoning" : "", has_tools ? ", tools" : "",
         cr.stream ? ", streamed" : "");
     if (read < 0) {
-        api_snap_n = 0;
+        api_keep_none();
         sb_free(&text);
         api_error(fd, "HTTP/1.1 500 Internal Server Error", eng.error, "server_error", NULL);
         pos = 0;
@@ -594,6 +849,12 @@ static void api_job(ApiJob* job) {
                 sb_add(&text, (const char*)bytes, nb);
                 if (!in_call) sb_add(&pend, (const char*)bytes, nb);
             }
+#ifdef GARLIC_27B
+            if (eng.packs && !eng.pack_cur && text.p && strstr(text.p, "```") && engine_lm_pack(&eng, 1)) {
+                error = 1;   // (the reply opened a ``` block: the code pack, once)
+                break;
+            }
+#endif
             if (has_tools && !in_call && pend.n) {
                 const char* call = strstr(pend.p, "<tool_call>");
                 if (call) {   // the text before the call goes out (without the blank line); the call is read at the end
@@ -635,6 +896,9 @@ static void api_job(ApiJob* job) {
                 error = 1;
                 break;
             }
+#ifdef GARLIC_27B
+            seed += (unsigned)ne;   // (every token with the seed it would have one at a time: engine_spec27.inc)
+#endif
         } else
 #endif
         if (engine_run(&eng, &t, 1, pos, temp, seed++, &next_token)) {
@@ -645,7 +909,7 @@ static void api_job(ApiJob* job) {
         q[ne] = next_token;
         nq = ne + 1, iq = 0;
     }
-    if (error) api_snap_n = 0;   // (the state may be half written)
+    if (error) api_keep_none();   // (the state may be half written)
 
     // The calls the reply ended with (only when the model ended it: a call cut short is not one), and the text
     // before them.
@@ -726,7 +990,10 @@ static void api_job(ApiJob* job) {
         sb_str(&head_s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ");
         sb_int(&head_s, (long long)body.n);
         sb_str(&head_s, "\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n");
-        if (head_s.p && body.p && api_send(fd, head_s.p, head_s.n) == 0) api_send(fd, body.p, body.n);
+        if (body.oom || head_s.oom || !body.p || !head_s.p)   // (never a cut JSON with 200)
+            api_error(fd, "HTTP/1.1 500 Internal Server Error", "Out of memory.", "server_error", NULL);
+        else if (api_send(fd, head_s.p, head_s.n) == 0)
+            api_send(fd, body.p, body.n);
         sb_free(&body);
         sb_free(&head_s);
     }
@@ -736,6 +1003,12 @@ static void api_job(ApiJob* job) {
     sb_free(&pend);
     sb_free(&rtext);
     sb_free(&rpend);
+#ifdef GARLIC_27B
+    if (api_snap_n && eng.park_n != api_snap_n) {   // (the reply wrote where the copy was)
+        say("api: the reply reached position %u, where the copy for the next request was: nothing kept", eng.park_floor);
+        api_snap_n = 0;
+    }
+#endif
     // the engine's state is this request's; the conversation on screen starts again at position 0
     pos = 0;
     need_close = 0;

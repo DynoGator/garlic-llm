@@ -54,19 +54,20 @@ static size_t pack(const char* text, size_t n, char* out, size_t max) {
 // QR alphanumeric capacity with medium error correction, version 40: 3391 characters
 #define QR_MAX_CHARS 3391
 
-int report_qr(const char* log, size_t n, uint8_t* qrcode) {
+int report_qr(const char* log, size_t n, size_t whole, uint8_t* qrcode) {
     static char packed[QR_MAX_CHARS + 16];
     static uint8_t temp[qrcodegen_BUFFER_LEN_MAX];
-    size_t len = pack(log, n, packed, QR_MAX_CHARS);
+    size_t len = n >= whole ? pack(log, n, packed, QR_MAX_CHARS) : 0;   // (a log given in two parts is never whole)
+    if (whole < n) whole = n;
     if (!len) {   // too long: the start plus as much of the end as fits
-        size_t head = n < 2500 ? n : 2500, tail = n - head;
+        size_t head = n < REPORT_HEAD ? n : REPORT_HEAD, tail = n - head;
         char* buf = malloc(n + 64);
         if (!buf) return -1;
         while (tail > 0) {
             tail = tail * 4 / 5;
             memcpy(buf, log, head);
             int m = (int)head;
-            m += snprintf(buf + m, 64, "\n[... %u bytes left out ...]\n", (unsigned)(n - head - tail));
+            m += snprintf(buf + m, 64, "\n[... %u bytes left out ...]\n", (unsigned)(whole - head - tail));
             memcpy(buf + m, log + n - tail, tail);
             len = pack(buf, m + tail, packed, QR_MAX_CHARS);
             if (len) break;

@@ -7,8 +7,10 @@
 // console. It listens on 127.0.0.1 only. test.py talks to it.
 //
 // Build (from the repository's root, with zig cc as for the other tests):
-//   zig cc -std=gnu99 -Wall -Wextra -g -DAPI_PORT=18080 -I tests/api_host -I chat tests/api_host/server.c chat/api.c chat/api_proto.c chat/tokenizer.c tests/api_host/host.c -lws2_32 -o build/api_server.exe
-// Run: build/api_server.exe [--key KEY] [--delay MS] [--no-spec] [--assets chat/assets]
+//   zig cc -std=gnu99 -Wall -Wextra -g -DAPI_PORT=18080 -I tests/api_host -I chat tests/api_host/server.c chat/api.c chat/api_proto.c chat/tokenizer.c chat/conv_disk.c tests/api_host/host.c -lws2_32 -o build/api_server.exe
+// Run: build/api_server.exe [--key KEY] [--delay MS] [--no-spec] [--assets chat/assets] [--dual]
+// --dual: as the 9B of the package with both models (api_set_other): a request for the 27B is refused as the app
+// refuses it before it restarts, and so is every request after it (this server does not restart).
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -18,6 +20,7 @@
 
 #include "api.h"
 #include "api_proto.h"
+#include "conv_disk.h"
 #include "host.h"
 #include "tokenizer.h"
 
@@ -37,7 +40,9 @@ static struct {
     struct {
         uint64_t ws_begin, ws_end;   // room for the kept state of a prompt's beginning
     } asr;
-} eng = {1, 16384, 16384, 0, 0, "", {0, 1 << 20}};
+    uint64_t pin_cap;                // (no second saved state here: engine_pin_* below)
+    int pin_n;
+} eng = {1, 16384, 16384, 0, 0, "", {0, 1 << 20}, 0, 0};
 static Tokenizer tok;
 static int api_snap_n, pos, need_close, hist_n, hist_done, thinking, think_turn, sys_pre;
 static unsigned seed = 1;
@@ -111,6 +116,32 @@ static int engine_state_copy(void* e, uint64_t buf, int save) {
     return 0;
 }
 static void engine_reset(void* e) { (void)e; }
+
+// The 9B's second saved state and its conversation on the disk are the console engine's: not in this server (no
+// pin_cap, no cache bytes per position, so api_run.inc never asks for them)
+static int engine_pin_save(void* e, int n) {
+    (void)e;
+    (void)n;
+    return -1;
+}
+static int engine_pin_load(void* e) {
+    (void)e;
+    return -1;
+}
+static void engine_pin_drop(void* e) { (void)e; }
+static uint32_t engine_conv_pos_bytes(const void* e) {
+    (void)e;
+    return 0;
+}
+static int engine_conv_runs(void* e, uint32_t pos0, uint32_t n, ConvRunFn run, void* io) {
+    (void)e, (void)pos0, (void)n, (void)run, (void)io;
+    return -1;
+}
+static void engine_conv_sig(const void* e, const char* app, ConvSig* sig) {
+    (void)e, (void)app;
+    memset(sig, 0, sizeof(*sig));
+}
+static void engine_conv_loaded(void* e, int n) { (void)e, (void)n; }
 
 static void script_add(uint32_t id) {
     if (script_len == script_cap) {
@@ -211,8 +242,11 @@ static int api_chat_step(int produced) {
     return 0;   // (no Circle on a PC)
 }
 static void api_chat_end(void) { say("job: %d steps in %.2f s", steps, now() - job_t0); }
+static void ui_free_caches(void) {}   // (ui.c's: the modal screens' copies; none here)
 
 #include "api_run.inc"
+
+static const char* app_version(void) { return "test"; }
 
 // ---- the mock model's replies ---------------------------------------------------------------------------------------
 // The prompt as text, its special tokens written out.
@@ -371,13 +405,15 @@ static void brain(int n) {
 }
 
 int main(int argc, char** argv) {
+    int dual = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--key") && i + 1 < argc) key_arg = argv[++i];
         else if (!strcmp(argv[i], "--delay") && i + 1 < argc) delay_ms = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--assets") && i + 1 < argc) assets = argv[++i];
         else if (!strcmp(argv[i], "--no-spec")) spec_on = 0;
+        else if (!strcmp(argv[i], "--dual")) dual = 1;
         else {
-            fprintf(stderr, "usage: %s [--key KEY] [--delay MS] [--no-spec] [--assets DIR]\n", argv[0]);
+            fprintf(stderr, "usage: %s [--key KEY] [--delay MS] [--no-spec] [--assets DIR] [--dual]\n", argv[0]);
             return 2;
         }
     }
@@ -390,7 +426,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     for (uint32_t i = 0; i < tok.n_vocab && !im_start; i++)
-        if (tok.special[i] && tok.raw_len[i] == 12 && !memcmp(tok.raw[i], "<|im_start|>", 12)) im_start = i;
+        if (tok_special(&tok, i) && tok_len(&tok, i) == 12 && !memcmp(tok_raw(&tok, i), "<|im_start|>", 12)) im_start = i;
     static const struct {
         uint32_t off;
         const char* text;
@@ -399,7 +435,7 @@ int main(int argc, char** argv) {
     for (size_t i = 0; i < sizeof(specials) / sizeof(specials[0]); i++) {
         uint32_t id = im_start + specials[i].off;
         size_t n = strlen(specials[i].text);
-        if (!im_start || id >= tok.n_vocab || tok.raw_len[id] != n || memcmp(tok.raw[id], specials[i].text, n)) {
+        if (!im_start || id >= tok.n_vocab || (size_t)tok_len(&tok, id) != n || memcmp(tok_raw(&tok, id), specials[i].text, n)) {
             fprintf(stderr, "%s is not where api_run.inc expects it in %s\n", specials[i].text, path);
             return 1;
         }
@@ -407,10 +443,17 @@ int main(int argc, char** argv) {
     eng.eos = EOS, eng.eos2 = EOS2;
     api_set_model("Qwen3.5-9B");
     api_set_context((int)eng.max_seq);
+    if (dual) api_set_other("Ternary Bonsai 2.5 27B", "27b", "9b", 90);
     if (api_enable(1)) return 1;
     say("test server on http://127.0.0.1:%d/v1 (a step every %d ms, %s)", API_PORT, delay_ms,
         spec_on ? "up to 3 tokens a step" : "one token a step");
-    for (;;) {
+    for (int said = 0;;) {
+        if (api_switch_wanted()) {   // (the app would restart now: what still waits is refused)
+            if (!said++) say("dual: the app would restart with the other model");
+            api_refuse_waiting("Switching models (test server).", 90);
+            host_sleep_ms(2);
+            continue;
+        }
         ApiJob* job = api_take();
         if (!job) {
             host_sleep_ms(2);

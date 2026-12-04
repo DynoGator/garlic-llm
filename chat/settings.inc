@@ -1,6 +1,7 @@
 // ---- (1.21) Settings: OPTIONS on the chat screen ------------------------------------------------------------------
 // Pages as in Garlic Imagine (ui_settings.inc draws them):
-//   App            the interface's language and the dictation's (apart, as other chat apps do), the colour theme
+//   App            the interface's language and the dictation's (apart, as other chat apps do), the colour theme; on a
+//                  PS4 Pro in Neo mode, the Pro mode on or off (neo.h)
 //   Conversation   the instructions the model reads first (Garlic's, one's own, or none) and how long it may think
 //   API and web    the API on / off (as L3), its key (none, or one made here), a QR code that opens the web chat
 //   Report and log the log as a QR code, to photograph and send
@@ -10,7 +11,7 @@
 
 #define SETTINGS_FILE "/data/garlic_settings.txt"
 #define PROMPT_FILE "/data/garlic_prompt.txt"
-#define GARLIC_VERSION "1.21"
+#define GARLIC_VERSION "1.22"
 
 static int set_lang = -1;          // the interface's language (LANG_*), -1: the console's
 static int set_asr = -1;           // the dictation's (ASR_CHOICES), -1: the interface's
@@ -19,6 +20,7 @@ static int32_t set_custom_rgb = -1;   // the Custom theme: its colour (-1: not m
 static int set_custom_sat = 100, set_custom_dark;
 static int asr_started;            // the dictation's language when the app started (OrbisSystemParamLanguage)
 static int set_exit;               // OPTIONS on a page: every page closes
+static int set_neo = 1;            // a PS4 Pro: the engine in the Pro mode (neo.h), from the next start
 
 // The colour themes, the same as Garlic Imagine's: what each one turns the blue accent into (-1: the blues as they
 // are), its saturation (%), and dark: 1 the dark theme, 2 Carbon, 4 pure red accents (ui_theme_ex)
@@ -82,8 +84,9 @@ static void write_file(const char* path, const char* s, size_t n) {
 
 static void settings_save(void) {
     char s[256];
-    int n = snprintf(s, sizeof(s), "lang %d\nasr %d\ntheme %d\ncustom %d %d %d\nprompt %d\nthink %d\n", set_lang, set_asr,
-                     set_theme, (int)set_custom_rgb, set_custom_sat, set_custom_dark, set_prompt, set_think);
+    int n = snprintf(s, sizeof(s), "lang %d\nasr %d\ntheme %d\ncustom %d %d %d\nprompt %d\nthink %d\nneo %d\n",
+                     set_lang, set_asr, set_theme, (int)set_custom_rgb, set_custom_sat, set_custom_dark, set_prompt,
+                     set_think, set_neo);
     write_file(SETTINGS_FILE, s, (size_t)n);
 }
 
@@ -108,6 +111,7 @@ static void settings_load(void) {
                     set_custom_dark = c != 0;
                 } else if (sscanf(l, "prompt %d", &a) == 1) set_prompt = a >= 0 && a <= 2 ? a : 0;
                 else if (sscanf(l, "think %d", &a) == 1) set_think = a >= 0 && a <= 2 ? a : 1;
+                else if (sscanf(l, "neo %d", &a) == 1) set_neo = a != 0;
                 l = strchr(l, '\n');
                 if (l) l++;
             }
@@ -122,10 +126,12 @@ static void settings_load(void) {
         free(p);
     }
     if (set_prompt == 1 && !own_prompt[0]) set_prompt = 0;
+    eng_neo_off = !set_neo;   // (engine_init reads it)
     ui_lang = set_lang >= 0 ? set_lang : lang_from_system(sys_lang);
-    say("settings: interface %s (%s), dictation %d, theme %d, instructions %s (%d bytes of one's own), think %d",
-        lang_codes[ui_lang], set_lang < 0 ? "the console's" : "chosen", asr_lang_code(), set_theme,
-        set_prompt == 0 ? "Garlic's" : set_prompt == 1 ? "one's own" : "none", (int)strlen(own_prompt), set_think);
+    say("settings: interface %s (%s), dictation %d, theme %d, instructions %s (%d bytes of one's own), think %d, "
+        "Pro mode %s", lang_codes[ui_lang], set_lang < 0 ? "the console's" : "chosen", asr_lang_code(), set_theme,
+        set_prompt == 0 ? "Garlic's" : set_prompt == 1 ? "one's own" : "none", (int)strlen(own_prompt), set_think,
+        set_neo ? "on" : "off");
 }
 
 // What GET /garlic/ui tells the web chat: the theme's colours and the interface's language
@@ -272,7 +278,9 @@ static void ui_lang_menu(void) {
     settings_save();
     ui_json_update();
     say("settings: interface %s; dictation %d (started with %d)", lang_codes[ui_lang], asr_lang_code(), asr_started);
+#ifndef GARLIC_27B   // (the 27B loads the dictation model at each dictation: the language is the one chosen now)
     if (asr_lang_code() != asr_started) toast(S_LANG_NEXT_START);
+#endif
 }
 
 static void asr_lang_menu(void) {
@@ -290,7 +298,9 @@ static void asr_lang_menu(void) {
     set_asr = k - 1;
     settings_save();
     say("settings: dictation %d (started with %d)", asr_lang_code(), asr_started);
+#ifndef GARLIC_27B   // (the 27B loads the dictation model at each dictation: the language is the one chosen now)
     if (asr_lang_code() != asr_started) toast(S_LANG_NEXT_START);
+#endif
 }
 
 static int app_rows(SetRow* rows, char* lv, char* av, size_t n) {
@@ -301,7 +311,18 @@ static int app_rows(SetRow* rows, char* lv, char* av, size_t n) {
     rows[0] = (SetRow){tr(S_UI_LANG), NULL, lv, SR_CHOICE, 0};
     rows[1] = (SetRow){tr(S_ASR_LANG), NULL, av, SR_CHOICE, 0};
     rows[2] = (SetRow){tr(S_THEME), NULL, tr(THEMES[set_theme].name), SR_CHOICE, 0};
-    return 3;
+    if (sceKernelIsNeoMode() != 1) return 3;   // (a base PS4, or a Pro the system opened in its base mode)
+    rows[3] = (SetRow){tr(S_NEO_ROW), tr(S_NEO_ROW_DESC), NULL, SR_SWITCH, set_neo};
+    return 4;
+}
+
+// The Pro mode on or off. The engine sizes its buffers when it starts: it changes at the next start.
+static void neo_switch(void) {
+    set_neo = !set_neo;
+    settings_save();
+    say("settings: the Pro mode %s from the next start (the engine has it %s now)", set_neo ? "on" : "off",
+        eng.neo ? "on" : "off");
+    if (set_neo != eng.neo) toast(S_NEO_NEXT_START);
 }
 
 // The Custom theme's page: Red, Green and Blue (0-255) and Saturation (0-100 %) with Left / Right, faster while held;
@@ -421,14 +442,15 @@ static void theme_menu(void) {
 static void app_page(void) {
     int focus = 0;
     while (!set_exit) {
-        SetRow rows[3];
+        SetRow rows[4];
         char lv[96], av[96];
         int n = app_rows(rows, lv, av, sizeof(lv));
         int k = page_run(tr(S_SETTINGS), tr(S_OPT_APP), rows, n, &focus, NULL);
         if (k < 0) return;
         if (k == 0) ui_lang_menu();
         else if (k == 1) asr_lang_menu();
-        else theme_menu();
+        else if (k == 2) theme_menu();
+        else neo_switch();
     }
 }
 
@@ -617,20 +639,43 @@ static void api_page(void) {
 
 // ---- Report and log ----
 
+// The log's first REPORT_HEAD bytes and its last 60 KiB (far more than a QR code holds), whatever its size: a long
+// log is not read whole into the little system memory left. *whole: the file's size.
+static char* log_ends(const char* path, size_t* n, size_t* whole) {
+    enum { TAIL = 60 << 10 };
+    int f = open(path, O_RDONLY);
+    if (f < 0) return NULL;
+    off_t size = lseek(f, 0, SEEK_END);
+    if (size < 0) size = 0;
+    int cut = size > REPORT_HEAD + TAIL;
+    size_t head = cut ? REPORT_HEAD : (size_t)size, tail = cut ? TAIL : 0;
+    char* buf = malloc(head + tail + 1);
+    int ok = buf && pread(f, buf, head, 0) == (ssize_t)head &&
+             (!tail || pread(f, buf + head, tail, size - (off_t)tail) == (ssize_t)tail);
+    close(f);
+    if (!ok) {
+        free(buf);
+        return NULL;
+    }
+    buf[head + tail] = 0;
+    *n = head + tail, *whole = (size_t)size;
+    return buf;
+}
+
 static void report_page_log(const char* path, const char* title) {
     static uint8_t qr[REPORT_QR_BYTES];
-    size_t n = 0;
-    char* log = (char*)read_all(path, &n);
-    int size = log ? report_qr(log, n, qr) : -1;
+    size_t n = 0, whole = 0;
+    char* log = log_ends(path, &n, &whole);
+    int size = log ? report_qr(log, n, whole, qr) : -1;
     free(log);
     char l0[200], l1[200];
     size_t flex = 0;
     ((int32_t(*)(size_t*))sceKernelAvailableFlexibleMemorySize)(&flex);
-    snprintf(l0, sizeof(l0), "Garlic LLM %s · %s · %s", GARLIC_VERSION, sceKernelIsNeoMode() ? "PS4 Pro" : "PS4",
-             MODEL_SHOWN);
-    snprintf(l1, sizeof(l1), "%u KB · %u MiB", (unsigned)(n >> 10), (unsigned)(flex >> 20));
+    snprintf(l0, sizeof(l0), "Garlic LLM %s · %s · %s", GARLIC_VERSION,
+             sceKernelIsNeoMode() != 1 ? "PS4" : eng.neo ? "PS4 Pro" : "PS4 Pro (Pro mode off)", MODEL_SHOWN);
+    snprintf(l1, sizeof(l1), "%u KB · %u MiB", (unsigned)(whole >> 10), (unsigned)(flex >> 20));
     const char* lines[] = {l0, l1};
-    say("settings: report of %s, %u bytes, QR code %d modules", path, (unsigned)n, size);
+    say("settings: report of %s, %u bytes (%u read), QR code %d modules", path, (unsigned)whole, (unsigned)n, size);
     SetPad pad;
     setpad_reset(&pad);
     for (;;) {
@@ -675,14 +720,20 @@ static void settings_run(void) {
     int focus = 0;
     set_exit = 0;
     while (!set_exit) {
-        SetRow rows[] = {{tr(S_OPT_APP), tr(S_OPT_APP_DESC), NULL, SR_PAGE, 0},
-                         {tr(S_OPT_CHAT), tr(S_OPT_CHAT_DESC), NULL, SR_PAGE, 0},
-                         {tr(S_OPT_API), tr(S_OPT_API_DESC), NULL, SR_PAGE, 0},
-                         {tr(S_OPT_REPORT), tr(S_OPT_REPORT_DESC), NULL, SR_PAGE, 0},
-                         {tr(S_OPT_HELP), tr(S_OPT_HELP_DESC), NULL, SR_PAGE, 0}};
-        int k = page_run(NULL, tr(S_SETTINGS), rows, 5, &focus, NULL);
+        SetRow rows[6];
+        int n = 0;
+        if (dual)   // (the package with both models: which one runs; the app restarts with the other)
+            rows[n++] = (SetRow){tr(S_DUAL_ROW), tr(S_DUAL_ROW_DESC), DUAL_SELF_NAME, SR_CHOICE, 0};
+        rows[n++] = (SetRow){tr(S_OPT_APP), tr(S_OPT_APP_DESC), NULL, SR_PAGE, 0};
+        rows[n++] = (SetRow){tr(S_OPT_CHAT), tr(S_OPT_CHAT_DESC), NULL, SR_PAGE, 0};
+        rows[n++] = (SetRow){tr(S_OPT_API), tr(S_OPT_API_DESC), NULL, SR_PAGE, 0};
+        rows[n++] = (SetRow){tr(S_OPT_REPORT), tr(S_OPT_REPORT_DESC), NULL, SR_PAGE, 0};
+        rows[n++] = (SetRow){tr(S_OPT_HELP), tr(S_OPT_HELP_DESC), NULL, SR_PAGE, 0};
+        int k = page_run(NULL, tr(S_SETTINGS), rows, n, &focus, NULL);
         if (k < 0) break;
-        if (k == 0) app_page();
+        if (dual) k--;   // (the model's row came first: -1)
+        if (k < 0) dual_menu();
+        else if (k == 0) app_page();
         else if (k == 1) chat_page();
         else if (k == 2) api_page();
         else if (k == 3) report_page();

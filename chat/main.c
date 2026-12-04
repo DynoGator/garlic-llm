@@ -30,8 +30,11 @@
 
 #include "api.h"
 #include "api_proto.h"
+#include "code_mode.h"
 #include "engine.h"
+#include "ext_mem.h"
 #include "models.h"
+#include "neo.h"
 #include "tokenizer.h"
 #include "pyrun.h"
 #include "report.h"
@@ -42,7 +45,8 @@
 #define IM_END eng.im_end
 #define THINK 248068u           // Qwen3.5 <think> and </think>: an empty block = answer without thinking
 #define THINK_END 248069u
-#define MODEL_NAME (eng.qwen35 ? (eng.hidden >= 4096 ? "Qwen3.5-9B" : "Qwen3.5-4B") : "Qwen3-4B")
+#define MODEL_NAME (eng.t27 ? "Ternary Bonsai 2.5 27B" : eng.qwen35 ? (eng.hidden >= 4096 ? "Qwen3.5-9B" : "Qwen3.5-4B") \
+                                                    : "Qwen3-4B")
 // The model in use: the built-in one, or a folder of the models folder (model_choose), whose name is then the model's
 // name on the screen and in the API
 static char model_folder[MODEL_NAME_MAX];
@@ -51,11 +55,37 @@ static char model_folder[MODEL_NAME_MAX];
 // One log per app (so that opening the other app does not lose this one's log), and the one before it
 #if defined(GARLIC_4B)
 #define LOG_NAME "/data/ps4ai_log_4b"
+#elif defined(GARLIC_27B)
+#define LOG_NAME "/data/ps4ai_log_27b"
 #else
 #define LOG_NAME "/data/ps4ai_log"
 #endif
 #define LOG_FILE LOG_NAME ".txt"
 #define LOG_PREV LOG_NAME "_prev.txt"
+// The package with both models (build_chat.py --dual): the 9B's program is eboot.bin, the 27B's eboot27.bin, whose own
+// files (kernels, model.idx, the dictation's) are in assets/27b. The system always starts eboot.bin, which hands over
+// to eboot27.bin at once when the 27B was chosen last (DUAL_FILE). A switch (Settings, the list at the first start,
+// or an API request for the other model) keeps the choice and starts the other program in this one's place: the app
+// restarts with the other model. See dual_exec.
+#define DUAL_EBOOT_9B "/app0/eboot.bin"
+#define DUAL_EBOOT_27B "/app0/eboot27.bin"
+#define DUAL_ASSETS_27B ASSETS "/27b"
+#define DUAL_FILE "/data/garlic_dual.txt"          // "9b" or "27b"; missing: the list at the first start
+#define DUAL_API_FILE "/data/garlic_dual_api.txt"  // the API was on at the switch: on again after it (then deleted)
+#define DUAL_NAME_9B "Qwen3.5-9B"
+#define DUAL_NAME_27B "Ternary Bonsai 2.5 27B"
+// an API client's Retry-After: the restart and the other model's loading (measured on a base PS4: ~60 s to the 27B,
+// ~87 s to the 9B), with a few seconds to spare
+#define DUAL_SWITCH_SECS (DUAL_SELF == 27 ? 95 : 65)
+#ifdef GARLIC_27B
+#define DUAL_SELF 27
+#define DUAL_SELF_NAME DUAL_NAME_27B
+#else
+#define DUAL_SELF 9
+#define DUAL_SELF_NAME DUAL_NAME_9B
+#endif
+static int dual;              // 1: this program came in the package with both models
+static void dual_menu(void);  // (Settings: the model row)
 #define VOICE_FILE "/data/voz.wav"   // used instead of the microphone when there is none (testing)
 #define KEYS_FILE "/data/garlic_keys.txt"   // test aid: buttons, questions and screenshots from a file (inj_buttons)
 
@@ -149,7 +179,7 @@ static int g_pad = -1;
 
 // Test aid: /data/garlic_keys.txt drives the app without a controller. One command per line: a button
 // (X O SQ TRI L1 L2 L3 R1 R2 R3 OPT TOUCH UP DOWN LEFT RIGHT), held for 0.15 s or ":seconds"
-// ("SQ:3" records 3 s of dictation, from /data/voz.wav without a microphone); "wait <seconds>"; "ask <text>" (sent as
+// ("SQ:3" records 3 s of dictation, from /data/voz.wav without a microphone); "wait <seconds>"; "ask <text>" ("\n" a line break; sent as
 // if typed, when the chat screen is idle); "shot" (the screen -> /data/garlic_shot.bmp, 960x540) or "shot full" (1920x1080, garlic_shot_full.bmp); "#" a comment.
 // The file is renamed garlic_keys.done.txt when read; the next one is read when this one is done.
 static char* inj_buf;
@@ -261,6 +291,10 @@ static uint32_t inj_buttons(void) {
         }
         if (!strncmp(line, "ask ", 4)) {
             snprintf(inj_ask, sizeof(inj_ask), "%s", line + 4);
+            for (char *r = inj_ask, *w = inj_ask;; r++) {   // ("\n" in it: a line break, for code in a question)
+                if (r[0] == '\\' && r[1] == 'n') *w++ = '\n', r++;
+                else if (!(*w++ = *r)) break;
+            }
             inj_ask_ready = 1;
             return 0;
         }
@@ -332,8 +366,9 @@ static char think_text[32768];
 static size_t think_len;
 static uint32_t hist_ids[MAX_REPLY + 16];   // the turn as the model keeps it: an empty <think></think>, the answer
 static int hist_n, hist_done;
-// The API keeps the state of its last prompt's beginning in the dictation's work memory (api_run.inc): this many
-// tokens of it, 0 = none. Anything else that runs the model or uses that memory sets it to 0.
+// The API keeps the state of its last prompt's beginning in the dictation's work memory (the 27B: in the engine's
+// parked state; api_run.inc): this many tokens of it, 0 = none. Anything else that runs the model or uses that memory
+// sets it to 0.
 static int api_snap_n;
 static void start_turn(const char* user_text);
 // (1.21) Settings (settings.inc) the conversation uses: the instructions (0 Garlic's, 1 one's own, 2 none), how
@@ -341,6 +376,12 @@ static void start_turn(const char* user_text);
 static int set_prompt, set_think = 1, sys_lang = 1, kb_ready;
 static char own_prompt[2048];
 static const int THINK_CAPS[3] = {512, 1024, 4096};
+
+static unsigned flex_kib(void) {   // system RAM (flexible memory) free, KiB
+    size_t f = 0;   // (declared with the wrong type in OpenOrbis: called with a cast, as in engine.c)
+    ((int32_t(*)(size_t*))sceKernelAvailableFlexibleMemorySize)(&f);
+    return (unsigned)(f >> 10);
+}
 
 static void toast(StrId id) {
     toast_text = tr(id);
@@ -363,7 +404,11 @@ static void view_update(void) {
     view.model = MODEL_SHOWN;
     view.pos = pos;
     view.max_seq = (int)eng.max_seq;
+#ifdef GARLIC_27B   // (no "R1 Run Python" with the 27B: run_python_once says why)
+    view.can_run = 0;
+#else
     view.can_run = !generating && code_msg() >= 0;
+#endif
     view.generating = generating;
     view.time = now();
     double left = toast_until - view.time;
@@ -392,12 +437,13 @@ static void view_update(void) {
 // for the next token); ts_stop adds what is left. The main loop never waits for a frame.
 static OrbisPthreadMutex ts_mu, ts_msg_mu;
 static OrbisPthread ts_th;
-static volatile int ts_run;
+static volatile int ts_run, ts_busy;   // (ts_busy: the thread is inside a reply's drawing)
+static int ts_made;
+static uint8_t ts_stack[512 << 10] __attribute__((aligned(64)));   // (the program's own: no system RAM per reply)
 static char ts_text[16384];   // reply bytes not yet in the message (the thread was drawing)
 static int ts_text_n;
 
-static void* ts_main(void* arg) {
-    (void)arg;
+static void ts_draw(void) {
     double prev = now(), t_stats = prev, draw_s = 0, gap_max = 0;
     int frames = 0;
     while (ts_run) {
@@ -428,35 +474,48 @@ static void* ts_main(void* arg) {
             t_stats = t, frames = 0, draw_s = gap_max = 0;
         }
     }
+}
+
+// The thread waits, parked, between replies. ts_busy set before ts_run is read again, ts_run cleared before ts_busy
+// is read (each with a full barrier): when ts_stop returns, the thread is not drawing and will not start to.
+static void* ts_main(void* arg) {
+    (void)arg;
+    for (;;) {
+        while (!ts_run) sceKernelUsleep(2000);
+        ts_busy = 1;
+        __sync_synchronize();
+        ts_draw();
+        ts_busy = 0;
+    }
     return NULL;
 }
 
+// Made once at start-up, on a stack of the program's own: a reply needs no system RAM to have it (the 27B leaves
+// none, and the main loop then had to draw and wait for the screen: "Pensar" at 8.5 tokens/s instead of ~12).
+static void ts_init(void) {
+    scePthreadMutexInit(&ts_mu, NULL, "garlic_think_screen");
+    scePthreadMutexInit(&ts_msg_mu, NULL, "garlic_think_msgs");
+    OrbisPthreadAttr attr;
+    scePthreadAttrInit(&attr);
+    scePthreadAttrSetstack(&attr, ts_stack, sizeof(ts_stack));
+    ts_made = scePthreadCreate(&ts_th, &attr, ts_main, NULL, "garlic_think_screen") == 0;
+    if (ts_made) scePthreadSetprio(ts_th, 256 + 128);   // above the GPU loop (normal), as the voice screen
+    say("chat screen thread: %s", ts_made ? "made, parked until a reply" : "not made, the main loop draws");
+}
+
 static void ts_start(void) {
-    static int init;
-    if (!init) {
-        scePthreadMutexInit(&ts_mu, NULL, "garlic_think_screen");
-        scePthreadMutexInit(&ts_msg_mu, NULL, "garlic_think_msgs");
-        init = 1;
-    }
+    if (!ts_made) return;
     ts_text_n = 0;
     view_update();
     ts_run = 1;
-    OrbisPthreadAttr attr;
-    scePthreadAttrInit(&attr);
-    scePthreadAttrSetstacksize(&attr, 1 << 20);
-    if (scePthreadCreate(&ts_th, &attr, ts_main, NULL, "garlic_think_screen")) {
-        ts_run = 0;
-        say("thinking screen: no thread, the main loop draws");
-        return;
-    }
-    scePthreadSetprio(ts_th, 256 + 128);   // above the GPU loop (normal), as the voice screen
 }
 
 static void ts_stop(void) {
     if (!ts_run) return;
     double t0 = now();
     ts_run = 0;
-    scePthreadJoin(ts_th, NULL);
+    __sync_synchronize();
+    while (ts_busy) sceKernelUsleep(200);
     if (ts_text_n && n_msgs) msg_append(&msgs[n_msgs - 1], ts_text, ts_text_n);   // (what waited for the lock)
     ts_text_n = 0;
     say("chat screen thread stopped in %.1f ms", (now() - t0) * 1e3);
@@ -506,11 +565,38 @@ static void loading(void* user, float frac, const char* what) {
     present();
 }
 
+#ifndef GARLIC_4B
+static int dual_exec(int to);
+static void dual_set(int m);
+#endif
+
 static void show_error(const char* what) {
     say("fatal: %s", what);
     vs_stop();   // (the voice screen's thread no longer draws)
     ts_stop();
+#ifndef GARLIC_4B
+    // The package with both models: this one did not start, so the next start opens the other, and Cross opens it now
+    // (else a model that cannot start would come back at every start, with no way to the other)
+    int other = DUAL_SELF == 27 ? 9 : 27;
+    uint32_t prev = read_buttons();
+    if (dual) {
+        dual_set(other);
+        ui_error_other = 1;
+        say("dual: the next start opens the %s (Cross: now)", other == 27 ? "27B" : "9B");
+    }
+#endif
     for (;;) {
+#ifndef GARLIC_4B
+        uint32_t b = read_buttons(), pressed = b & ~prev;
+        prev = b;
+        if (dual && (pressed & ORBIS_PAD_BUTTON_CROSS)) {
+            ui_error_other = 0;
+            loading((void*)tr(S_DUAL_SWITCHING), 0.0f, NULL);
+            dual_exec(other);   // (returns only if it did not start)
+            dual_set(other);
+            ui_error_other = 1;
+        }
+#endif
         draw_error(what);
         present();
     }
@@ -531,7 +617,11 @@ static int encode_into(uint32_t* ids, int n, int max, const char* text) { return
 // before it was saved (in the dictation's work memory, which nothing uses while the chat generates) and is put back
 // when the turn ends, and the answer is read again after an empty <think></think>, like every other turn of the app
 // (hist_ids: when idle, a few tokens per frame; whatever is left goes before the next prompt). Without room for the
-// copy the reasoning stays in the conversation.
+// copy the reasoning stays in the conversation. The 27B has no dictation memory: the copy is the engine's parked
+// state (engine_park_save, with the windowed layers' rings, which the reasoning overwrites), at the top of the context
+// cache, so it holds while the turn stays under the park's floor (16384 positions with the 32K cache); a turn that
+// goes past it keeps its reasoning in the conversation. The system prompt's saved state is in the same place: a new
+// conversation after a thought turn reads the instructions again.
 
 static void think_config(void) {
     think_cap = THINK_CAPS[set_think];   // (Settings > Conversation; the test file below goes over it)
@@ -544,9 +634,21 @@ static void think_config(void) {
         if (c >= 64 && c <= 4096) think_cap = c;
     }
     free(f);
+#ifdef GARLIC_27B
+    uint32_t reach;
+    engine_park_room(&eng, 1, &reach);
+    if (reach)
+        say("thinking (R3): up to %d tokens; the state copy (%.2f MiB with the windowed layers' rings) is parked at the "
+            "top of the context cache: the reasoning leaves the history while the turn stays under position %u",
+            think_cap, engine_park_bytes(&eng) / 1048576.0, reach);
+    else
+        say("thinking (R3): up to %d tokens; no place for the state copy: the reasoning will stay in the history",
+            think_cap);
+#else
     uint64_t need = engine_state_size(&eng), have = eng.asr.ws_end ? eng.asr.ws_end - eng.asr.ws_begin : 0;
     say("thinking (R3): up to %d tokens; the state copy takes %.2f of the %.2f MiB of dictation work memory%s", think_cap,
         need / 1048576.0, have / 1048576.0, need <= have ? "" : ": NO ROOM, the reasoning will stay in the history");
+#endif
 }
 
 static void think_toggle(void) {
@@ -554,7 +656,28 @@ static void think_toggle(void) {
     toast(think_on ? S_THINK_ON_TOAST : S_THINK_OFF_TOAST);
 }
 
-static int think_save(void) {
+// The state after `at` positions (where the reasoning begins) kept: 1 if it was
+static int think_save(int at) {
+#ifdef GARLIC_27B
+    // (the 27B: the engine's parked state, with the windowed layers' rings; the API's copy and the system prompt's
+    // are in the same place)
+    api_snap_n = 0;
+    double t0 = now();
+    if (engine_park_save(&eng, at)) {
+        uint32_t reach;
+        engine_park_room(&eng, 1, &reach);
+        if (reach && at > (int)reach)
+            say("thinking: the turn begins past position %u, where the state copy goes: the reasoning stays in the "
+                "history", reach);
+        else
+            say("thinking: no state copy (%s): the reasoning stays in the history", reach ? eng.error : "no place");
+        return 0;
+    }
+    say("thinking: state parked after %d positions (%.2f MiB) in %.1f ms", at, engine_park_bytes(&eng) / 1048576.0,
+        (now() - t0) * 1e3);
+    return 1;
+#else
+    (void)at;
     uint64_t need = engine_state_size(&eng);
     if (!eng.asr.ws_end || eng.asr.ws_end - eng.asr.ws_begin < need) return 0;
     api_snap_n = 0;   // (the same memory)
@@ -565,10 +688,47 @@ static int think_save(void) {
     }
     say("thinking: DeltaNet state saved (%.2f MiB) in %.1f ms", need / 1048576.0, (now() - t0) * 1e3);
     return 1;
+#endif
 }
 
 // One token of the reasoning (the thinking screen's thread draws meanwhile, see ts_main). At </think>, at the cap, near
 // the end of the context, or if the model tries to end the turn, the answer begins.
+#ifdef GARLIC_27B
+// Test aid (/data/garlic_ids.txt at start-up): each reply's context as token ids, appended to /data/garlic_ids.bin
+// for pc/spec27_sim.py: "GID1", n, the reply's first position, a tag (the flag file's first number, read again for
+// every reply), n ids, n bytes (1: drawn by the model, 0: written by the app). Noted as they are fed (ids_note).
+#define IDS_MAX 16400
+static uint32_t ids_ctx[IDS_MAX];
+static uint8_t ids_drawn[IDS_MAX];
+static int ids_on, ids_r0 = -1;
+
+static void ids_note(const uint32_t* t, int n, int p, int drawn) {
+    if (!ids_on) return;
+    for (int i = 0; i < n && p + i >= 0 && p + i < IDS_MAX; i++) ids_ctx[p + i] = t[i], ids_drawn[p + i] = (uint8_t)drawn;
+    if (drawn && ids_r0 < 0) ids_r0 = p;
+}
+
+static void ids_dump(uint32_t last) {
+    if (!ids_on || ids_r0 < 0) return;
+    size_t sz;
+    char* f = (char*)read_all("/data/garlic_ids.txt", &sz);
+    uint32_t tag = f && sz ? (uint32_t)atoi(f) : 0, n = (uint32_t)(pos + 1 < IDS_MAX ? pos + 1 : IDS_MAX);
+    free(f);
+    ids_ctx[n - 1] = last, ids_drawn[n - 1] = 1;   // (the token that ended the reply: drawn, never fed)
+    int fd = open("/data/garlic_ids.bin", O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) return;
+    uint32_t h[3] = {n, (uint32_t)ids_r0, tag};
+    int ok = write(fd, "GID1", 4) == 4 && write(fd, h, 12) == 12 && write(fd, ids_ctx, n * 4) == (ssize_t)(n * 4) &&
+             write(fd, ids_drawn, n) == (ssize_t)n;
+    close(fd);
+    say("ids: %u of the context (the reply from %d, tag %u) %s /data/garlic_ids.bin", n, ids_r0, tag,
+        ok ? "added to" : "NOT written to");
+    ids_r0 = -1;
+}
+#else
+#define ids_note(t, n, p, drawn) ((void)0)
+#endif
+
 static void think_one(void) {
     uint32_t t = next_token;
     int natural = t == THINK_END;
@@ -584,6 +744,9 @@ static void think_one(void) {
             if (cap > room) cap = room;
             if (engine_spec_step(&eng, t, pos, THINK_T, seed++, cap > 1 ? cap : 1, ex, &ne, &next_token))
                 show_error(eng.error);
+#ifdef GARLIC_27B
+            seed += (unsigned)ne;   // (every token with the seed it would have one at a time: engine_spec27.inc)
+#endif
             pos++, think_n++;
             for (int i = 0; i < ne; i++) {
                 nb = tok_piece(&tok, ex[i], &b);
@@ -596,6 +759,7 @@ static void think_one(void) {
             return;
         }
 #endif
+        ids_note(&t, 1, pos, 1);
         if (engine_run(&eng, &t, 1, pos, THINK_T, seed++, &next_token)) show_error(eng.error);
         double dt = now() - t0;
         view.tok_per_s = view.tok_per_s ? view.tok_per_s * 0.9 + 0.1 / dt : 1.0 / dt;
@@ -610,6 +774,7 @@ static void think_one(void) {
     if (!natural) n = encode_into(ids, 0, 56, THINK_CLOSE), think_cut = 1;
     ids[n++] = THINK_END;
     if (!natural) n = encode_into(ids, n, 64, "\n\n");
+    ids_note(ids, n, pos, natural);
     if (engine_run(&eng, ids, n, pos, view.temperature, seed++, &next_token)) show_error(eng.error);
     pos += n;
     thinking = 0;
@@ -654,7 +819,17 @@ static void think_finish(void) {
     }
     think_saved = 0;
     double t0 = now();
+#ifdef GARLIC_27B
+    if (eng.park_n != think_pos0) {   // (the turn wrote where the copy was, or something else took its place)
+        say("thinking: the turn reached position %u, where the state copy was: the reasoning stays in the history",
+            eng.park_floor);
+        hist_n = hist_done = 0;
+        return;
+    }
+    if (engine_park_load(&eng)) show_error(eng.error);
+#else
     if (engine_state_copy(&eng, eng.asr.ws_begin, 0)) show_error(eng.error);
+#endif
     say("thinking: reasoning taken out of the history: back to position %d (from %d) in %.1f ms; %d tokens to read again",
         think_pos0, pos, (now() - t0) * 1e3, hist_n);
     pos = think_pos0;
@@ -664,11 +839,15 @@ static void think_finish(void) {
 // Idle on the chat screen: a few tokens of the thought turn's answer read again (without the reasoning).
 static void hist_ahead(int tokens) {
     if (generating || pos <= 0 || hist_done >= hist_n) return;
+#ifdef GARLIC_27B
+    if (asr27_busy(&eng)) return;   // (the model is getting back the memory it lent to the dictation)
+#endif
     int k = hist_n - hist_done < tokens ? hist_n - hist_done : tokens;
     if (pos + k > (int)eng.ctx_limit) return;   // (start_turn starts over)
     uint32_t next;
     static double t_first;
     if (hist_done == 0) t_first = now();
+    ids_note(hist_ids + hist_done, k, pos, 0);
     if (engine_run(&eng, hist_ids + hist_done, k, pos, 0.0f, 1, &next)) show_error(eng.error);
     pos += k, hist_done += k;
     if (hist_done < hist_n) return;
@@ -698,6 +877,60 @@ static int system_ids(uint32_t* ids, int max) {
     return n;
 }
 
+// (1.22) The Gated DeltaNet state after the system prompt is kept (engine_snap_save: in the context cache's last 8K
+// block, or in a block of its own with 16K), with the ids it stands for. A new conversation with the same instructions
+// starts from it (a few ms) instead of reading them again: each new chat, each Triangle in voice mode. The attention
+// layers keep the prompt's positions by themselves while nothing writes there (the engine drops the copy when
+// something does: a conversation from position 0, the API, or one that reaches the copy's block). The MTP head's cache
+// keeps the prompt's pairs too, until it is loaded again after voice mode (spec_epoch): then it follows the
+// conversation from the end of the prompt (spec_follow).
+static uint32_t snap_ids[2560];
+static int snap_ids_n, snap_epoch, spec_epoch;
+static int snap_off;   // /data/garlic_snap.txt = 0: no saved state, the prompt read with the first question (as 1.21)
+
+static void sys_saved(void) {
+    if (snap_off || engine_snap_save(&eng, sys_n)) return;
+    memcpy(snap_ids, sys_ids, (size_t)sys_n * 4);
+    snap_ids_n = sys_n;
+    snap_epoch = spec_epoch;
+}
+
+static int sys_restore(void) {
+    if (!sys_n || eng.snap_n != sys_n || snap_ids_n != sys_n || memcmp(snap_ids, sys_ids, (size_t)sys_n * 4)) return -1;
+    double t0 = now();
+    if (engine_snap_load(&eng)) return -1;
+#ifdef GARLIC_SPEC
+    int keep = spec_active(&eng) && eng.snap_carry && snap_epoch == spec_epoch;
+    spec_follow(&eng, keep ? 0 : sys_n);
+#endif
+    pos = sys_n, need_close = 0, cut_close = 0, sys_pre = 0;
+    hist_n = hist_done = 0;
+    say("system prompt: its saved state put back (%d tokens) in %.1f ms", sys_n, (now() - t0) * 1e3);
+    return 0;
+}
+
+// A new conversation (pos 0): pos = the end of the system prompt, from the saved state when it is this prompt's, else
+// read now (and its state saved for the next one). With no instructions the conversation starts at 0.
+static void sys_prime(void) {
+    sys_n = system_ids(sys_ids, 2560);
+    ids_note(sys_ids, sys_n, 0, 0);
+    sys_pre = 0;
+    hist_n = hist_done = 0;
+    need_close = cut_close = 0;
+    if (!sys_n) {
+        engine_reset(&eng);
+        return;
+    }
+    if (sys_restore() == 0) return;
+    double t0 = now();
+    engine_reset(&eng);
+    uint32_t next;
+    if (engine_run(&eng, sys_ids, sys_n, 0, 0.0f, 1, &next)) show_error(eng.error);
+    pos = sys_n;
+    sys_saved();
+    say("system prompt: read in %.2f s (%d tokens)%s", now() - t0, sys_n, eng.snap_n ? ", its state saved" : "");
+}
+
 static void system_ahead(int tokens) {
     if (pos != 0 || generating) {
         sys_pre = 0;
@@ -705,7 +938,9 @@ static void system_ahead(int tokens) {
     }
     if (sys_pre == 0) {
         sys_n = system_ids(sys_ids, 2560);
+        ids_note(sys_ids, sys_n, 0, 0);
         if (!sys_n) return;   // (no instructions: nothing to read ahead)
+        if (sys_restore() == 0) return;
         engine_reset(&eng);
         api_snap_n = 0;
     }
@@ -718,25 +953,47 @@ static void system_ahead(int tokens) {
     sys_pre += k;
     if (sys_pre == sys_n) {   // done: the conversation continues after it
         pos = sys_n, need_close = 0, sys_pre = 0;
-        say("system prompt read ahead (%d tokens)", sys_n);
+        sys_saved();
+        say("system prompt read ahead (%d tokens)%s", sys_n, eng.snap_n ? ", its state saved" : "");
     }
 }
 
+#ifdef GARLIC_27B
+// lm_head's code pack (engine_lm_pack): at the start of each reply, if a reply with a ```python block is on screen
+// (R1 runs it) or the question has code in it; during a reply, once, when it opens a ``` block. Never back within a
+// reply: the next one is decided again. The ``` is seen on the reply's own bytes (reply_token): the message's text
+// may lag behind them while the screen's thread draws, and the pack must change at the same token every time.
+static int code_ticks, code_fence;   // backticks in a row; a ``` came
+
+static void code_pack_start(const char* user_text) {
+    code_ticks = code_fence = 0;
+    if (eng.packs && engine_lm_pack(&eng, code_msg() >= 0 || code_signals(user_text))) show_error(eng.error);
+}
+
+static void code_pack_watch(void) {
+    if (!eng.packs || eng.pack_cur || !code_fence) return;
+    if (engine_lm_pack(&eng, 1)) show_error(eng.error);
+}
+#endif
+
 static void start_turn(const char* user_text) {
+#ifdef GARLIC_27B
+    code_pack_start(user_text);
+#endif
     static uint32_t ids[8192];   // (with what is left of a thought turn's answer, hist_ids)
     int n = 0, max = 8192, think = think_on && !in_voice_mode && eng.qwen35;
     think_t_ask = now();
     sys_pre = 0;   // (a system prompt half read ahead is read again below)
     api_snap_n = 0;
-    if (pos == 0) {
-        engine_reset(&eng);   // a new conversation: clear the Gated DeltaNet states
+    if (pos == 0 && snap_off) {   // (a test aid: as 1.21, the system prompt read with the question)
+        engine_reset(&eng);
         n = system_ids(ids, max);
-    } else
-    {
-        for (int i = hist_done; i < hist_n; i++) ids[n++] = hist_ids[i];   // the thought turn's answer, still unread
-        if (hist_done < hist_n)
-            say("thinking: the last %d of the answer's %d tokens are read with this prompt", hist_n - hist_done, hist_n);
+    } else if (pos == 0) {
+        sys_prime();   // a new conversation: from the end of the system prompt (or 0 without one)
     }
+    for (int i = hist_done; i < hist_n; i++) ids[n++] = hist_ids[i];   // the thought turn's answer, still unread
+    if (hist_done < hist_n)
+        say("thinking: the last %d of the answer's %d tokens are read with this prompt", hist_n - hist_done, hist_n);
     hist_n = hist_done = 0;
     if (pos && need_close)
     {   // the previous answer's end token was sampled but never fed to the model
@@ -769,6 +1026,9 @@ static void start_turn(const char* user_text) {
     if (pos + n + room > (int)eng.ctx_limit) {   // a nearly full context starts over (1024 free for the reply)
         pos = 0;
         need_close = 0;
+#ifdef GARLIC_27B   // (the model no longer has them: their text and layouts go; the 9B's voice keeps an index)
+        msgs_clear();
+#endif
         Msg* note = msg_new(MSG_NOTE);
         msg_append(note, tr(S_CONTEXT_FULL), strlen(tr(S_CONTEXT_FULL)));
         start_turn(user_text);
@@ -783,16 +1043,21 @@ static void start_turn(const char* user_text) {
     if (in_voice_mode) show_voice(VM_THINK);
     else show_chat();
     double t0 = now();
+#ifdef GARLIC_27B
+    ids_r0 = -1;
+#endif
+    ids_note(ids, n, pos, 0);
     if (think) {   // the prompt up to "assistant\n", the DeltaNet state saved there, then <think>\n
         if (engine_run(&eng, ids, head, pos, view.temperature, seed++, &next_token)) show_error(eng.error);
-        think_saved = think_save();
+        think_saved = think_save(pos + head);
         think_pos0 = pos + head;
         if (engine_run(&eng, ids + head, n - head, pos + head, THINK_T, seed++, &next_token)) show_error(eng.error);
     } else
     {
         if (engine_run(&eng, ids, n, pos, view.temperature, seed++, &next_token)) show_error(eng.error);
     }
-    say("prompt of %d tokens in %.2f s (GPU %.2f s), first token %u", n, now() - t0, eng.last_gpu_seconds, next_token);
+    say("prompt of %d tokens in %.2f s (GPU %.2f s), first token %u, %.2f s after the question (at position %d)", n,
+        now() - t0, eng.last_gpu_seconds, next_token, now() - think_t_ask, pos + n);
     view.reading = 0;
     pos += n;
     generating = 1;
@@ -813,32 +1078,90 @@ static void start_turn(const char* user_text) {
 
 // Test of the long context cache (shaders/attn.h ATTN_SPLIT, attn_tq.h), when /data/garlic_kvtest.txt says 1: a
 // prompt of more than max_seq / 2 tokens with one fact near the start and one past the middle (and, three >= 1, a
-// third past 7600; three = 2, a fourth past 14500, in the second 8K of the 16K TurboQuant cache); the greedy answer
-// must have them all. The prompt's ids and the logits after it go to /data/garlic_kvtest_<tokens>.bin, to compare
-// with a reference.
-static void kv_case(int three) {
-    static uint32_t ids[16384];
-    int n = 0, max = 16384;
+// third past 7600; three = 2, a fourth past 14500, in the second 8K of the 16K TurboQuant cache; three = 3, a fifth
+// past 22000 and a sixth past 29500, in the third and fourth 8K of the 32K cache; three = 4, a seventh past 44500 and
+// an eighth past 59500, in the sixth and eighth 8K of the 64K cache); the greedy answer must have them all. The
+// prompt's ids and the logits after it go to /data/garlic_kvtest_<tokens>.bin, to compare with a reference.
+// Variant v > 0 (/data/garlic_kvtest.txt = 2..9: that many variants of each case) changes the facts' values, the
+// filler and, odd v, the language (English), so that one lucky or unlucky first token does not decide; v = 0 is the
+// original test. The facts asked for go to the log ("kv test facts: ...") for the report to check.
+#if defined(GARLIC_27B) || defined(GARLIC_4B)
+#define KV_IDS 32768
+#else
+#define KV_IDS 65536   // (the 9B with a second block of memory: 64K)
+#endif
+static void kv_case(int three, int v) {
+    static uint32_t ids[KV_IDS];
+    static const char* const vals[8][4] = {{"7351", "4086", "9127", "2564"},
+                                           {"GIRASOL", "LINTERNA", "TAMBOR", "CANELA"},
+                                           {"TURQUESA", "ESCARLATA", "OCRE", "LAVANDA"},
+                                           {"PELÍCANO", "JAGUAR", "NUTRIA", "CÓNDOR"},
+                                           {"CUSCO", "LISBOA", "OSAKA", "QUITO"},
+                                           {"MARACUYÁ", "GUANÁBANA", "MANGO", "LÚCUMA"},
+                                           {"ORINOCO", "DANUBIO", "MEKONG", "ZAMBEZE"},
+                                           {"COBRE", "PLATINO", "ESTAÑO", "TITANIO"}};
+    static const char* const es[8] = {"El número secreto es", "La palabra secreta es", "El color secreto es",
+                                      "El animal secreto es", "La ciudad secreta es", "La fruta secreta es",
+                                      "El río secreto es", "El metal secreto es"};
+    static const char* const en[8] = {"The secret number is", "The secret word is", "The secret colour is",
+                                      "The secret animal is", "The secret city is", "The secret fruit is",
+                                      "The secret river is", "The secret metal is"};
+    static const char* const fillers[3] = {
+        "La lluvia caía despacio sobre los tejados del pueblo mientras los vecinos conversaban en la plaza "
+        "sobre la cosecha, el precio del pan y las fiestas del verano que pronto llegarían. ",
+        "El tren de la tarde cruzaba el valle entre campos de maíz, y desde las ventanas se veían los pastores "
+        "que bajaban el ganado hacia el río antes de que cayera la noche. ",
+        "The morning market filled the old square with voices, baskets of bread and the smell of coffee, while "
+        "the fishermen mended their nets beside the harbour wall. "};
+    int en_v = v & 1, nf = three == 4 ? 8 : three == 3 ? 6 : three == 2 ? 4 : three ? 3 : 2;
+    const char* filler = en_v ? fillers[2] : fillers[v / 2 % 2];   // (v = 0: the original one)
+    const char* const* say_as = en_v ? en : es;
+    const char* val[8];
+    for (int i = 0; i < 8; i++) val[i] = vals[i][v % 4];
+    char line[160];
+    int n = 0, max = KV_IDS;
     ids[n++] = IM_START;
-    n = encode_into(ids, n, max, "user\nLee este texto con atención. El número secreto es 7351.\n");
-    const char* filler = "La lluvia caía despacio sobre los tejados del pueblo mientras los vecinos conversaban en la plaza "
-                         "sobre la cosecha, el precio del pan y las fiestas del verano que pronto llegarían. ";
-    while (n < 4300) n = encode_into(ids, n, max, filler);
-    n = encode_into(ids, n, max, "La palabra secreta es GIRASOL. ");
-    if (three) {
-        while (n < 7600) n = encode_into(ids, n, max, filler);
-        n = encode_into(ids, n, max, "El color secreto es TURQUESA. ");
-    }
-    if (three == 2) {
-        while (n < 14500) n = encode_into(ids, n, max, filler);
-        n = encode_into(ids, n, max, "El animal secreto es PELÍCANO. ");
+    snprintf(line, sizeof(line), "%s %s %s.\n", en_v ? "user\nRead this text carefully." :
+             "user\nLee este texto con atención.", say_as[0], val[0]);
+    n = encode_into(ids, n, max, line);
+    static const int at[8] = {0, 4300, 7600, 14500, 22000, 29500, 44500, 59500};
+    for (int i = 1; i < nf; i++) {
+        while (n < at[i]) n = encode_into(ids, n, max, filler);
+        snprintf(line, sizeof(line), "%s %s. ", say_as[i], val[i]);
+        n = encode_into(ids, n, max, line);
     }
     for (int i = 0; i < 3; i++) n = encode_into(ids, n, max, filler);
-    n = encode_into(ids, n, max, three == 2 ? "\n¿Cuál es el número secreto, cuál es la palabra secreta, cuál es el color "
-                                              "secreto y cuál es el animal secreto? Responde en una línea."
-                                 : three ? "\n¿Cuál es el número secreto, cuál es la palabra secreta y cuál es el color "
-                                           "secreto? Responde en una línea."
-                                         : "\n¿Cuál es el número secreto y cuál es la palabra secreta? Responde en una línea.");
+    if (!v)
+        n = encode_into(ids, n, max, three == 4 ? "\n¿Cuál es el número secreto, cuál es la palabra secreta, cuál es el color "
+                                                  "secreto, cuál es el animal secreto, cuál es la ciudad secreta, cuál es la "
+                                                  "fruta secreta, cuál es el río secreto y cuál es el metal secreto? Responde "
+                                                  "en una línea."
+                                     : three == 3 ? "\n¿Cuál es el número secreto, cuál es la palabra secreta, cuál es el color "
+                                                  "secreto, cuál es el animal secreto, cuál es la ciudad secreta y cuál es la "
+                                                  "fruta secreta? Responde en una línea."
+                                     : three == 2 ? "\n¿Cuál es el número secreto, cuál es la palabra secreta, cuál es el color "
+                                                  "secreto y cuál es el animal secreto? Responde en una línea."
+                                     : three ? "\n¿Cuál es el número secreto, cuál es la palabra secreta y cuál es el color "
+                                               "secreto? Responde en una línea."
+                                             : "\n¿Cuál es el número secreto y cuál es la palabra secreta? Responde en una línea.");
+    else {
+        static const char* const what_es[8] = {"número", "palabra", "color", "animal", "ciudad", "fruta", "río", "metal"};
+        static const char* const what_en[8] = {"number", "word", "colour", "animal", "city", "fruit", "river", "metal"};
+        char q[400];
+        int ql = snprintf(q, sizeof(q), "%s", en_v ? "\nList every secret in the text: the " : "\nEnumera todos los "
+                                                                                              "secretos del texto: ");
+        for (int i = 0; i < nf && ql < (int)sizeof(q) - 40; i++)
+            ql += snprintf(q + ql, sizeof(q) - ql, "%s%s", i ? (i == nf - 1 ? (en_v ? " and the " : " y ") : ", ") : "",
+                           en_v ? what_en[i] : what_es[i]);
+        snprintf(q + ql, sizeof(q) - ql, "%s", en_v ? ". Answer in one line." : ". Responde en una línea.");
+        n = encode_into(ids, n, max, q);
+    }
+    {
+        char facts[200];
+        int fl = 0;
+        for (int i = 0; i < nf; i++) fl += snprintf(facts + fl, sizeof(facts) - fl, "%s%s", i ? " " : "", val[i]);
+        say("kv test facts (variant %d): %s", v, facts);
+    }
     ids[n++] = IM_END;
     n = encode_into(ids, n, max, "\n");
     ids[n++] = IM_START;
@@ -867,13 +1190,14 @@ static void kv_case(int three) {
     int f = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (f >= 0) {
         write(f, ids, n * 4u);
-        write(f, (const void*)(uintptr_t)eng.logits, eng.vocab * 4u);
+        write(f, (const void*)(uintptr_t)eng.logits, (eng.t27 ? eng.head_res : eng.vocab) * 4u);   // (27B: resident rows)
         close(f);
     }
     char ans[512];
     int al = 0, p = n, steps = 0;
     t0 = now();
-    for (int i = 0; i < 48 && next != IM_END && next != eng.eos2; i++) {
+    int cap = (three == 4 ? 128 : three == 3 ? 96 : 48) + (v ? 32 : 0);   // (variants: room for a sentence before the list)
+    for (int i = 0; i < cap && next != IM_END && next != eng.eos2; i++) {
         const uint8_t* b;
         int nb = tok_piece(&tok, next, &b);
         if (al + nb < (int)sizeof(ans) - 1) memcpy(ans + al, b, nb), al += nb;
@@ -882,7 +1206,7 @@ static void kv_case(int three) {
         if (spec_active(&eng)) {   // the answer with the MTP head (its cache filled through the whole prompt)
             uint32_t ex[8];
             int ne = 0;
-            if (engine_spec_step(&eng, t, p++, 0.0f, 1, 48 - i, ex, &ne, &next)) break;
+            if (engine_spec_step(&eng, t, p++, 0.0f, 1, cap - i, ex, &ne, &next)) break;
             steps++;
             for (int k = 0; k < ne; k++, i++, steps++, p++) {
                 nb = tok_piece(&tok, ex[k], &b);
@@ -936,18 +1260,62 @@ static void speed_case(void) {
 }
 
 
+// Test aid, with the speed test: what a pass of 1, 2 and 3 rows costs (as the prompt's batches run them, the last
+// row's logits drawn), and one row as generation runs it; for pc/spec27_sim.py (a pass that checks 1 or 2 drafts).
+static void rows_case(void) {
+    static uint32_t ids[256];
+    int n = 0;
+    ids[n++] = IM_START;
+    n = encode_into(ids, n, 256, "user\nEscribe un poema largo sobre el mar.");
+    ids[n++] = IM_END;
+    n = encode_into(ids, n, 256, "\n");
+    ids[n++] = IM_START;
+    n = encode_into(ids, n, 256, "assistant\n");
+    engine_reset(&eng);
+    uint32_t next = 0;
+    if (engine_run(&eng, ids, n, 0, 0.0f, 1, &next)) return;
+    int p = n;
+    for (int warm = 0; warm < 4; warm++) {
+        uint32_t t = next;
+        if (engine_run(&eng, &t, 1, p++, 0.0f, 1, &next)) return;
+    }
+    for (int rows = 0; rows <= 3; rows++) {   // (0: one row by the generation's path)
+        double t0 = now(), gpu = 0;
+        int reps = 12;
+        for (int r = 0; r < reps; r++) {
+            uint32_t t[3] = {next, next, next};
+            if (rows == 0 ? engine_run(&eng, t, 1, p, 0.0f, 1, &next) : engine_rows_pass(&eng, t, rows, p, &next)) {
+                say("rows test: %s", eng.error);
+                engine_reset(&eng);
+                return;
+            }
+            p += rows ? rows : 1;
+            gpu += eng.last_gpu_seconds;
+        }
+        say("rows test: %d row%s a pass (%s), %.1f ms a pass, GPU %.1f ms; up to position %d", rows ? rows : 1,
+            rows == 1 ? "" : "s", rows ? "the prompt's path" : "generation's path", (now() - t0) * 1e3 / reps,
+            gpu * 1e3 / reps, p);
+    }
+    engine_reset(&eng);
+}
+
 // The start-up tests of the context, run when /data/garlic_kvtest.txt says 1
 static void kv_split_test(void) {
     size_t sz;
     char* flag;
     flag = (char*)read_all("/data/garlic_kvtest.txt", &sz);
-    int on = flag && sz && flag[0] == '1';
+    int reps = flag && sz && flag[0] >= '1' && flag[0] <= '9' ? flag[0] - '0' : 0;   // (2..9: variants of each case)
     free(flag);
-    if (!on) return;
+    if (!reps) return;
     speed_case();
-    kv_case(0);
-    if (eng.ctx_limit >= 8192) kv_case(1);
-    if (eng.ctx_limit >= 16384) kv_case(2);
+    if (eng.t27) rows_case();
+    for (int v = 0; v < reps; v++) {
+        kv_case(0, v);
+        if (eng.ctx_limit >= 8192) kv_case(1, v);
+        if (eng.ctx_limit >= 16384) kv_case(2, v);
+        if (eng.ctx_limit >= 32768) kv_case(3, v);
+        if (eng.ctx_limit >= 65536) kv_case(4, v);
+    }
 }
 
 
@@ -957,9 +1325,36 @@ static void finish_turn(int ended_by_model) {
     need_close = 1;   // feed <|im_end|> before the next turn either way
     cut_close = !ended_by_model;
     double t_ans = now() - (think_turn && !thinking ? think_t1 : reply_t0);
+#ifdef GARLIC_27B
+    ids_dump(next_token);
+#endif
     say("reply of %d tokens (%s, %.1f tokens/s in the engine, %.1f on screen, T %.1f): %.300s", reply_tokens,
         ended_by_model ? "ended" : "stopped", view.tok_per_s, t_ans > 0 ? reply_tokens / t_ans : 0.0, view.temperature,
         msgs[n_msgs - 1].text);
+    {
+        unsigned failed, font_reads, font_failed;
+        int reserve;
+        ui_mem_stats(&failed, &reserve);
+        ui_font_stats(&font_reads, &font_failed);
+        say("memory: system RAM free %u KiB; text allocations failed %u, reserve %d of 8; glyphs read from the fonts "
+            "%u (%u failed)", flex_kib(), failed, reserve, font_reads, font_failed);
+#ifdef GARLIC_27B
+        if (ui_mem_low()) {   // the text's memory ran short: the oldest messages go, the reserve is taken again
+            msgs_drop_old(6);
+            ui_mem_reserve();
+            toast(S_MEM_LOW);
+            say("memory: low; the oldest messages dropped, %d left", n_msgs);
+        }
+#endif
+        // (lean: the backdrop given up when the text's memory ran out comes back when there is room again)
+        if (ui_lean && flex_kib() >= (8u << 10) + 8200 && ui_backdrop_reserve() == 2)
+            say("memory: the dialogs' backdrop kept again");
+    }
+    if (eng.t27 && eng.n_groups) {   // (the 27B: lm_head's rows on the disk, since the last reply)
+        say("27B lm_head: %u checks read %u rows from the disk (%.2f s); %u tokens came from them", eng.n_rare_checks,
+            eng.n_rare_rows_read, eng.s_rare, eng.n_rare_hits);
+        eng.n_rare_checks = eng.n_rare_rows_read = eng.n_rare_hits = 0, eng.s_rare = 0;
+    }
 #ifdef GARLIC_SPEC
     if (spec_active(&eng)) {
         char sl[300];
@@ -984,6 +1379,9 @@ static void reply_token(uint32_t token) {
         }
         if (think_answer && hist_n < (int)(sizeof(hist_ids) / sizeof(hist_ids[0]))) hist_ids[hist_n++] = token;
     }
+#ifdef GARLIC_27B
+    for (int i = 0; i < nb; i++) code_fence |= (code_ticks = bytes[i] == '`' ? code_ticks + 1 : 0) >= 3;
+#endif
     Msg* m = &msgs[n_msgs - 1];
     for (int i = 0; i < nb; i++) {   // only complete UTF-8 characters go on screen
         pending[n_pending++] = bytes[i];
@@ -1007,6 +1405,9 @@ static void generate_one(void) {
         return;
     }
     reply_token(next_token);
+#ifdef GARLIC_27B
+    code_pack_watch();
+#endif
     uint32_t t = next_token;
     double t0 = now();
 #ifdef GARLIC_SPEC
@@ -1015,6 +1416,9 @@ static void generate_one(void) {
         int ne = 0;
         if (engine_spec_step(&eng, t, pos, view.temperature, seed++, MAX_REPLY - reply_tokens, ex, &ne, &next_token))
             show_error(eng.error);
+#ifdef GARLIC_27B
+        seed += (unsigned)ne;
+#endif
         pos++;
         reply_tokens++;
         for (int i = 0; i < ne; i++) {
@@ -1027,6 +1431,7 @@ static void generate_one(void) {
         return;
     }
 #endif
+    ids_note(&t, 1, pos, 1);
     if (engine_run(&eng, &t, 1, pos, view.temperature, seed++, &next_token)) show_error(eng.error);
     double dt = now() - t0;
     view.tok_per_s = view.tok_per_s ? view.tok_per_s * 0.9 + 0.1 / dt : 1.0 / dt;
@@ -1152,8 +1557,76 @@ typedef void (*DrawUnder)(void);
 // says why).
 static void asr_wait(void);
 
-static int voice_to_text(uint32_t button, DrawUnder under, char* text, int max) {
+#ifdef GARLIC_27B
+// The 27B's dictation on demand (engine_asr27.inc): the dictation model is loaded while the user speaks, into memory
+// the model lends, and the model gets it back while the user looks at the text; each in a thread of its own (a new
+// dictation's load waits for the give-back before it). The engine keeps the model from running in between
+// (engine_run waits for the memory to be back).
+static int asr_pick(int sys_lang, int* prompt);
+static int asr_lang_code(void);
+static OrbisPthread a27_th, a27_back_th;   // the load's thread, the give-back's
+static volatile int a27_run, a27_stop;     // the load's thread is working; it is to give up
+static volatile int a27_backing;           // the give-back's thread is working
+static int a27_made, a27_back_made, a27_model, a27_prompt, a27_rc;
+
+static void* a27_load_main(void* arg) {
+    (void)arg;
+    // (the model may still be getting its memory back from the last dictation; the user is already speaking)
+    double t0 = now();
+    while (a27_backing) sceKernelUsleep(2000);
+    if (a27_back_made) scePthreadJoin(a27_back_th, NULL), a27_back_made = 0;
+    if (now() - t0 > 0.01) say("dictation on demand: waited %.2f s for the last dictation's memory", now() - t0);
+    if (a27_stop) {
+        a27_rc = -1, a27_run = 0;
+        return NULL;
+    }
+    a27_rc = asr27_load(&eng, dual ? DUAL_ASSETS_27B : ASSETS, a27_model, a27_prompt);
+    if (a27_rc && a27_model == ASR_NEMOTRON && !a27_stop && !asr27_busy(&eng)) {
+        say("Nemotron 3.5 ASR not available (%s): Parakeet instead", eng.error);
+        a27_rc = asr27_load(&eng, dual ? DUAL_ASSETS_27B : ASSETS, ASR_PARAKEET, 0);
+    }
+    if (a27_rc) say("dictation on demand: not loaded (%s)", eng.error);
+    a27_run = 0;
+    return NULL;
+}
+
+static void* a27_back_main(void* arg) {
+    (void)arg;
+    asr27_return(&eng);
+    a27_backing = 0;
+    return NULL;
+}
+
+static int a27_begin(void) {   // the button went down: the dictation model starts loading
+    a27_model = asr_pick(asr_lang_code(), &a27_prompt);   // (the language of Settings > App, as it is now)
+    a27_stop = 0, a27_rc = 0;
+    eng.a27_cancel = 0;
+    a27_run = 1;
+    if (scePthreadCreate(&a27_th, NULL, a27_load_main, NULL, "garlic_asr")) {
+        a27_run = 0;
+        return -1;
+    }
+    a27_made = 1;
+    return 0;
+}
+
+static void a27_end(void) {   // the text is there, or there is none: the model gets its memory back
+    if (a27_run) a27_stop = 1, eng.a27_cancel = 1;
+    while (a27_run) sceKernelUsleep(5000);   // (it waits for the give-back before it, so none is running after it)
+    if (a27_made) scePthreadJoin(a27_th, NULL), a27_made = 0;
+    spec_epoch++;   // (the MTP head's cache starts again: what the saved system prompt state had of it is gone)
+    if (asr27_busy(&eng) != 1) return;   // (nothing was lent, or the load already put it back)
+    a27_backing = 1;
+    if (scePthreadCreate(&a27_back_th, NULL, a27_back_main, NULL, "garlic_asr_back")) a27_back_main(NULL);
+    else a27_back_made = 1;
+}
+#endif
+
+static int voice_record(uint32_t button, DrawUnder under, char* text, int max) {
     text[0] = 0;
+#ifdef GARLIC_27B
+    float max_s = ASR27_FRAMES * 0.08f - 0.5f;   // (the model is still loading: asr27_load gives it this many frames)
+#else
     api_snap_n = 0;   // (dictation works in the memory the API's state copy is in)
     asr_wait();   // (after a Python program the dictation weights are read back first)
     if (!eng.asr.ready) {
@@ -1161,6 +1634,7 @@ static int voice_to_text(uint32_t button, DrawUnder under, char* text, int max) 
         return 0;
     }
     float max_s = eng.asr.max_frames * 0.08f - 0.5f;
+#endif
     if (max_s > REC_MAX_S) max_s = REC_MAX_S;
     int have_mic = mic_open() == 0;
     int vf = open(VOICE_FILE, O_RDONLY);   // (access() always fails on the console)
@@ -1179,6 +1653,9 @@ static int voice_to_text(uint32_t button, DrawUnder under, char* text, int max) 
     double t0 = now(), secs = 0;
     float levels[N_LEVELS] = {0};
     while ((read_buttons() & button) && secs < max_s && !rec_err) {
+#ifdef GARLIC_27B
+        if (!a27_run && a27_rc) break;   // (the dictation model is not there: no point in recording on)
+#endif
         secs = now() - t0;
         int nl = rec_nlev;
         for (int i = 0; i < N_LEVELS; i++) {
@@ -1200,6 +1677,12 @@ static int voice_to_text(uint32_t button, DrawUnder under, char* text, int max) 
         scePthreadJoin(rec_thread, NULL);
     }
     say("recorded %.2f s: %d samples, mic %d, heard %d, error 0x%08x", secs, rec_n, have_mic, rec_heard, (unsigned)rec_err);
+#ifdef GARLIC_27B
+    if (!a27_run && a27_rc) {
+        toast(S_ASR_OFF);
+        return 0;
+    }
+#endif
     if (secs < 0.4) {
         toast(S_HOLD_LONGER);
         return 0;
@@ -1227,6 +1710,18 @@ static int voice_to_text(uint32_t button, DrawUnder under, char* text, int max) 
         draw_voice(VOICE_TRANSCRIBING, levels, N_LEVELS, (float)secs, max_s, now());
         present();
     }
+#ifdef GARLIC_27B
+    {   // the dictation model may still be loading (a short recording): the screen already says "transcribing"
+        double tw = now();
+        while (a27_run) sceKernelUsleep(5000);
+        if (now() - tw > 0.01) say("dictation: waited %.2f s more for the dictation model", now() - tw);
+        if (!eng.asr.ready) {
+            free(audio);
+            toast(S_ASR_OFF);
+            return 0;
+        }
+    }
+#endif
     double t1 = now();
     int r = asr_transcribe(&eng, audio, n, text, max);
     free(audio);
@@ -1245,6 +1740,21 @@ static int voice_to_text(uint32_t button, DrawUnder under, char* text, int max) 
         return 0;
     }
     return 1;
+}
+
+static int voice_to_text(uint32_t button, DrawUnder under, char* text, int max) {
+#ifdef GARLIC_27B
+    text[0] = 0;
+    if (a27_begin()) {
+        toast(S_ASR_OFF);
+        return 0;
+    }
+    int r = voice_record(button, under, text, max);
+    a27_end();
+    return r;
+#else
+    return voice_record(button, under, text, max);
+#endif
 }
 
 // ---- keyboard ----------------------------------------------------------------------------------------------------
@@ -1458,6 +1968,12 @@ static void* py_thread(void* arg) {
 }
 
 static void run_python_once(void) {
+#ifdef GARLIC_27B   // (programs are not run with the 27B: its memory goes to the model. The Python mode still brings in
+                    // lm_head's code pack, code_pack_start)
+    toast(S_PY_UNAVAILABLE);
+    say("python: not available with the 27B");
+    return;
+#endif
     static char code[96 * 1024];
     int m = code_msg();
     if (m < 0 || !py_find_code(msgs[m].text, code, sizeof(code), py_title, sizeof(py_title))) return;
@@ -1478,10 +1994,21 @@ static void run_python_once(void) {
         OrbisPthreadAttr attr;
         OrbisPthread th;
         scePthreadAttrInit(&attr);
+        // Without the dictation's memory (py_lent) and with less system RAM than the 8 MiB stack and the 7 MiB heap
+        // need (the 27B): a 2 MiB stack, for less deep recursion, so that the heap still fits
+        int small = !py_lent && flex_kib() < ((8u + 7u + 2u) << 10);
         if (py_lent) scePthreadAttrSetstack(&attr, py_lent + py_lent_size - PY_STACK, PY_STACK);
-        else scePthreadAttrSetstacksize(&attr, PY_STACK);
-        if (scePthreadCreate(&th, &attr, py_thread, NULL, "garlic_py")) {
-            say("python thread failed");
+        else scePthreadAttrSetstacksize(&attr, small ? 2u << 20 : PY_STACK);
+        int made = scePthreadCreate(&th, &attr, py_thread, NULL, "garlic_py") == 0;
+        if (!made && !py_lent && !small) {   // (and if the 8 MiB one could not be had)
+            scePthreadAttrSetstacksize(&attr, 2u << 20);
+            made = scePthreadCreate(&th, &attr, py_thread, NULL, "garlic_py") == 0;
+            small = made;
+        }
+        if (made && small) say("python: a 2 MiB stack (system RAM free %u KiB)", flex_kib());
+        if (!made) {
+            say("python thread failed; system RAM free %u KiB", flex_kib());
+            toast(S_PY_NO_MEMORY);
             return;
         }
         uint32_t last = read_buttons();
@@ -1701,6 +2228,7 @@ static void spec_lend(void) {
     double t0 = now();
     if (spec_load(&eng, eng.t3.model, eng.t3.gpu_size, pos) == 0) {   // (it follows the conversation from here)
         spec_lent = 1;
+        spec_epoch++;   // (its cache starts again: what the saved system prompt state had of it is gone)
         say("spec: MTP head in T3's memory in %.2f s (following the conversation from position %d)", now() - t0, pos);
     }
 }
@@ -1802,6 +2330,15 @@ static void push_to_talk(void) {
 
 // The console this runs on, first thing in the log: firmware, PS4 Pro or not, memory. Garlic is only tested on one
 // console (FW 11.52); with this line a log from any other one says what it was.
+// The memory the program declares (chat/mem/mem_param.c; build_chat.py --flex defines GARLIC_FLEX_MIB for it)
+#ifdef GARLIC_FLEX_MIB
+#define MEM_DECLARED "declared: " GARLIC_STR(GARLIC_FLEX_MIB) " MiB of it and the extended memory"
+#else
+#define MEM_DECLARED "the default declaration"
+#endif
+#define GARLIC_STR_(x) #x
+#define GARLIC_STR(x) GARLIC_STR_(x)
+
 static void boot_report(void) {
     OrbisKernelSwVersion v;
     memset(&v, 0, sizeof(v));
@@ -1814,9 +2351,10 @@ static void boot_report(void) {
     ((int32_t(*)(size_t*))sceKernelAvailableFlexibleMemorySize)(&flex);
     const char* app = "stable";
     say("console: firmware %s (0x%08x%s); PS4 Pro hardware %d, Neo mode %d; direct memory %u MiB, system RAM free "
-        "%u MiB; CPU TSC %.1f MHz, cpumode %d; app %s", r ? "?" : fw, (unsigned)v.Version, r ? ", query failed" : "",
+        "%u MiB (%s); CPU TSC %.1f MHz, cpumode %d; app %s", r ? "?" : fw, (unsigned)v.Version, r ? ", query failed" : "",
         sceKernelHasNeoMode(), sceKernelIsNeoMode(), (unsigned)(sceKernelGetDirectMemorySize() >> 20),
-        (unsigned)(flex >> 20), sceKernelGetTscFrequency() / 1e6, sceKernelGetCpumode(), app);
+        (unsigned)(flex >> 20), MEM_DECLARED,
+        sceKernelGetTscFrequency() / 1e6, sceKernelGetCpumode(), app);
 }
 
 
@@ -1840,6 +2378,10 @@ static void api_config(void) {
     char* f = (char*)read_all(API_FILE, &sz);
     int on = f && sz && f[0] == '1';
     free(f);
+    if (!unlink(DUAL_API_FILE)) {   // (the package with both models: it was on when the app switched models)
+        say("API: it was on when the app switched models");
+        on = 1;
+    }
     if (on) api_enable(1);
     api_label();
     say("API (L3): %s", api_enabled() ? api_address() : on ? "on in " API_FILE ", but it could not start" : "off");
@@ -1937,7 +2479,9 @@ static const struct {
 };
 #define N_ASR_LANGS (int)(sizeof(asr_langs) / sizeof(asr_langs[0]))
 
-static void asr_start(int sys_lang) {
+// The dictation model for a language, and Nemotron's prompt: Nemotron for the languages Parakeet does not have;
+// ASR_FILE says otherwise.
+static int asr_pick(int sys_lang, int* prompt_out) {
     int model = ASR_PARAKEET, li = -1;
     for (int i = 0; i < N_ASR_LANGS; i++)
         if (asr_langs[i].sys == sys_lang) model = ASR_NEMOTRON, li = i;
@@ -1958,6 +2502,12 @@ static void asr_start(int sys_lang) {
         say("dictation: %s says \"%s %s\"", ASR_FILE, word[0], word[1]);
     }
     free(f);
+    *prompt_out = prompt;
+    return model;
+}
+
+static void asr_start(int sys_lang) {
+    int prompt, model = asr_pick(sys_lang, &prompt);
     if (model == ASR_NEMOTRON) {
         if (asr_init(&eng, ASSETS, ASR_NEMOTRON, prompt) == 0) {
             say("speech to text ready (Nemotron 3.5 ASR, prompt %d): up to %u s of audio", prompt,
@@ -1979,11 +2529,18 @@ static void asr_start(int sys_lang) {
 
 #if defined(GARLIC_4B)
 #define BUILTIN_NAME "Qwen3.5-4B"
+#elif defined(GARLIC_27B)
+#define BUILTIN_NAME "Ternary Bonsai 2.5 27B"
 #else
 #define BUILTIN_NAME "Qwen3.5-9B"
 #endif
 
 static char model_dir[128];   // MODELS_DIR/<model_folder>: eng_model_dir, and eng_mtp_dir if it has its own head
+#ifdef GARLIC_27B
+#define MODEL_IDX (dual ? DUAL_ASSETS_27B "/model.idx" : ASSETS "/model.idx")   // (the package with both: the 27B's)
+#else
+#define MODEL_IDX ASSETS "/model.idx"
+#endif
 
 static uint32_t newly_pressed(uint32_t* prev) {
     uint32_t b = read_buttons(), pressed = b & ~*prev;
@@ -1996,7 +2553,7 @@ static void model_choose(void) {
     const char* name_p[MODELS_MAX + 1];
     const char* note_p[MODELS_MAX + 1];
     char weights[64], last[MODEL_NAME_MAX], why[300], shown[160];
-    if (model_idx_file(ASSETS "/model.idx", weights, sizeof(weights))) return;
+    if (model_idx_file(MODEL_IDX, weights, sizeof(weights))) return;
     int n = models_scan(MODELS_DIR, weights, names + 1, MODELS_MAX);
     if (n <= 0) return;   // no other model: the app starts as always
     n++;                  // [0]: the built-in model
@@ -2025,7 +2582,7 @@ static void model_choose(void) {
         return;
     }
     snprintf(model_dir, sizeof(model_dir), "%s/%s", MODELS_DIR, names[sel]);
-    if (model_check(ASSETS "/model.idx", model_dir, why, sizeof(why), shown, sizeof(shown))) {
+    if (model_check(MODEL_IDX, model_dir, why, sizeof(why), shown, sizeof(shown))) {
         say("models: %s cannot be used: %s. The built-in model starts.", model_dir, why);
         model_last_set(MODEL_LAST_FILE, "");
         for (prev = read_buttons();;) {
@@ -2039,7 +2596,7 @@ static void model_choose(void) {
     model_last_set(MODEL_LAST_FILE, names[sel]);
     snprintf(model_folder, sizeof(model_folder), "%s", names[sel]);
     eng_model_dir = model_dir;
-#ifdef GARLIC_SPEC
+#if defined(GARLIC_SPEC) && !defined(GARLIC_27B)   // (the 27B's head is in its weights file: model_check counts it)
     int own = model_check_mtp(ASSETS "/mtp.idx", model_dir, why, sizeof(why));
     if (own > 0) {
         eng_mtp_dir = model_dir;
@@ -2057,13 +2614,333 @@ static void model_choose(void) {
 // (no futex), so turning it on before any thread starts is safe.
 #include "settings.inc"   // (1.21) OPTIONS: Settings
 
+#ifndef GARLIC_27B
+static const char* app_version(void) { return GARLIC_VERSION; }   // (api_run.inc: the conversation on the disk)
+
+// The conversation on the disk (api_run.inc, conv_disk.h). A test aid: /data/garlic_conv.txt holds "0" (nothing kept
+// there), or "<conversations> [MiB in all] [fewest tokens] [MiB that stay free]" instead of 2, 768, 1024 and 1024.
+static void conv_config(void) {
+    size_t sz;
+    char* f = (char*)read_all("/data/garlic_conv.txt", &sz);
+    if (f && sz) {
+        char b[48] = {0};
+        int slots = -1, quota = 0, min = 0, reserve = -1;
+        memcpy(b, f, sz < 47 ? sz : 47);
+        sscanf(b, "%d %d %d %d", &slots, &quota, &min, &reserve);
+        if (slots >= 0 && slots <= CONV_SLOTS_MAX) api_conv_slots = slots;
+        if (quota >= 64 && quota <= 4096) api_conv_quota = quota;
+        if (min >= 64 && min <= 65536) api_conv_min = min;
+        if (reserve >= 0 && reserve <= 4 << 20) api_conv_reserve = reserve;
+        say("the conversation on the disk (/data/garlic_conv.txt): %d kept at most, %d MiB in all, from %d tokens, "
+            "%d MiB of the disk stay free", api_conv_slots, api_conv_quota, api_conv_min, api_conv_reserve);
+    }
+    free(f);
+}
+
+// Test aid (/data/garlic_convtest.txt = "<tokens>", 2048 without a number): the conversation on the disk with the
+// real cache, once at start-up. A prompt of that many tokens is read and 16 tokens are drawn after it at temperature
+// 0. The state there and the cache of the prompt's positions go to the disk (files of their own, garlic_convtest*,
+// removed at the end); the cache's positions are overwritten and the state zeroed; both are read back; and the same
+// 16 tokens are fed again: each must draw the one that followed it before. A cache byte put back at another
+// position, or a state that is not the prompt's, gives other tokens. The log gets the result, the sizes and the
+// speeds of the disk.
+static int conv_test_spoil(void* io, void* addr, uint64_t bytes) {
+    (void)io;
+    memset(addr, 0xFF, bytes);
+    return 0;
+}
+
+static void conv_test(void) {
+    size_t sz;
+    char* f = (char*)read_all("/data/garlic_convtest.txt", &sz);
+    if (!f) return;
+    char num[16] = {0};
+    memcpy(num, f, sz < 15 ? sz : 15);
+    free(f);
+    int n = atoi(num) > 0 ? atoi(num) : 2048;
+    uint32_t per = engine_conv_pos_bytes(&eng);
+    uint64_t st = engine_state_size(&eng), ws = eng.asr.ws_end ? eng.asr.ws_end - eng.asr.ws_begin : 0;
+    if (!per || ws < st || n < 64 || n + 32 > (int)eng.ctx_limit || n > API_IDS) {
+        say("conversation on the disk, test: not run (%u bytes of cache per position, %u MiB of work memory for a "
+            "state of %u MiB, %d tokens in a context of %u)", per, (unsigned)(ws >> 20), (unsigned)(st >> 20), n,
+            eng.ctx_limit);
+        return;
+    }
+    void* state = (void*)(uintptr_t)eng.asr.ws_begin;
+    int k = 0;
+    for (int line = 1; k < n; line++) {   // (a text that does not repeat: numbered lines)
+        char text[96];
+        snprintf(text, sizeof(text), "Line %d: item %d weighs %d grams and costs %d coins.\n", line, line * 7 % 1000,
+                 line * 37 % 9973, line * 11 % 500);
+        k = encode_into(api_ids, k, n, text);
+    }
+    uint32_t next = 0, ref[16];
+    int bad = 0, diff = -1;
+    double t0 = now();
+    engine_reset(&eng);
+    for (int at = 0; at < n && !bad; at += 256)
+        bad = engine_run(&eng, api_ids + at, n - at < 256 ? n - at : 256, at, 0.0f, 1, &next);
+    double t_read = now() - t0;
+    if (!bad) bad = engine_state_copy(&eng, eng.asr.ws_begin, 1);
+    for (int i = 0; i < 16 && !bad; i++) {
+        ref[i] = next;
+        bad = engine_run(&eng, &ref[i], 1, n + i, 0.0f, 1, &next);
+    }
+    if (bad) {
+        say("conversation on the disk, test: the engine failed while reading the prompt (%s)", eng.error);
+        engine_reset(&eng);
+        return;
+    }
+    ConvSig sig;
+    Conv c;
+    t0 = now();
+    engine_conv_sig(&eng, GARLIC_VERSION, &sig);
+    double t_sig = now() - t0;
+    conv_open(&c, "/data/garlic_convtest", 1, 4096ull << 20, (uint64_t)api_conv_reserve << 20, &sig);
+    conv_drop(&c, 0);
+    long long room = conv_free(&c);
+    say("conversation on the disk, test: %lld MiB free on the disk, %d must stay free; weights %016llx, time %lld "
+        "(%.2f s)%s", room < 0 ? -1 : room >> 20, api_conv_reserve, (unsigned long long)sig.weights_hash,
+        (long long)sig.weights_time, t_sig, sig.per_pos ? "" : "; the weights file could not be read");
+    if (!sig.per_pos) {
+        engine_reset(&eng);
+        return;
+    }
+    t0 = now();
+    int kept = conv_save(&c, api_ids, (uint32_t)n, state, engine_conv_runs, &eng);
+    double t_save = now() - t0, mib = (double)conv_bytes(&c) / (1 << 20);
+    if (kept) {
+        say("conversation on the disk, test: not kept (%s)", c.note[0] ? c.note : "?");
+        engine_reset(&eng);
+        return;
+    }
+    engine_conv_runs(&eng, 0, (uint32_t)n, conv_test_spoil, NULL);   // the cache's positions and the state: gone
+    memset(state, 0, st);
+    engine_reset(&eng);
+    t0 = now();
+    bad = conv_load(&c, 0, state, engine_conv_runs, &eng);
+    engine_conv_loaded(&eng, n);
+    if (!bad) bad = engine_state_copy(&eng, eng.asr.ws_begin, 0);
+    double t_load = now() - t0;
+    for (int i = 0; i + 1 < 16 && !bad; i++) {   // the same tokens again: each draws the one that followed it
+        bad = engine_run(&eng, &ref[i], 1, n + i, 0.0f, 1, &next);
+        if (!bad && next != ref[i + 1] && diff < 0) diff = i + 1;
+    }
+    if (bad)
+        say("conversation on the disk, test: FAILED, it could not be read back (%s)", c.note[0] ? c.note : eng.error);
+    else if (diff >= 0) say("conversation on the disk, test: FAILED, token %d after the prompt is another one", diff);
+    else say("conversation on the disk, test: right, the 15 tokens after the prompt are the same");
+    say("conversation on the disk, test: %d tokens read in %.1f s; %.1f MiB kept in %.2f s (%.0f MiB/s), read back in "
+        "%.2f s (%.0f MiB/s)", n, t_read, mib, t_save, t_save > 0 ? mib / t_save : 0.0, t_load,
+        t_load > 0 ? mib / t_load : 0.0);
+    conv_drop(&c, 0);
+    unlink("/data/garlic_convtest.use");
+    engine_reset(&eng);
+}
+#endif
+
 extern struct { int can_do_threads, threaded, secure; volatile int threads_minus_1; } __libc;
+
+static void ext_mem_exit(void) { ext_mem_close(eng_ext_addr, eng_ext_size); }
+
+// A PS4 Pro the system opened in Neo mode gives the program more direct memory than a base PS4 (neo.h): more than
+// the second block takes. There the block is the program's own, taken from that memory at start-up, before the
+// screens; the console's side is not asked. Its block was made and measured on base consoles, and a PS4 Pro holding it
+// and the Neo mode's memory with the 27B crashed when the app was closed. In all the program then holds what a game in
+// Neo mode holds, and the engine lays out the same blocks as on a base PS4 with the console's block.
+static int ext_own;      // 1: the second block is (to be) the program's own (a PS4 Pro in Neo mode)
+static off_t ext_own_off;
+
+static void ext_own_open(void) {
+    uint64_t size = NEO_EXTRA_MIB << 20;
+    off_t off = 0;
+    void* addr = NULL;
+    if (sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), size, 0x200000, 3 /* WC Garlic */, &off))
+        return;
+    if (sceKernelMapDirectMemory(&addr, size, 0x33 /* CPU + GPU read/write */, 0, off, 0x200000)) {
+        sceKernelReleaseDirectMemory(off, size);
+        return;
+    }
+    eng_ext_addr = addr, eng_ext_size = size, ext_own_off = off;
+}
+
+static void ext_block_open(int ask) {   // the second block, if there is one: the program's own or the console's
+    if (ext_own) ext_own_open();
+    else if (ask) ext_mem_open(&eng_ext_addr, &eng_ext_size);
+    if (!eng_ext_addr) eng_ext_size = 0;
+}
+
+static __attribute__((unused)) void ext_block_close(void) {   // and back, before another program starts in this one's place
+    if (eng_ext_size && ext_own) {
+        sceKernelMunmap(eng_ext_addr, eng_ext_size);
+        sceKernelReleaseDirectMemory(ext_own_off, eng_ext_size);
+    } else if (eng_ext_size) ext_mem_close(eng_ext_addr, eng_ext_size);
+    eng_ext_addr = NULL, eng_ext_size = 0;
+}
+
+#ifndef GARLIC_4B
+#ifndef GARLIC_27B
+#define EXT_TRY_APP "Garlic LLM"   // (the 9B asks for the block too: 64K of context, pc/budget_9b.py)
+#endif
+#include "ext_try.inc"   // the second block's one-try marker
+
+static void ext_try_done(void) {   // (engine_init: the GPU self-test has ended, the weights are not read yet)
+    if (ext_try_end()) say("second block: the GPU self-test ended, the start-up marker is deleted");
+}
+
+// ---- The package with both models (DUAL_*, at the top) ----
+
+static int dual_exists(const char* path) {
+    int f = open(path, O_RDONLY);
+    if (f < 0) return 0;
+    close(f);
+    return 1;
+}
+
+static __attribute__((unused)) int dual_get(void) {   // the model chosen last: 9, 27, or 0 (none yet: the first start)
+    size_t n = 0;
+    char* f = (char*)read_all(DUAL_FILE, &n);
+    int m = f && n >= 3 && !memcmp(f, "27b", 3) ? 27 : f && n >= 2 && !memcmp(f, "9b", 2) ? 9 : 0;
+    free(f);
+    return m;
+}
+
+static void dual_set(int m) { write_file(DUAL_FILE, m == 27 ? "27b" : "9b", m == 27 ? 3 : 2); }
+
+// Starts the other model's program in this one's place: the app restarts with it. First what the app does when it
+// exits by itself: the second block goes back (ext_mem.h) and its start-up marker is deleted, so that the next
+// program asks for the block again (ext_try.inc). Returns only if that program did not start: the choice is this
+// model again, and the second block is gone (before the model is loaded the app can go on; after, it cannot).
+static int dual_exec(int to) {
+#ifdef GARLIC_27B
+    while (a27_backing) sceKernelUsleep(2000);   // (the model's memory back from a dictation first)
+#endif
+    dual_set(to);
+    if (api_enabled()) write_file(DUAL_API_FILE, "1", 1);
+    say("dual: the app restarts with the %s", to == 27 ? "27B" : "9B");
+    ext_try_end();
+    ext_block_close();
+    int r = sceSystemServiceLoadExec(to == 27 ? DUAL_EBOOT_27B : DUAL_EBOOT_9B, NULL);
+    say("dual: the %s's program did not start (0x%08x)", to == 27 ? "27B" : "9B", (unsigned)r);
+    unlink(DUAL_API_FILE);
+    dual_set(DUAL_SELF);
+    return r;
+}
+
+// A switch once the model is loaded (Settings, an API request): a screen that says so, then the other program. If it
+// does not start, this model's memory may have gone with the second block: the app stops and says so.
+static void dual_switch(int to) {
+    loading((void*)tr(S_DUAL_SWITCHING), 0.0f, NULL);
+    dual_exec(to);
+    show_error(tr(S_DUAL_FAILED));
+}
+
+static void dual_menu(void) {   // Settings: the model row
+    const char* items[2] = {DUAL_NAME_9B, DUAL_NAME_27B};
+    int cur = DUAL_SELF == 27;
+    int k = page_menu(tr(S_DUAL_ROW), items, 2, cur, cur);
+    if (k < 0 || k == cur) return;
+    say("settings: the model, %s", items[k]);
+    dual_switch(k ? 27 : 9);
+}
+
+static void dual_switch_api(void) {   // (the main loop: an API request asked for the other model)
+    int to = DUAL_SELF == 27 ? 9 : 27;
+    char msg[256];
+    snprintf(msg, sizeof(msg), "Garlic is switching to %s: the console restarts the app with it. Try again in about "
+             "%d seconds.", to == 27 ? DUAL_NAME_27B : DUAL_NAME_9B, DUAL_SWITCH_SECS);
+    say("dual: an API request asked for the other model");
+    api_refuse_waiting(msg, DUAL_SWITCH_SECS);
+    dual_switch(to);
+}
+
+#ifndef GARLIC_27B
+// The first start of the package with both models: which one. The 9B goes on here; the 27B's program starts instead.
+static void dual_first(void) {
+    const char* names[2] = {DUAL_NAME_9B, DUAL_NAME_27B};
+    const char* notes[2] = {tr(S_DUAL_FAST), tr(S_DUAL_SMART)};
+    int sel = 0;
+    uint32_t prev = read_buttons();   // (a button still down from the home screen is not a choice)
+    for (;;) {
+        uint32_t pressed = newly_pressed(&prev);
+        if ((pressed & ORBIS_PAD_BUTTON_UP) && sel > 0) sel--;
+        if ((pressed & ORBIS_PAD_BUTTON_DOWN) && sel < 1) sel++;
+        if (pressed & ORBIS_PAD_BUTTON_CROSS) break;
+        draw_models(names, notes, 2, sel);
+        present();
+    }
+    say("dual: the first start, the %s chosen", sel ? "27B" : "9B");
+    if (!sel) {
+        dual_set(9);
+        return;
+    }
+    loading((void*)tr(S_DUAL_SWITCHING), 0.0f, NULL);
+    dual_exec(27);
+    ext_block_open(1);   // (the 9B goes on: the second block again, if it comes)
+    say("dual: the 9B goes on; second block of direct memory: %u MiB", (unsigned)(eng_ext_size >> 20));
+}
+#endif
+#else
+static void dual_menu(void) {}
+#endif
 
 int main(void) {
     __libc.threads_minus_1 = 1;
+#if !defined(GARLIC_4B) && !defined(GARLIC_27B)
+    // the package with both models, the 27B chosen last: its program in place of this one, before anything (this
+    // one's log stays as it was)
+    dual = dual_exists(DUAL_EBOOT_27B);
+    int dual_r = dual && dual_get() == 27 ? sceSystemServiceLoadExec(DUAL_EBOOT_27B, NULL) : 0;
+#elif defined(GARLIC_27B)
+    dual = dual_exists(DUAL_EBOOT_27B);
+#endif
     if (rename(LOG_FILE, LOG_PREV)) unlink(LOG_FILE);   // the last log of this app is kept, as LOG_PREV
     say("starting");
+#if !defined(GARLIC_4B)
+    if (dual) say("dual: the package with both models; this is the %s's program", DUAL_SELF == 27 ? "27B" : "9B");
+#if !defined(GARLIC_27B)
+    if (dual_r) say("dual: the 27B's program did not start (0x%08x): the 9B starts", (unsigned)dual_r);
+#endif
+#endif
     boot_report();
+    int ext_ask = 1;   // (a second block of direct memory, when the console's side has one)
+#ifndef GARLIC_4B
+    ext_own = sceKernelIsNeoMode() == 1;   // (a PS4 Pro in Neo mode: the block is the program's own, ext_own_open)
+    if (!ext_own) {   // (one try: a start that ends before the GPU self-test with the block in hand makes the next one go without)
+        int wrote;
+        ext_ask = ext_try_begin(&wrote);
+        if (!ext_ask)
+            say("second block: the last start ended before the GPU self-test (its marker " EXT_TRY_FILE " was still "
+                "there, deleted now): this start does not ask for the block, the next one will");
+        else if (!wrote) say("second block: the start-up marker could not be written (" EXT_TRY_FILE ")");
+    }
+#endif
+    ext_block_open(ext_ask);
+    say("second block of direct memory: %u MiB%s", (unsigned)(eng_ext_size >> 20),
+        ext_own ? (eng_ext_size ? " (the PS4 Pro's own)" : " (the PS4 Pro's own memory could not be taken)")
+        : eng_ext_size ? "" : ext_ask ? " (none)" : " (not asked for)");
+    if (eng_ext_size && !ext_own) atexit(ext_mem_exit);
+#ifndef GARLIC_4B
+    if (eng_ext_size && !ext_own) eng_selftest_done = ext_try_done;   // (the marker stays until the GPU has used the block)
+    else ext_try_end();                                               // (nothing to try)
+#endif
+#ifdef GARLIC_27B
+    // a block of 320 MiB or more holds the whole model with room to spare (pc/budget_27b.py --ext): the lean build's
+    // savings go back to the screen and the system's dialogs (the normal mode); with less, they stay, and the engine
+    // still takes the whole model if it fits (engine_view.inc). Only when the weights file has its extension: without
+    // it the engine leaves the block unused and loads the model as before, which needs the lean build's 34 MiB.
+    // In the package with both models the lean mode stays: the 9B's program, which the system starts, sets the memory
+    // for both (a program started in another's place keeps its memory: measured), and the 27B needs those 34 MiB there.
+    if (dual && ui_lean)
+        say("second block: the lean mode stays (the package with both models, its memory split is the 9B's program's)");
+    else if (ui_lean && eng_ext_size >= (320ull << 20)) {
+        if (engine_ext_ready(dual ? DUAL_ASSETS_27B : ASSETS)) {
+            ui_lean = eng_lean = 0;
+            say("second block: the normal mode (screen copies 32 MiB, the system's dialogs 32, kernel arguments 4)");
+        } else
+            say("second block: the weights file has no extension, the engine will not use the block: the lean mode stays");
+    }
+#endif
     sceSysmoduleLoadModule(ORBIS_SYSMODULE_IME_DIALOG);
     sceCommonDialogInitialize();
     sceUserServiceInitialize(NULL);
@@ -2086,19 +2963,69 @@ int main(void) {
     }
     theme_set(set_theme);                 // (the loading screen already in the theme; the web chat's colours)
     sceSystemServiceHideSplashScreen();   // the system shows pic1.png until the app says it is drawing
-    say("video and fonts ready");
+    say("video and fonts ready; system RAM free %u KiB", flex_kib());
+    ts_init();
+#if !defined(GARLIC_4B) && !defined(GARLIC_27B)
+    if (dual && !dual_get()) dual_first();   // (the package with both models, the first time)
+#endif
     model_choose();   // (only if the models folder has another model for it)
     loading((void*)tr(S_PREPARING), 0.0f, NULL);
     size_t tsize;
     uint8_t* tdata = read_all(ASSETS "/tokenizer.bin", &tsize);
     if (!tdata || tok_load(&tok, tdata, tsize)) show_error("tokenizer.bin");
-    say("tokenizer: %u tokens", tok.n_vocab);
-    eng_margin_mb = 64 - ui_screen_pool_mb();   // (the screen block came out of the system's 64 MiB)
+    say("tokenizer: %u tokens, %u merges, file %u KiB read in place; system RAM free %u KiB", tok.n_vocab,
+        tok.n_merges, (unsigned)(tsize >> 10), flex_kib());
+#ifdef GARLIC_27B
+    {
+        size_t isz;
+        char* fl = (char*)read_all("/data/garlic_ids.txt", &isz);
+        ids_on = fl != NULL;
+        free(fl);
+        if (ids_on) say("ids: each reply's token ids go to /data/garlic_ids.bin (test aid)");
+    }
+#endif
+    if (ui_lean) {   // (the 27B's lean build: 16 MiB for the system's dialogs instead of 32; build_chat.py --lean)
+        eng_margin_mb = 32 - ui_screen_pool_mb();
+        say("lean build: screen copies %d MiB, %d MiB left to the system's dialogs, kernel arguments 2 MiB",
+            ui_screen_pool_mb(), eng_margin_mb);
+    } else {
+        eng_margin_mb = 64 - ui_screen_pool_mb();   // (the screen block came out of the system's 64 MiB)
+    }
+    // (1.22) what loads after the model must still fit: T3 (~320 MiB) and the dictation's work memory, which also
+    // holds the state copies of "Pensar" and the API (50.3 MiB). The 32K context only if it leaves that much.
+    // The 27B mode (GARLIC_27B) loads nothing after the model: no voice, and the dictation only while the user
+    // dictates, in memory the model lends (engine_asr27.inc). Its MTP head is part of the model's file and the engine
+    // loads it (engine_spec27.inc).
+#ifdef GARLIC_27B
+    eng_tail_mb = 0;
+#else
+    eng_tail_mb = 376;
+#endif
+    {   // /data/garlic_ctx.txt = 16384: the 16K context of 1.21 (a test aid)
+        size_t cs;
+        char* c = (char*)read_all("/data/garlic_ctx.txt", &cs);
+        if (c && cs) {
+            char b[16] = {0};
+            memcpy(b, c, cs < 15 ? cs : 15);
+            eng_ctx_max = atoi(b);
+        }
+        free(c);
+    }
+#ifdef GARLIC_27B
+    const char* eng_assets = dual ? DUAL_ASSETS_27B : ASSETS;   // (the package with both: the 27B's own files)
+#else
     const char* eng_assets = ASSETS;
+#endif
     if (engine_init(&eng, eng_assets, loading, (void*)tr(S_LOADING_MODEL))) show_error(eng.error);
     say("language model ready; GPU memory used %u of %u MiB; context cache %s, %u tokens (%u while voice mode "
         "borrows %u MiB)", (unsigned)(eng.next >> 20), (unsigned)(eng.mem_size >> 20),
         eng.tq ? "TurboQuant 4-bit" : "fp16 k + int8 v", eng.max_seq, eng.lend_ctx, (unsigned)(eng.kv_split >> 20));
+#ifdef GARLIC_27B
+    say("27B mode: no voice; %s; MTP head %s; GPU memory free %u MiB",
+        eng.whole && eng.blk2 ? "dictation on demand (it takes memory the model lends while the user dictates)"
+                              : "no dictation (on demand it takes the whole model in its two blocks)",
+        spec_active(&eng) ? "on" : "off", (unsigned)((eng.mem_size - eng.next) >> 20));
+#else
     if (t3_init(&eng, ASSETS) == 0) {   // text to speech, first half (Chatterbox T3)
         say("T3 ready; GPU memory used %u of %u MiB", (unsigned)(eng.next >> 20), (unsigned)(eng.mem_size >> 20));
     } else {
@@ -2107,16 +3034,19 @@ int main(void) {
     loading((void*)tr(S_LOADING_VOICE), 0.99f, NULL);
     asr_started = asr_lang_code();   // (Settings > App: the dictation's language, applied at start)
     asr_start(asr_started);
+#endif
     size_t flex0 = 0;   // system memory left (the 9B's dictation weights live there; Python borrows them)
     ((int32_t(*)(size_t*))sceKernelAvailableFlexibleMemorySize)(&flex0);
     say("GPU memory used: %u of %u MiB; system RAM free: %u MiB", (unsigned)(eng.next >> 20),
         (unsigned)(eng.mem_size >> 20), (unsigned)(flex0 >> 20));
-#ifdef GARLIC_SPEC
+#if defined(GARLIC_SPEC) && !defined(GARLIC_27B)   // (the 27B's head came with the model: the line above)
     if (spec_init(&eng, eng_assets) == 0) spec_lend();   // (before the start-up tests: they use it)
     else say("spec: no MTP head (mtp.idx, the q4s model or a kernel missing)");
 #endif
     kv_split_test();
+#ifndef GARLIC_27B
     tts_boot();
+#endif
     size_t flex1 = 0;
     ((int32_t(*)(size_t*))sceKernelAvailableFlexibleMemorySize)(&flex1);
     say("voice %s; system RAM free: %u MiB", tts_ready ? "ready" : "not available", (unsigned)(flex1 >> 20));
@@ -2124,16 +3054,52 @@ int main(void) {
     think_config();
     api_set_model(MODEL_SHOWN);
     api_set_context((int)eng.max_seq);   // (GET /v1/models reports it, so clients size their prompts)
+#ifndef GARLIC_4B
+    if (dual)   // (the package with both models: a request for the other one restarts the app with it)
+        api_set_other(DUAL_SELF == 27 ? DUAL_NAME_9B : DUAL_NAME_27B, DUAL_SELF == 27 ? "9b" : "27b",
+                      DUAL_SELF == 27 ? "27b" : "9b", DUAL_SWITCH_SECS);
+#endif
     api_config();   // the OpenAI-compatible API (api.h), if it was left on; its jobs run in the loop below
+#ifndef GARLIC_27B
+    conv_config();
+    conv_test();   // (a test aid: only with /data/garlic_convtest.txt)
+#endif
+    // (1.22) the system prompt read now, its state saved: every new conversation starts from it
+    {
+        size_t ss;
+        char* sf = (char*)read_all("/data/garlic_snap.txt", &ss);
+        snap_off = sf && ss && sf[0] == '0';
+        free(sf);
+    }
+    if (eng.qwen35 && !snap_off) sys_prime();
+    if (ui_lean) {   // the backdrop of modal screens (8.3 MB) only if 8 MiB of system RAM stay free after it
+        unsigned kib = flex_kib();
+        int kept = kib >= (8u << 10) + 8200 && ui_backdrop_reserve();
+        say("lean build: backdrop of modal screens %s (system RAM free %u KiB before)",
+            kept ? "kept" : "not kept, a plain background instead", kib);
+    }
+    size_t flex2 = 0;
+    ((int32_t(*)(size_t*))sceKernelAvailableFlexibleMemorySize)(&flex2);
+    say("ready: GPU memory used %u of %u MiB; system RAM free %u MiB; context %u (%u while voice mode borrows %u MiB); "
+        "system prompt state %s (%u MiB%s)", (unsigned)(eng.next >> 20), (unsigned)(eng.mem_size >> 20),
+        (unsigned)(flex2 >> 20), eng.max_seq, eng.lend_ctx, (unsigned)(eng.kv_split >> 20),
+        eng.snap_n ? "saved" : "not saved", (unsigned)(eng.snap_cap >> 20),
+        eng.snap_floor ? ", in the context's last 8K" : "");
 
     uint32_t prev = 0;
     int scroll_held = 0;
     for (;;) {
         api_console_busy(generating);   // (for GET /health; the modes below that keep the model say so before)
+#ifndef GARLIC_4B
+        if (dual && !generating && !in_voice_mode && api_switch_wanted()) dual_switch_api();
+#endif
         ApiJob* api_job_now = !generating && !in_voice_mode ? api_take() : NULL;
         if (api_job_now) {   // an API request: the model answers it now, the chat waits
             api_job(api_job_now);
             api_done(api_job_now);
+#ifndef GARLIC_27B
+            api_conv_keep();   // (the conversation on the disk: once the client has its answer)
+#endif
             prev = read_buttons();   // (a button still held from the wait is not a new press)
         }
         uint32_t buttons = read_buttons();
@@ -2155,9 +3121,13 @@ int main(void) {
             }
             prev = read_buttons();
         } else if (pressed & ORBIS_PAD_BUTTON_L1) {
+#ifdef GARLIC_27B
+            toast(S_ASR_OFF);   // (the 27B mode has no voice: its memory went to the model)
+#else
             api_console_busy(1);
             voice_mode();
             prev = read_buttons();
+#endif
         } else if ((pressed & ORBIS_PAD_BUTTON_R1) && code_msg() >= 0) {
             api_console_busy(1);
             run_python();

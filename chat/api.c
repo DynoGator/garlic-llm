@@ -45,10 +45,16 @@ typedef struct {                // the BSD sockaddr_in: 16 bytes, the same size 
 _Static_assert(sizeof(ApiSockaddrIn) == sizeof(OrbisNetSockaddr), "sockaddr size");
 
 #define API_QUEUE 8               // chat requests that may wait for the model, the one being answered included
+#ifdef GARLIC_LEAN                // their bodies together, past the first (the 27B: ~10 MiB of system RAM in all)
+#define API_QUEUE_BYTES (2u << 20)
+#else
+#define API_QUEUE_BYTES (8u << 20)
+#endif
 
 static OrbisPthreadMutex api_mu;
 static ApiJob *queue_head, *queue_tail;   // waiting for the main loop, oldest first
 static int jobs;                // chat jobs queued or being answered (api_done counts one off)
+static size_t job_bytes;        // their bodies, together
 static int answering;           // the main loop is answering one of them (api_take to api_done)
 static volatile int console_busy;   // the console itself is using the model (api_console_busy)
 static char model_name[64] = "Garlic";
@@ -63,9 +69,27 @@ static volatile int on;         // the API is on: connections are served
 static OrbisNetId listen_fd = -1;   // the listening socket (changes under api_mu)
 static volatile int accepting;  // the server thread is waiting for a connection on it (in sceNetAccept)
 static char address[32];        // api_address()
+static char other_name[64], other_tag[8], own_tag[8];   // (api_set_other) "": one model only
+static int switch_secs = 90;
+static volatile int switch_wanted;
 
 void api_set_model(const char* name) {
     snprintf(model_name, sizeof(model_name), "%s", name);
+}
+
+void api_set_other(const char* id, const char* other, const char* own, int secs) {
+    snprintf(other_name, sizeof(other_name), "%s", id ? id : "");
+    snprintf(other_tag, sizeof(other_tag), "%s", other ? other : "");
+    snprintf(own_tag, sizeof(own_tag), "%s", own ? own : "");
+    switch_secs = secs;
+}
+
+int api_switch_wanted(void) { return switch_wanted; }
+
+// Whether a chat request's "model" asks for the other model of the package with both: it names that one and not this
+// one ("Qwen3.5-9B" or "qwen-9b" while the 27B runs; any other name, or none, is answered by the model loaded)
+static int wants_other(const char* asked) {
+    return other_name[0] && api_model_names(asked, other_name, other_tag) && !api_model_names(asked, model_name, own_tag);
 }
 
 const char* api_model(void) { return model_name; }
@@ -99,25 +123,51 @@ int api_client_gone(int fd) {
     return sceNetGetsockopt(fd, API_SOL_SOCKET, API_SO_ERROR, &err, &len) == 0 && reset_errno(err);
 }
 
-static void reply(int fd, int status, const char* reason, const char* ctype, const char* body, size_t n) {
-    char head[512];
+// retry: the seconds of Retry-After in a 503
+static void reply_retry(int fd, int status, const char* reason, const char* ctype, const char* body, size_t n,
+                        int retry) {
+    char head[512], extra[64];
+    // (1.21) busy: when to try again, for proxies that share requests among several consoles (#30); the web chat:
+    // always the one in the package
+    if (status == 503) snprintf(extra, sizeof(extra), "Retry-After: %d\r\n", retry);
+    else snprintf(extra, sizeof(extra), "%s", !strncmp(ctype, "text/html", 9) ? "Cache-Control: no-cache\r\n" : "");
     int h = snprintf(head, sizeof(head),
                      "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n%s"
                      "Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
-                     status, reason, ctype, n,
-                     // (1.21) busy: when to try again, for proxies that share requests among several consoles (#30);
-                     // the web chat: always the one in the package
-                     status == 503 ? "Retry-After: 5\r\n" : !strncmp(ctype, "text/html", 9) ? "Cache-Control: no-cache\r\n" : "");
+                     status, reason, ctype, n, extra);
     if (api_send(fd, head, h) == 0) api_send(fd, body, n);
+}
+
+static void reply(int fd, int status, const char* reason, const char* ctype, const char* body, size_t n) {
+    reply_retry(fd, status, reason, ctype, body, n, 5);
+}
+
+static void reply_json_error_retry(int fd, int status, const char* reason, const char* message, const char* type,
+                                   const char* code, int retry) {
+    Sb s;
+    sb_init(&s);
+    api_json_error(&s, message, type, code);
+    reply_retry(fd, status, reason, "application/json", s.p, s.n, retry);
+    sb_free(&s);
 }
 
 static void reply_json_error(int fd, int status, const char* reason, const char* message, const char* type,
                              const char* code) {
-    Sb s;
-    sb_init(&s);
-    api_json_error(&s, message, type, code);
-    reply(fd, status, reason, "application/json", s.p, s.n);
-    sb_free(&s);
+    reply_json_error_retry(fd, status, reason, message, type, code, 5);
+}
+
+// The app is about to restart with the other model: the answer to a request for it, and to those still waiting
+static void reply_switching(int fd, const char* message) {
+    reply_json_error_retry(fd, 503, "Service Unavailable", message, "server_error", "model_loading", switch_secs);
+}
+
+void api_refuse_waiting(const char* message, int secs) {
+    if (!ready) return;
+    switch_secs = secs;
+    for (ApiJob* j; (j = api_take()) != NULL;) {
+        reply_switching(j->fd, message);
+        api_done(j);
+    }
 }
 
 ApiJob* api_take(void) {
@@ -135,11 +185,13 @@ ApiJob* api_take(void) {
 }
 
 void api_done(ApiJob* job) {
+    size_t n = job->body_len;
     sceNetSocketClose(job->fd);
     free(job->body);
     free(job);
     scePthreadMutexLock(&api_mu);
     jobs--;
+    job_bytes -= n;
     answering = 0;
     scePthreadMutexUnlock(&api_mu);
 }
@@ -285,6 +337,15 @@ static int serve_chat(int fd, HttpRequest* req) {
         return 0;
     }
     free(pool);
+    if (wants_other(cr.model)) {   // (the package with both models) the app restarts with the other one
+        char msg[256];
+        snprintf(msg, sizeof(msg), "Garlic is switching to %s: the console restarts the app with it. Try again in "
+                 "about %d seconds.", other_name, switch_secs);
+        say("api: a request for %s (\"%s\"): the app restarts with it", other_name, cr.model);
+        switch_wanted = 1;
+        reply_switching(fd, msg);
+        return 0;
+    }
     ApiJob* job = calloc(1, sizeof(ApiJob));
     char* body = malloc(req->body_len + 1);
     if (!job || !body) {
@@ -299,9 +360,10 @@ static int serve_chat(int fd, HttpRequest* req) {
     job->body = body;
     job->body_len = req->body_len;
     scePthreadMutexLock(&api_mu);
-    int ahead = jobs, full = jobs >= API_QUEUE;
+    int ahead = jobs, full = jobs >= API_QUEUE || (jobs && job_bytes + req->body_len > API_QUEUE_BYTES);
     if (!full) {   // (at the end of the line: the requests are answered in the order they came)
         jobs++;
+        job_bytes += req->body_len;
         if (queue_tail) queue_tail->next = job;
         else queue_head = job;
         queue_tail = job;
@@ -385,14 +447,19 @@ static int handle(int fd) {
     } else if (!strcmp(req.method, "GET") && (!strcmp(req.path, "/v1/models") || !strcmp(req.path, "/models"))) {
         Sb s;
         sb_init(&s);
-        api_json_models(&s, model_name, 0, context_length);
+        if (other_name[0]) api_json_models_two(&s, model_name, 0, context_length, other_name);
+        else api_json_models(&s, model_name, 0, context_length);
         reply(fd, 200, "OK", "application/json", s.p, s.n);
         sb_free(&s);
     } else if (!strcmp(req.method, "GET") && !strncmp(req.path, "/v1/models/", 11)) {   // (one model, by its id)
         Sb s;
         sb_init(&s);
         if (!strcmp(req.path + 11, model_name)) {
-            api_json_model(&s, model_name, 0, context_length);
+            if (other_name[0]) api_json_model_two(&s, model_name, 0, context_length, 1);
+            else api_json_model(&s, model_name, 0, context_length);
+            reply(fd, 200, "OK", "application/json", s.p, s.n);
+        } else if (other_name[0] && !strcmp(req.path + 11, other_name)) {
+            api_json_model_two(&s, other_name, 0, 0, 0);
             reply(fd, 200, "OK", "application/json", s.p, s.n);
         } else {
             api_json_error(&s, "The console runs one model; see GET /v1/models.", "invalid_request_error",

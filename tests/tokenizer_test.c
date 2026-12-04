@@ -178,6 +178,31 @@ int main(int argc, char** argv) {
     test_windows_are_whole();
     test_long_text();
     test_short_text();
+    // The merges read in place: every merge of the file is found with its rank and its token, and a pair that is
+    // not a merge is not found (the hash keeps only ranks now)
+    {
+        int found = 1, absent = 1;
+        uint32_t m;
+        for (uint32_t r = 0; r < tok.n_merges; r += 37) {
+            const uint8_t* p = tok.merges + (size_t)r * 12;
+            uint32_t a = rd32(p), b = rd32(p + 4), want = rd32(p + 8);
+            int k = find_merge(&tok, a, b, &m);
+            found &= k >= 0 && (uint32_t)k <= r && m == rd32(tok.merges + (size_t)k * 12 + 8) &&
+                     (k < (int)r || m == want);
+        }
+        for (uint32_t a = 0; a < 200; a++) absent &= find_merge(&tok, a, tok.n_vocab + a, &m) < 0;
+        CHECK(found && absent);
+        int pieces = 1;
+        for (uint32_t id = 0; id < tok.n_vocab; id += 97) {
+            const uint8_t* b;
+            int n = tok_piece(&tok, id, &b);
+            pieces &= n == 0 || (b > data && b + n <= tok.merges && n == tok_len(&tok, id));
+        }
+        CHECK(pieces);
+        printf("tokenizer: %u tokens and %u merges read in place; %u KiB of offsets and hash besides the %ld KiB file\n",
+               tok.n_vocab, tok.n_merges, (unsigned)((tok.n_vocab * 4 + (tok.mask + 1) * 4) >> 10), size >> 10);
+    }
+    free(data);
     printf("%d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

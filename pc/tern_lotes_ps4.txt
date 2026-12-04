@@ -1,0 +1,116 @@
+# tern_bench.py --lotes and --lotes --more on the PS4 (base, GPU Lab), 2/12 15:19-15:24
+
+console: GPU at 99.0 MHz timestamps, 21 kernels, Garlic block 4512 MiB
+
+== exact on the GPU (scales and dx 1, 1061 x 5120) ==
+  ok   tmv_t13_n1_w8_r1_x_s4 split 1
+  ok   tmv_t13_n1_w8_r1_x_s4 split 3
+  ok   tmv_t13_n2_w8_r1_x_s4 split 1
+  ok   tmv_t13_n2_w8_r1_x_s4 split 3
+  ok   tmv_t13_n3_w8_r1_x_s4 split 1
+  ok   tmv_t13_n3_w8_r1_x_s4 split 3
+  ok   tmv_t13_n2_w8_r1_c2_s4 split 1
+  ok   tmv_t13_n2_w8_r1_c2_s4 split 3
+  ok   tmv_t13_n4_w8_r1_c1_s4 split 1
+  ok   tmv_t13_n4_w8_r1_c1_s4 split 3
+  ok   tmv_t13_n4_w8_r1_c2_s4 split 1
+  ok   tmv_t13_n4_w8_r1_c2_s4 split 3
+  ok   tmv_t13_n6_w8_r1_c1_s4 split 1
+  ok   tmv_t13_n6_w8_r1_c1_s4 split 3
+  ok   tmv_t13_n6_w8_r1_c2_s4 split 1
+  ok   tmv_t13_n6_w8_r1_c2_s4 split 3
+  ok   tmv_t13_n8_w8_r1_c1_s4 split 1
+  ok   tmv_t13_n8_w8_r1_c1_s4 split 3
+
+== 27B shapes: ms a matrix, ms a token (ratio to 3 today), bits against today's 3 / 2 at a time ==
+  mlp gate+up              split 1: n1 0.396 (1.924) | n2 0.459 (1.115) | n3 0.618 (1.000) | n2 w8_r1_c2 0.481 (1.167) bits 0/0 | n4 w8_r1_c1 0.691 (0.839) bits 0/0 | n4 w8_r1_c2 1.016 (1.234) bits 0/0 | n6 w8_r1_c1 1.038 (0.840) bits 0/0 | n6 w8_r1_c2 1.308 (1.059) bits 0/0 | n8 w8_r1_c1 1.711 (1.039) bits 0/0
+  deltanet in (qkvz+b+a)   split 2: n1 0.208 (1.919) | n2 0.246 (1.131) | n3 0.326 (1.000) | n2 w8_r1_c2 0.256 (1.180) bits 0/0 | n4 w8_r1_c1 0.369 (0.850) bits 0/0 | n4 w8_r1_c2 0.541 (1.245) bits 0/0 | n6 w8_r1_c1 0.530 (0.813) bits 0/0 | n6 w8_r1_c2 0.674 (1.035) bits 0/0 | n8 w8_r1_c1 0.877 (1.010) bits 0/0
+  attention qkv (+gate)    split 2: n1 0.199 (1.865) | n2 0.243 (1.138) | n3 0.321 (1.000) | n2 w8_r1_c2 0.251 (1.175) bits 0/0 | n4 w8_r1_c1 0.365 (0.854) bits 0/0 | n4 w8_r1_c2 0.517 (1.209) bits 0/0 | n6 w8_r1_c1 0.526 (0.820) bits 0/0 | n6 w8_r1_c2 0.667 (1.040) bits 0/0 | n8 w8_r1_c1 0.877 (1.025) bits 0/0
+  deltanet out             split 4: n1 0.109 (2.008) | n2 0.115 (1.062) | n3 0.163 (1.000) | n2 w8_r1_c2 0.116 (1.069) bits 0/0 | n4 w8_r1_c1 0.171 (0.786) bits 0/0 | n4 w8_r1_c2 0.249 (1.147) bits 0/0 | n6 w8_r1_c1 0.269 (0.825) bits 0/0 | n6 w8_r1_c2 0.317 (0.971) bits 0/0 | n8 w8_r1_c1 0.411 (0.944) bits 0/0
+  attention o              split 4: n1 0.109 (2.004) | n2 0.116 (1.063) | n3 0.163 (1.000) | n2 w8_r1_c2 0.117 (1.073) bits 0/0 | n4 w8_r1_c1 0.189 (0.868) bits 0/0 | n4 w8_r1_c2 0.250 (1.148) bits 0/0 | n6 w8_r1_c1 0.270 (0.827) bits 0/0 | n6 w8_r1_c2 0.318 (0.975) bits 0/0 | n8 w8_r1_c1 0.412 (0.946) bits 0/0
+  mlp down                 split 4: n1 0.272 (1.936) | n2 0.290 (1.033) | n3 0.421 (1.000) | n2 w8_r1_c2 0.294 (1.048) bits 0/0 | n4 w8_r1_c1 0.448 (0.797) bits 3273/0 | n4 w8_r1_c2 0.654 (1.164) bits 3273/0 | n6 w8_r1_c1 0.717 (0.851) bits 0/0 | n6 w8_r1_c2 0.850 (1.008) bits 0/0 | n8 w8_r1_c1 1.106 (0.984) bits 0/0
+
+== matrices of a pass (shapes timed x their count per token; no lm_head) ==
+  tmv_t13_n1_w8_r1_x_s4         62.93 ms a pass    62.93 ms a token  (+93.2% against 3 today)
+  tmv_t13_n2_w8_r1_x_s4         71.03 ms a pass    35.51 ms a token  (+9.0% against 3 today)
+  tmv_t13_n3_w8_r1_x_s4         97.71 ms a pass    32.57 ms a token  (+0.0% against 3 today)
+  tmv_t13_n2_w8_r1_c2_s4        73.37 ms a pass    36.69 ms a token  (+12.6% against 3 today)
+  tmv_t13_n4_w8_r1_c1_s4       107.69 ms a pass    26.92 ms a token  (-17.3% against 3 today)
+  tmv_t13_n4_w8_r1_c2_s4       157.06 ms a pass    39.26 ms a token  (+20.6% against 3 today)
+  tmv_t13_n6_w8_r1_c1_s4       163.38 ms a pass    27.23 ms a token  (-16.4% against 3 today)
+  tmv_t13_n6_w8_r1_c2_s4       201.42 ms a pass    33.57 ms a token  (+3.1% against 3 today)
+  tmv_t13_n8_w8_r1_c1_s4       262.77 ms a pass    32.85 ms a token  (+0.9% against 3 today)
+
+== a batch of 32 tokens, ms a token of matrices ==
+  today (10 x 3 + 1 x 2):    32.75
+  8 x 4 w8_r1_c1_s4:    26.92  (-17.8%)
+  8 x 4 w8_r1_c2_s4:    39.26  (+19.9%)
+  5 x 6 w8_r1_c1_s4 + 2:    27.75  (-15.3%)
+  5 x 6 w8_r1_c2_s4 + 2:    33.69  (+2.9%)
+  4 x 8 w8_r1_c1_s4:    32.85  (+0.3%)
+
+
+# --more
+
+console: GPU at 98.7 MHz timestamps, 21 kernels, Garlic block 4512 MiB
+
+== exact on the GPU (scales and dx 1, 1061 x 5120) ==
+  ok   tmv_t13_n1_w8_r1_x_s4 split 1
+  ok   tmv_t13_n1_w8_r1_x_s4 split 3
+  ok   tmv_t13_n2_w8_r1_x_s4 split 1
+  ok   tmv_t13_n2_w8_r1_x_s4 split 3
+  ok   tmv_t13_n3_w8_r1_x_s4 split 1
+  ok   tmv_t13_n3_w8_r1_x_s4 split 3
+  ok   tmv_t13_n4_w16_r1_c2_s4 split 1
+  ok   tmv_t13_n4_w16_r1_c2_s4 split 3
+  ok   tmv_t13_n6_w16_r1_c2_s4 split 1
+  ok   tmv_t13_n6_w16_r1_c2_s4 split 3
+  ok   tmv_t13_n4_w8_r2_c2_s4 split 1
+  ok   tmv_t13_n4_w8_r2_c2_s4 split 3
+  ok   tmv_t13_n6_w8_r2_c1_s4 split 1
+  ok   tmv_t13_n6_w8_r2_c1_s4 split 3
+  ok   tmv_t13_n8_w8_r2_c1_s4 split 1
+  ok   tmv_t13_n8_w8_r2_c1_s4 split 3
+
+== 27B shapes: ms a matrix, ms a token (ratio to 3 today), bits against today's 3 / 2 at a time ==
+  mlp gate+up              split 1: n1 0.388 (1.831) | n2 0.460 (1.085) | n3 0.636 (1.000) | n4 w16_r1_c2 0.695 (0.821) bits 0/0 | n6 w16_r1_c2 0.874 (0.687) bits 0/0 | n4 w8_r2_c2 0.843 (0.995) bits 0/0 | n6 w8_r2_c1 1.306 (1.028) bits 0/0 | n8 w8_r2_c1 1.319 (0.778) bits 0/0
+  deltanet in (qkvz+b+a)   split 2: n1 0.210 (1.928) | n2 0.246 (1.132) | n3 0.327 (1.000) | n4 w16_r1_c2 0.371 (0.853) bits 0/0 | n6 w16_r1_c2 0.456 (0.699) bits 0/0 | n4 w8_r2_c2 0.451 (1.035) bits 0/0 | n6 w8_r2_c1 0.689 (1.055) bits 0/0 | n8 w8_r2_c1 0.697 (0.801) bits 0/0
+  attention qkv (+gate)    split 2: n1 0.200 (1.866) | n2 0.243 (1.134) | n3 0.322 (1.000) | n4 w16_r1_c2 0.367 (0.855) bits 0/0 | n6 w16_r1_c2 0.452 (0.703) bits 0/0 | n4 w8_r2_c2 0.446 (1.040) bits 0/0 | n6 w8_r2_c1 0.685 (1.065) bits 0/0 | n8 w8_r2_c1 0.704 (0.821) bits 0/0
+  deltanet out             split 4: n1 0.110 (2.013) | n2 0.116 (1.067) | n3 0.163 (1.000) | n4 w16_r1_c2 0.227 (1.041) bits 0/0 | n6 w16_r1_c2 0.280 (0.856) bits 0/0 | n4 w8_r2_c2 0.273 (1.254) bits 0/0 | n6 w8_r2_c1 0.420 (1.285) bits 0/0 | n8 w8_r2_c1 0.429 (0.984) bits 0/0
+  attention o              split 4: n1 0.110 (2.013) | n2 0.116 (1.063) | n3 0.164 (1.000) | n4 w16_r1_c2 0.228 (1.044) bits 0/0 | n6 w16_r1_c2 0.279 (0.854) bits 0/0 | n4 w8_r2_c2 0.271 (1.243) bits 0/0 | n6 w8_r2_c1 0.420 (1.284) bits 0/0 | n8 w8_r2_c1 0.428 (0.982) bits 0/0
+  mlp down                 split 4: n1 0.273 (1.938) | n2 0.291 (1.033) | n3 0.422 (1.000) | n4 w16_r1_c2 0.588 (1.044) bits 3273/0 | n6 w16_r1_c2 0.732 (0.867) bits 0/0 | n4 w8_r2_c2 0.710 (1.260) bits 3273/0 | n6 w8_r2_c1 1.119 (1.324) bits 0/0 | n8 w8_r2_c1 1.139 (1.011) bits 0/0
+
+== matrices of a pass (shapes timed x their count per token; no lm_head) ==
+  tmv_t13_n1_w8_r1_x_s4         62.58 ms a pass    62.58 ms a token  (+89.7% against 3 today)
+  tmv_t13_n2_w8_r1_x_s4         71.20 ms a pass    35.60 ms a token  (+7.9% against 3 today)
+  tmv_t13_n3_w8_r1_x_s4         98.99 ms a pass    33.00 ms a token  (+0.0% against 3 today)
+  tmv_t13_n4_w16_r1_c2_s4      120.34 ms a pass    30.09 ms a token  (-8.8% against 3 today)
+  tmv_t13_n6_w16_r1_c2_s4      149.81 ms a pass    24.97 ms a token  (-24.3% against 3 today)
+  tmv_t13_n4_w8_r2_c2_s4       145.58 ms a pass    36.40 ms a token  (+10.3% against 3 today)
+  tmv_t13_n6_w8_r2_c1_s4       226.13 ms a pass    37.69 ms a token  (+14.2% against 3 today)
+  tmv_t13_n8_w8_r2_c1_s4       229.48 ms a pass    28.68 ms a token  (-13.1% against 3 today)
+
+== a batch of 32 tokens, ms a token of matrices ==
+  today (10 x 3 + 1 x 2):    33.16
+  8 x 4 w16_r1_c2_s4:    30.09  (-9.3%)
+  5 x 6 w16_r1_c2_s4 + 2:    25.63  (-22.7%)
+  8 x 4 w8_r2_c2_s4:    36.40  (+9.8%)
+  5 x 6 w8_r2_c1_s4 + 2:    37.56  (+13.3%)
+  4 x 8 w8_r2_c1_s4:    28.68  (-13.5%)
+
+
+# The engine with them (chat/engine_t27.inc t27_tl4r, dff27e3) in the app, 2/12 16:04-16:41
+# test package --27b --test --lean --flex=64 without the second block: core of 63 layers, lm_head 107712 rows, 16K,
+# TurboQuant 4-bit cache; console_27b.py prepare --ctx=16384 (recall 1), the same package both times
+
+== the prompt, ms a token (kv test, batches of 32) ==
+  tokens   6 or 4 a dispatch   3 a dispatch (/data/garlic_lotes.txt = 0)
+  4460     29.1 (129.6 s)      37.2 (165.9 s)   -21.9%
+  7795     29.8 (232.2 s)      37.9 (295.7 s)   -21.5%
+  14691    31.2 (459.0 s)      39.4 (578.6 s)   -20.7%
+  GPU time of the prompt: 128.9 / 231.0 / 456.7 s against 165.0 / 294.2 / 575.9 s
+
+== the same bits ==
+  garlic_kvtest_4460.bin, _7795.bin, _14691.bin (the prompt's ids + the logits after it): the same sha256 both times
+  recall 2/2, 3/3, 4/4 both times, the same answers word for word
+  speed test 12.6 / 12.5 tokens/s; rows test 1, 2, 3 rows a pass 73.3 / 93.1 / 121.4 ms against 74.4 / 94.3 / 122.1

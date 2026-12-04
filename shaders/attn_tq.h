@@ -15,16 +15,34 @@
 //      positions consecutive (as the fp16 cache, lane = position); then the scales [n_kv][TQ_SEQ] float
 //   v  [TQ_SEQ][n_kv][128] bytes: byte b = dims 2b (low nibble) and 2b + 1; then the scales [TQ_SEQ][n_kv] float
 // 8.25 MiB per layer and block of 8192 positions with 4 kv heads (fp16 k + int8 v: 24.1 MiB).
-// Positions TQ_SEQ .. 2 TQ_SEQ - 1 (16K of context) are in a second block with the same layout, `split` bytes
-// after the first (the engine keeps them in its lendable block, kv_hi).
+// Positions b TQ_SEQ .. (b + 1) TQ_SEQ - 1 are in block b, b `split` bytes after the first, with the same layout:
+// up to TQ_BLOCKS blocks (32K of context; the engine keeps the second one in its lendable block, kv_hi). A set built
+// with TQ_BLOCKS 8 addresses 64K (the 9B's kernels64.bin, pc/export_kernels_9b.py --blocks=8).
 
 #define TQ_D 256
 #define TQ_WORDS (TQ_D / 8)
 #define TQ_SEQ MAX_SEQ                           // positions per block
-#define TQ_MAX_BLOCKS (2 * TQ_SEQ / ATT_BLOCK)   // attention blocks of up to 16K positions (layout of `part`)
+#ifndef TQ_BLOCKS
+#define TQ_BLOCKS 4                              // cache blocks (32K positions; a shader file may ask for 2: 16K)
+#endif
+#define TQ_MAX_BLOCKS (TQ_BLOCKS * TQ_SEQ / ATT_BLOCK)   // attention blocks of up to 32K positions (layout of `part`)
 #define TQ_KSC(kc, n_kv) ((global float*)((global uint*)(kc) + (ulong)(n_kv) * TQ_WORDS * TQ_SEQ))
 #define TQ_VSC(vc, n_kv) ((global float*)((global uchar*)(vc) + (ulong)TQ_SEQ * (n_kv) * (TQ_D / 2)))
-#define TQ_AT(c, p) ((p) >= TQ_SEQ ? (global void*)((global uchar*)(c) + split) : (global void*)(c))
+#define TQ_AT(c, p) ((global void*)((global uchar*)(c) + (ulong)((p) / TQ_SEQ) * split))
+
+// Only its name matters: a kernels.bin that has it addresses TQ_BLOCKS blocks (chat/engine.c tq32), an older one two
+#if TQ_BLOCKS == 4
+kernel __attribute__((reqd_work_group_size(64, 1, 1)))
+void tq_blocks4(global uint* out) {
+    if (GID == 0 && LID == 0) out[0] = TQ_BLOCKS;
+}
+#endif
+#if TQ_BLOCKS == 8
+kernel __attribute__((reqd_work_group_size(64, 1, 1)))
+void tq_blocks8(global uint* out) {   // (chat/engine.c tq64)
+    if (GID == 0 && LID == 0) out[0] = TQ_BLOCKS;
+}
+#endif
 
 // x[m] = element j + 64 m of a 256-vector held by 64 threads (one wave). Multiplies it by the signs, then applies
 // the unnormalised Walsh-Hadamard transform (natural order): strides 64 and 128 inside each thread, 1 .. 32
@@ -260,3 +278,5 @@ void attn_combine_tq(global const float* part, global float* out, global const f
     float r = hv[t] * 0.0625f;
     out[h * TQ_D + t] = sign[t >> 5] >> (t & 31) & 1 ? -r : r;
 }
+
+#include "attn_long.h"   // long contexts: one wave per kv head and chunk, every row and q head at once

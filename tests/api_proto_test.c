@@ -411,6 +411,47 @@ static void test_writers(void) {
     sb_free(&s);
 }
 
+// The package with both models: the list of two, and which model a request's "model" names
+static void test_two_models(void) {
+    Sb s;
+    sb_init(&s);
+    api_json_models_two(&s, "Qwen3.5-9B", 0, 65536, "Ternary Bonsai 2.5 27B");
+    CHECK(!strcmp(s.p, "{\"object\":\"list\",\"data\":[{\"id\":\"Qwen3.5-9B\",\"object\":\"model\",\"created\":0,"
+                       "\"owned_by\":\"garlic-llm\",\"context_length\":65536,\"loaded\":true},"
+                       "{\"id\":\"Ternary Bonsai 2.5 27B\",\"object\":\"model\",\"created\":0,"
+                       "\"owned_by\":\"garlic-llm\",\"loaded\":false}]}"));
+    sb_free(&s);
+    const char* b27 = "Ternary Bonsai 2.5 27B";
+    CHECK(api_model_names("Ternary Bonsai 2.5 27B", b27, "27b"));
+    CHECK(api_model_names("ternary bonsai 2.5 27b", b27, "27b"));
+    CHECK(api_model_names("garlic-27B", b27, "27b"));
+    CHECK(api_model_names("bonsai-27b-q", b27, "27b"));
+    CHECK(!api_model_names("Qwen3.5-9B", b27, "27b"));
+    CHECK(!api_model_names("", b27, "27b"));
+    CHECK(!api_model_names("gpt-4o", b27, "27b"));
+    CHECK(api_model_names("qwen3.5-9b", "Qwen3.5-9B", "9b"));
+    CHECK(api_model_names("garlic-9b", "Qwen3.5-9B", "9b"));
+    CHECK(!api_model_names("garlic-27b", "Qwen3.5-9B", "9b"));
+    CHECK(!api_model_names("Garlic", "Qwen3.5-9B", "9b"));
+    CHECK(api_model_names("qad", "qad", "9b"));   // (a models folder's name: its id)
+    // the request's "model", cut to 63 bytes
+    ChatRequest cr;
+    const char* err = NULL;
+    const char* body = "{\"model\":\"garlic-27b\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+    JNode* pool = api_chat_parse_pool(body, strlen(body), &cr, &err);
+    CHECK(pool && !strcmp(cr.model, "garlic-27b"));
+    free(pool);
+    body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+    pool = api_chat_parse_pool(body, strlen(body), &cr, &err);
+    CHECK(pool && cr.model[0] == 0);
+    free(pool);
+    char big[200];
+    snprintf(big, sizeof(big), "{\"model\":\"%070d\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", 7);
+    pool = api_chat_parse_pool(big, strlen(big), &cr, &err);
+    CHECK(pool && strlen(cr.model) == 63);
+    free(pool);
+}
+
 int main(void) {
     test_http();
     test_json();
@@ -422,6 +463,7 @@ int main(void) {
     test_tool_json_call();
     test_think_text();
     test_writers();
+    test_two_models();
     printf("%d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

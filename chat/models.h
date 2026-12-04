@@ -7,12 +7,18 @@
 //   qwen3.5-9b-mtp.bin   an MTP head of its own (the name the package's mtp.idx gives), with or without its mtp.idx
 //                        (which must then equal the package's except for the path). Without one the built-in head
 //                        drafts.
+// The 27B's folder holds bonsai-2.5-27b-t1.bin (pc/variant_27b.py --out) and may hold its model.idx; its MTP head is
+// in that file, after the extension. The file has the whole length the index gives (core, extension and head).
 // A folder whose files do not match is not loaded (model_check). No console calls here: the same code runs in the
 // host tests (tests/models_test.c).
 #pragma once
 
 #define MODELS_DIR "/data/garlic/models"
+#ifdef GARLIC_27B   // (each app its own: the 9B's folders are not the 27B's)
+#define MODEL_LAST_FILE "/data/garlic_model_27b.txt"
+#else
 #define MODEL_LAST_FILE "/data/garlic_model.txt"   // the folder chosen last; empty or missing: the built-in model
+#endif
 #define MODELS_MAX 32                              // folders listed
 #define MODEL_NAME_MAX 33                          // a folder name of up to 32 bytes, and its 0
 
