@@ -958,7 +958,7 @@ static void api_job(ApiJob* job) {
             if (!client_gone && cr.include_usage) {   // (stream_options.include_usage: the usage, before [DONE])
                 Sb u;
                 sb_init(&u);
-                api_json_chunk_usage(&u, id, model, created, n, produced + think_n, think_n);
+                api_json_chunk_usage(&u, id, model, created, n, cached, produced + think_n, think_n);
                 if (u.p && api_send_event(fd, u.p)) client_gone = 1;
                 sb_free(&u);
             }
@@ -986,7 +986,7 @@ static void api_job(ApiJob* job) {
         size_t rn = rtext.p ? api_utf8_whole((const uint8_t*)rtext.p, rtext.n) : 0;
         while (rn && (rtext.p[rn - 1] == '\n' || rtext.p[rn - 1] == ' ')) rn--;
         api_json_completion(&body, id, model, created, rtext.p ? rtext.p : "", rn, answer->p ? answer->p : "", tn,
-                            calls, n_calls, finish, n, produced + think_n, think_n);
+                            calls, n_calls, finish, n, cached, produced + think_n, think_n);
         sb_str(&head_s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ");
         sb_int(&head_s, (long long)body.n);
         sb_str(&head_s, "\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n");

@@ -110,9 +110,11 @@ void api_json_health(Sb* out, int busy, int waiting);
 // A complete chat.completion (non-streaming). The reasoning (rlen > 0) goes in message.reasoning_content, and its
 // tokens, which completion_tokens includes, in usage.completion_tokens_details.reasoning_tokens. With tool calls
 // (n_calls > 0) the message carries tool_calls, and its content is null when there is no text besides them.
+// The tokens reused from a saved prefix (also included in prompt_tokens) go in usage.prompt_tokens_details.cached_tokens.
 void api_json_completion(Sb* out, const char* id, const char* model, long long created, const char* reasoning,
                          size_t rlen, const char* text, size_t tlen, const ApiToolCall* calls, int n_calls,
-                         const char* finish, int prompt_tokens, int completion_tokens, int reasoning_tokens);
+                         const char* finish, int prompt_tokens, int cached_tokens, int completion_tokens,
+                         int reasoning_tokens);
 // One chat.completion.chunk (streaming). role != NULL: the first chunk, with the role. A piece of the reasoning goes
 // in delta.reasoning_content, a piece of the answer in delta.content; either may be empty.
 void api_json_chunk(Sb* out, const char* id, const char* model, long long created, const char* role,
@@ -123,7 +125,7 @@ void api_json_chunk_tool(Sb* out, const char* id, const char* model, long long c
 // The last chunk of a stream that asked for stream_options.include_usage: no choices, the usage of the whole reply
 // (the same numbers as a whole reply's usage).
 void api_json_chunk_usage(Sb* out, const char* id, const char* model, long long created, int prompt_tokens,
-                          int completion_tokens, int reasoning_tokens);
+                          int cached_tokens, int completion_tokens, int reasoning_tokens);
 // The error object: {"error": {"message", "type", "code"}}.
 void api_json_error(Sb* out, const char* message, const char* type, const char* code);
 

@@ -348,17 +348,18 @@ static void test_think_text(void) {
 static void test_writers(void) {
     Sb s;
     sb_init(&s);
-    api_json_completion(&s, "chatcmpl-1", "Qwen3.5-9B", 1700000000, "", 0, "Hola \"mundo\"\n", 13, NULL, 0, "stop", 5, 4, 0);
+    api_json_completion(&s, "chatcmpl-1", "Qwen3.5-9B", 1700000000, "", 0, "Hola \"mundo\"\n", 13, NULL, 0, "stop", 5, 0, 4, 0);
     CHECK(s.p && strstr(s.p, "\"content\":\"Hola \\\"mundo\\\"\\n\"") != NULL);
-    CHECK(strstr(s.p, "\"total_tokens\":9") != NULL);
+    CHECK(strstr(s.p, "\"total_tokens\":9,\"prompt_tokens_details\":{\"cached_tokens\":0}") != NULL);
     CHECK(strstr(s.p, "\"finish_reason\":\"stop\"") != NULL);
-    CHECK(strstr(s.p, "reasoning") == NULL);   // (no reasoning: the same JSON as before reasoning existed)
+    CHECK(strstr(s.p, "reasoning") == NULL);
     sb_free(&s);
 
     sb_init(&s);
-    api_json_completion(&s, "c", "m", 1, "Let me see.", 11, "Yes.", 4, NULL, 0, "stop", 5, 30, 26);
+    api_json_completion(&s, "c", "m", 1, "Let me see.", 11, "Yes.", 4, NULL, 0, "stop", 5, 3, 30, 26);
     CHECK(strstr(s.p, "\"message\":{\"role\":\"assistant\",\"content\":\"Yes.\",\"reasoning_content\":\"Let me see.\"}"));
     CHECK(strstr(s.p, "\"completion_tokens\":30,\"total_tokens\":35,"
+                      "\"prompt_tokens_details\":{\"cached_tokens\":3},"
                       "\"completion_tokens_details\":{\"reasoning_tokens\":26}}") != NULL);
     sb_free(&s);
 
@@ -401,13 +402,15 @@ static void test_writers(void) {
 
     // the usage chunk of stream_options.include_usage: no choices
     sb_init(&s);
-    api_json_chunk_usage(&s, "c", "m", 1, 27, 4, 0);
+    api_json_chunk_usage(&s, "c", "m", 1, 27, 0, 4, 0);
     CHECK(!strcmp(s.p, "{\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[],"
-                       "\"usage\":{\"prompt_tokens\":27,\"completion_tokens\":4,\"total_tokens\":31}}"));
+                       "\"usage\":{\"prompt_tokens\":27,\"completion_tokens\":4,\"total_tokens\":31,"
+                       "\"prompt_tokens_details\":{\"cached_tokens\":0}}}"));
     sb_free(&s);
     sb_init(&s);
-    api_json_chunk_usage(&s, "c", "m", 1, 5, 30, 26);
-    CHECK(strstr(s.p, "\"completion_tokens_details\":{\"reasoning_tokens\":26}}}") != NULL);
+    api_json_chunk_usage(&s, "c", "m", 1, 5, 3, 30, 26);
+    CHECK(strstr(s.p, "\"prompt_tokens_details\":{\"cached_tokens\":3},"
+                      "\"completion_tokens_details\":{\"reasoning_tokens\":26}}}") != NULL);
     sb_free(&s);
 }
 

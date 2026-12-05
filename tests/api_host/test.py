@@ -245,17 +245,25 @@ def test_plain():
 
 
 def test_stream():
-    _, whole = chat({"messages": USER_HI})
-    status, headers, events, first, total = stream({"messages": USER_HI, "stream": True,
+    text = "stream usage test"
+    messages = [{"role": "user", "content": text}]
+    _, whole = chat({"messages": messages})
+    status, headers, events, first, total = stream({"messages": messages, "stream": True,
                                                    "stream_options": {"include_usage": True}})
     a = assemble(events)
     check(status == 200 and headers.get("content-type") == "text/event-stream", "stream: event stream")
     check(a["role"] == "assistant" and events[0]["choices"][0]["delta"] == {"role": "assistant"}, "stream: role first")
-    check(a["content"] == "Hello! You said: hi" and a["finish"] == "stop" and a["done"], "stream: text, stop, [DONE]")
+    check(a["content"] == "Hello! You said: " + text and a["finish"] == "stop" and a["done"], "stream: text, stop, [DONE]")
     check(a["order"][-2:] == ["finish", "usage"] and events[-1] == "[DONE]", "stream: usage last, before [DONE]")
     last = events[-2]
-    check(last.get("choices") == [] and a["usage"] == whole["usage"], "stream: the usage chunk has no choices")
-    _, _, events, _, _ = stream({"messages": USER_HI, "stream": True})
+    check(last.get("choices") == [], "stream: the usage chunk has no choices")
+    cold, warm = whole["usage"], a["usage"] or {}
+    check(cold["prompt_tokens_details"]["cached_tokens"] == 0, "plain: a cold prompt has no cached tokens")
+    check(0 < warm.get("prompt_tokens_details", {}).get("cached_tokens", 0) <= cold["prompt_tokens"],
+          "stream: the repeated prompt reused cached tokens")
+    check({k: v for k, v in warm.items() if k != "prompt_tokens_details"} ==
+          {k: v for k, v in cold.items() if k != "prompt_tokens_details"}, "stream: the same totals as the whole reply")
+    _, _, events, _, _ = stream({"messages": messages, "stream": True})
     check(assemble(events)["usage"] is None, "stream: no usage unless asked for")
     check(len({e["id"] for e in events if e != "[DONE]"}) == 1, "stream: one id for every chunk")
 

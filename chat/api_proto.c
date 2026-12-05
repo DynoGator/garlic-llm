@@ -581,13 +581,16 @@ int api_model_names(const char* asked, const char* id, const char* tag) {
 }
 
 // "usage":{...} (completion_tokens counts the reasoning too; its own count only when there was reasoning)
-static void write_usage(Sb* out, int prompt_tokens, int completion_tokens, int reasoning_tokens) {
+static void write_usage(Sb* out, int prompt_tokens, int cached_tokens, int completion_tokens, int reasoning_tokens) {
     sb_str(out, "\"usage\":{\"prompt_tokens\":");
     sb_int(out, prompt_tokens);
     sb_str(out, ",\"completion_tokens\":");
     sb_int(out, completion_tokens);
     sb_str(out, ",\"total_tokens\":");
     sb_int(out, prompt_tokens + completion_tokens);
+    sb_str(out, ",\"prompt_tokens_details\":{\"cached_tokens\":");
+    sb_int(out, cached_tokens);
+    sb_str(out, "}");
     if (reasoning_tokens) {
         sb_str(out, ",\"completion_tokens_details\":{\"reasoning_tokens\":");
         sb_int(out, reasoning_tokens);
@@ -606,7 +609,8 @@ void api_json_health(Sb* out, int busy, int waiting) {
 
 void api_json_completion(Sb* out, const char* id, const char* model, long long created, const char* reasoning,
                          size_t rlen, const char* text, size_t tlen, const ApiToolCall* calls, int n_calls,
-                         const char* finish, int prompt_tokens, int completion_tokens, int reasoning_tokens) {
+                         const char* finish, int prompt_tokens, int cached_tokens, int completion_tokens,
+                         int reasoning_tokens) {
     sb_str(out, "{\"id\":");
     sb_json_str(out, id, strlen(id));
     sb_str(out, ",\"object\":\"chat.completion\",\"created\":");
@@ -632,7 +636,7 @@ void api_json_completion(Sb* out, const char* id, const char* model, long long c
     sb_str(out, "},\"finish_reason\":");
     sb_json_str(out, finish, strlen(finish));
     sb_str(out, "}],");
-    write_usage(out, prompt_tokens, completion_tokens, reasoning_tokens);
+    write_usage(out, prompt_tokens, cached_tokens, completion_tokens, reasoning_tokens);
     sb_str(out, "}");
 }
 
@@ -684,7 +688,7 @@ void api_json_chunk_tool(Sb* out, const char* id, const char* model, long long c
 }
 
 void api_json_chunk_usage(Sb* out, const char* id, const char* model, long long created, int prompt_tokens,
-                          int completion_tokens, int reasoning_tokens) {
+                          int cached_tokens, int completion_tokens, int reasoning_tokens) {
     sb_str(out, "{\"id\":");
     sb_json_str(out, id, strlen(id));
     sb_str(out, ",\"object\":\"chat.completion.chunk\",\"created\":");
@@ -692,7 +696,7 @@ void api_json_chunk_usage(Sb* out, const char* id, const char* model, long long 
     sb_str(out, ",\"model\":");
     sb_json_str(out, model, strlen(model));
     sb_str(out, ",\"choices\":[],");
-    write_usage(out, prompt_tokens, completion_tokens, reasoning_tokens);
+    write_usage(out, prompt_tokens, cached_tokens, completion_tokens, reasoning_tokens);
     sb_str(out, "}");
 }
 

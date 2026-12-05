@@ -291,11 +291,18 @@
       },
       "Usage": {
         "type": "object",
-        "required": ["prompt_tokens", "completion_tokens", "total_tokens"],
+        "required": ["prompt_tokens", "completion_tokens", "total_tokens", "prompt_tokens_details"],
         "properties": {
           "prompt_tokens": { "type": "integer", "description": "The messages and the tools, as the model reads them." },
           "completion_tokens": { "type": "integer", "description": "The answer's tokens and the reasoning's." },
           "total_tokens": { "type": "integer" },
+          "prompt_tokens_details": {
+            "type": "object",
+            "required": ["cached_tokens"],
+            "properties": {
+              "cached_tokens": { "type": "integer", "minimum": 0, "description": "Prompt tokens reused from a saved prefix, or zero when none were reused. Included in prompt_tokens." }
+            }
+          },
           "completion_tokens_details": {
             "type": "object",
             "description": "Only when the model reasoned.",

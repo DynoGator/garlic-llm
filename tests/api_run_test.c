@@ -904,12 +904,17 @@ static void test_usage(void) {
     const char* done = strstr(wire, "data: [DONE]\n\n");
     CHECK(fin && use && done && fin < use && use < done);   // (the last chunk)
     CHECK(use && strstr(use, "\"choices\":[],\"usage\":{\"prompt_tokens\":27,\"completion_tokens\":2,"
-                             "\"total_tokens\":29}}\n\ndata: [DONE]") == strstr(use, "\"choices\""));
+                             "\"total_tokens\":29,\"prompt_tokens_details\":{\"cached_tokens\":0}}}"
+                             "\n\ndata: [DONE]") == strstr(use, "\"choices\""));
     run_job("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true}", sc, 2);
     CHECK(strstr(wire, "usage") == NULL);   // (not asked for)
+    run_job("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true,"
+            "\"stream_options\":{\"include_usage\":false}}", sc, 2);
+    CHECK(strstr(wire, "\"usage\"") == NULL && strstr(wire, "data: [DONE]\n\n") != NULL);
     run_job("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true,\"think\":true,"
             "\"stream_options\":{\"include_usage\":true}}", think_sc, THINK_SC_LEN);
     CHECK(strstr(wire, "\"choices\":[],\"usage\":{\"prompt_tokens\":23,\"completion_tokens\":4,\"total_tokens\":27,"
+                       "\"prompt_tokens_details\":{\"cached_tokens\":0},"
                        "\"completion_tokens_details\":{\"reasoning_tokens\":2}}}") != NULL);
 }
 
@@ -1043,6 +1048,12 @@ static void snap_room(int on) {   // room for the copy (the 9B: the dictation's 
 #endif
 }
 
+static int cached_tokens_are(int n) {
+    char expected[80];
+    snprintf(expected, sizeof(expected), "\"prompt_tokens_details\":{\"cached_tokens\":%d}", n);
+    return strstr(wire, expected) != NULL;
+}
+
 static void test_kept_state(void) {
     static const uint32_t plain[] = {'O' + 1, 'K' + 1};
     snap_room(1);
@@ -1050,6 +1061,7 @@ static void test_kept_state(void) {
     run_job("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", plain, 2);
     CHECK(prompt_len_seen == 27 && saves == 1 && restores == 0);
     CHECK(api_snap_n == 21);   // the messages (10) and <im_start> "assistant\n" (11)
+    CHECK(cached_tokens_are(0));
 
     // the same conversation, one turn longer: read from the copy on
     const char* longer = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"content\":\"OK\"},"
@@ -1059,6 +1071,16 @@ static void test_kept_state(void) {
     CHECK(prompt_len_seen == 54 - 21);   // (user "hi" 10, assistant "OK" 15, user "more" 12, the assistant's turn 17)
     CHECK(api_snap_n == 48 && saves == 1);
     CHECK(strstr(wire, "\"content\":\"OK\"") != NULL);
+    CHECK(strstr(wire, "\"usage\":{\"prompt_tokens\":54,\"completion_tokens\":2,\"total_tokens\":56,"
+                       "\"prompt_tokens_details\":{\"cached_tokens\":21}}") != NULL);
+
+    run_job("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"content\":\"OK\"},"
+            "{\"role\":\"user\",\"content\":\"more\"}],\"stream\":true,\"think\":true,"
+            "\"stream_options\":{\"include_usage\":true}}", think_sc, THINK_SC_LEN);
+    CHECK(restores == 1 && restored_at == 48 && prompt_len_seen == 2);
+    CHECK(strstr(wire, "\"choices\":[],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":4,\"total_tokens\":54,"
+                       "\"prompt_tokens_details\":{\"cached_tokens\":48},"
+                       "\"completion_tokens_details\":{\"reasoning_tokens\":2}}}\n\ndata: [DONE]") != NULL);
 
     // another conversation: read from the start, and its own state kept
     run_job("{\"messages\":[{\"role\":\"user\",\"content\":\"bye\"}]}", plain, 2);
@@ -1068,6 +1090,7 @@ static void test_kept_state(void) {
     api_snap_n = 0;
     run_job(longer, plain, 2);
     CHECK(restores == 0 && prompt_len_seen == 54);
+    CHECK(cached_tokens_are(0));
 
     // tool results after the kept question: the question's state stays the one kept
     run_job("{\"messages\":[{\"role\":\"user\",\"content\":\"Weather?\"}]," WEATHER_TOOL "}", plain, 2);
@@ -1131,7 +1154,7 @@ static void test_pin(void) {
     int read_pin = prompt_len_seen, snap2 = api_snap_n;
     CHECK(pin_loads == 1 && restores == 0 && restored_at == S && pin_saves == 0 && eng.pin_n == S);
     CHECK(saves == 1 && snap2 > S);
-    CHECK(strstr(wire, "\"cached_tokens\":610") != NULL || strstr(wire, "cached_tokens") == NULL);
+    CHECK(cached_tokens_are(S));
     // the same request with nothing kept: the whole prompt read, the same reply
     pin_none();
     run_job(b2, NULL, 0);
@@ -1309,7 +1332,7 @@ static void test_conv(void) {
     conv_job(b1, r, sizeof(r));
     CHECK(conv_loads == 1 && restores == 1 && restored_at == kept1 && prompt_len_seen == whole1 - kept1);
     CHECK(!strcmp(r, r1) && api_snap_n == kept1);
-    CHECK(strstr(wire, "\"cached_tokens\"") == NULL || strstr(wire, "\"cached_tokens\":0") == NULL);
+    CHECK(cached_tokens_are(kept1));
 
     // the conversation goes on: from the copy in memory; the cache file grows by the new positions only
     conv_job(b1b, r1b, sizeof(r1b));
@@ -1392,6 +1415,7 @@ static void test_conv(void) {
     }
     conv_job(b1b, r, sizeof(r));
     CHECK(conv_loads == 1 && prompt_len_seen == whole1b && !strcmp(r, want1b));   // (tried, then read from the start)
+    CHECK(cached_tokens_are(0));
     CHECK(api_conv.slot[0].used && api_conv.slot[0].n == (uint32_t)kept1b);       // (kept again after the reply)
     conv_restart();
     conv_job(b1b, r, sizeof(r));
@@ -1527,14 +1551,19 @@ static void world_load(const World* w) {
     eng.park_n = w->park_n, eng.park_floor = w->park_floor, api_snap_n = w->snap_n, seed = w->seed;
 }
 
-// The answer without what differs from one run to the next (the reply's id and time, the calls' ids)
+// The response body without the per-run ids, time and cached prefix length.
 static void answer_of(const char* w, char* out, size_t cap) {
+    const char* body = strstr(w, "\r\n\r\n");
+    const char cached_field[] = "\"cached_tokens\":";
     size_t n = 0;
-    for (const char* p = w; *p && n + 1 < cap;) {
+    for (const char* p = body ? body + 4 : w; *p && n + 1 < cap;) {
         if (!strncmp(p, "chatcmpl-", 9)) {
             while (*p && *p != '"') p++;
         } else if (!strncmp(p, "\"created\":", 10)) {
             p += 10;
+            while (*p >= '0' && *p <= '9') p++;
+        } else if (!strncmp(p, cached_field, sizeof(cached_field) - 1)) {
+            p += sizeof(cached_field) - 1;
             while (*p >= '0' && *p <= '9') p++;
         } else {
             out[n++] = *p++;
@@ -1552,6 +1581,7 @@ static int kept_vs_whole(const char* body, int* at) {
     world_save(&w_before);
     api_snap_n = 0;   // (main.c's way to have the prompt read whole)
     run_job(body, NULL, 0);
+    int whole_ok = !strncmp(wire, "HTTP/1.1 200 OK", 15) && cached_tokens_are(0);
     answer_of(wire, ans_whole, sizeof(ans_whole));
     whole_len = prompt_len_seen;
     world_load(&w_before);
@@ -1559,7 +1589,8 @@ static int kept_vs_whole(const char* body, int* at) {
     answer_of(wire, ans_kept, sizeof(ans_kept));
     kept_read = prompt_len_seen;
     *at = restores ? restored_at : -1;
-    return !strncmp(wire, "HTTP/1.1 200 OK", 15) && !strcmp(ans_whole, ans_kept);
+    return whole_ok && !strncmp(wire, "HTTP/1.1 200 OK", 15) && cached_tokens_are(restores ? restored_at : 0) &&
+           !strcmp(ans_whole, ans_kept);
 }
 
 // main.c's chat between two requests: a conversation from position 0. start_turn sets api_snap_n to 0 first; with
@@ -1819,7 +1850,7 @@ int main(int argc, char** argv) {
 #ifdef GARLIC_27B
         test27_repeat_extend("");
         test27_repeat_extend(",\"temperature\":0.8,\"seed\":7");   // (a seed: the same draws either way)
-        test27_repeat_extend(",\"stream\":true,\"temperature\":0.6");
+        test27_repeat_extend(",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"temperature\":0.6");
         test27_repeat_extend(",\"think\":true,\"temperature\":0.6");   // (reasoning, then the answer)
         test27_tools();
         test27_floor();
