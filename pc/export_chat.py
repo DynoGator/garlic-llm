@@ -309,7 +309,7 @@ NOT_SMALL = {"S_SYSTEM_PROMPT", "S_PY_FIX_MSG", "S_PY_FIX_ASK", "S_CONTEXT_FULL"
              "S_PLACEHOLDER", "S_NO_MIC", "S_NO_SPEECH", "S_ASR_OFF", "S_HOLD_LONGER", "S_THINK_ON_TOAST",
              "S_THINK_OFF_TOAST", "S_API_ON", "S_API_OFF", "S_API_FAILED", "S_API_BUSY", "S_VOICE_NO_TTS",
              "S_VOICE_LOADING", "S_PY_INPUT", "S_LISTENING_SHORT", "S_THINKING", "S_MODEL_TITLE",
-             "S_MODEL_BAD"} | BIG_STRINGS
+             "S_MODEL_BAD", "S_DUAL_27B_UNFINISHED"} | BIG_STRINGS
 # (1.21) The Settings pages' titles: big as titles, and small too where they are hints or a page's path
 BIG_ALSO = {"S_SETTINGS", "S_OPT_APP", "S_OPT_CHAT", "S_OPT_API", "S_OPT_REPORT", "S_OPT_HELP", "S_PROMPT_ROW",
             "S_CUSTOM_TITLE", "S_QR_TITLE", "S_REPORT_TITLE"}

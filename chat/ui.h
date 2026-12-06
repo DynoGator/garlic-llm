@@ -48,6 +48,7 @@ typedef enum {
     S_QR_SCAN, S_QR_APPS, S_HELP_CROSS, S_HELP_SQUARE, S_HELP_CIRCLE, S_HELP_L1, S_HELP_R1, S_HELP_R3, S_HELP_L2R2,
     S_HELP_L3, S_HELP_UPDOWN, S_HELP_KB, S_PY_NO_MEMORY, S_PY_UNAVAILABLE, S_MEM_LOW,
     S_DUAL_ROW, S_DUAL_ROW_DESC, S_DUAL_FAST, S_DUAL_SMART, S_DUAL_SWITCHING, S_DUAL_FAILED, S_DUAL_OTHER,
+    S_DUAL_27B_UNFINISHED,
     S_NEO_ROW, S_NEO_ROW_DESC, S_NEO_NEXT_START,
     N_STRINGS
 } StrId;
@@ -129,6 +130,7 @@ extern int ui_error_other;   // (main.c show_error, the package with both models
 // The models folder (main.c): the list of models to start (names[0] is the built-in one), a smaller line under each
 // name (notes), sel selected; then, for a chosen model that cannot be used, its name and the file at fault (detail).
 void draw_models(const char* const* names, const char* const* notes, int n, int sel);
+extern const char* ui_models_note;   // (main.c dual_first) a line above the list that says why it is shown, or NULL
 void draw_model_bad(const char* name, const char* detail);
 void draw_toast(const char* text, float alpha, int bottom);   // bottom 0 = above the footer
 

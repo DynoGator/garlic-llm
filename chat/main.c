@@ -66,7 +66,8 @@ static char model_folder[MODEL_NAME_MAX];
 // files (kernels, model.idx, the dictation's) are in assets/27b. The system always starts eboot.bin, which hands over
 // to eboot27.bin at once when the 27B was chosen last (DUAL_FILE). A switch (Settings, the list at the first start,
 // or an API request for the other model) keeps the choice and starts the other program in this one's place: the app
-// restarts with the other model. See dual_exec.
+// restarts with the other model. See dual_exec. A 27B that did not get to ready is not started again by itself: the
+// next start shows the list of models (dual_try.inc).
 #define DUAL_EBOOT_9B "/app0/eboot.bin"
 #define DUAL_EBOOT_27B "/app0/eboot27.bin"
 #define DUAL_ASSETS_27B ASSETS "/27b"
@@ -2807,21 +2808,27 @@ static __attribute__((unused)) int dual_get(void) {   // the model chosen last: 
 
 static void dual_set(int m) { write_file(DUAL_FILE, m == 27 ? "27b" : "9b", m == 27 ? 3 : 2); }
 
+#include "dual_try.inc"   // the jump to the 27B's program, one try
+
 // Starts the other model's program in this one's place: the app restarts with it. First what the app does when it
 // exits by itself: the second block goes back (ext_mem.h) and its start-up marker is deleted, so that the next
-// program asks for the block again (ext_try.inc). Returns only if that program did not start: the choice is this
-// model again, and the second block is gone (before the model is loaded the app can go on; after, it cannot).
+// program asks for the block again (ext_try.inc). To the 27B: its own start-up marker first (dual_try.inc). Returns
+// only if that program did not start: the choice is this model again, and the second block is gone (before the model
+// is loaded the app can go on; after, it cannot).
 static int dual_exec(int to) {
 #ifdef GARLIC_27B
     while (a27_backing) sceKernelUsleep(2000);   // (the model's memory back from a dictation first)
 #endif
+    int armed = to == 27 && dual_try_arm();
     dual_set(to);
     if (api_enabled()) write_file(DUAL_API_FILE, "1", 1);
-    say("dual: the app restarts with the %s", to == 27 ? "27B" : "9B");
+    say("dual: the app restarts with the %s%s", to == 27 ? "27B" : "9B",
+        to == 27 && !armed ? " (its start-up marker " DUAL_TRY_FILE " could not be written)" : "");
     ext_try_end();
     ext_block_close();
     int r = sceSystemServiceLoadExec(to == 27 ? DUAL_EBOOT_27B : DUAL_EBOOT_9B, NULL);
     say("dual: the %s's program did not start (0x%08x)", to == 27 ? "27B" : "9B", (unsigned)r);
+    if (to == 27) dual_try_clear();
     unlink(DUAL_API_FILE);
     dual_set(DUAL_SELF);
     return r;
@@ -2855,11 +2862,13 @@ static void dual_switch_api(void) {   // (the main loop: an API request asked fo
 }
 
 #ifndef GARLIC_27B
-// The first start of the package with both models: which one. The 9B goes on here; the 27B's program starts instead.
-static void dual_first(void) {
+// The list of the package with both models: at the first start, or when the 27B's last start did not get to ready
+// (failed: the list says so above the models). The 9B goes on here; the 27B's program starts instead.
+static void dual_first(int failed) {
     const char* names[2] = {DUAL_NAME_9B, DUAL_NAME_27B};
     const char* notes[2] = {tr(S_DUAL_FAST), tr(S_DUAL_SMART)};
     int sel = 0;
+    ui_models_note = failed ? tr(S_DUAL_27B_UNFINISHED) : NULL;
     uint32_t prev = read_buttons();   // (a button still down from the home screen is not a choice)
     for (;;) {
         uint32_t pressed = newly_pressed(&prev);
@@ -2869,7 +2878,9 @@ static void dual_first(void) {
         draw_models(names, notes, 2, sel);
         present();
     }
-    say("dual: the first start, the %s chosen", sel ? "27B" : "9B");
+    ui_models_note = NULL;
+    say("dual: %s, the %s chosen", failed ? "the list after the 27B's unfinished start" : "the first start",
+        sel ? "27B" : "9B");
     if (!sel) {
         dual_set(9);
         return;
@@ -2888,9 +2899,15 @@ int main(void) {
     __libc.threads_minus_1 = 1;
 #if !defined(GARLIC_4B) && !defined(GARLIC_27B)
     // the package with both models, the 27B chosen last: its program in place of this one, before anything (this
-    // one's log stays as it was)
+    // one's log stays as it was), unless its last start did not get to ready (dual_try.inc): then the list of models
     dual = dual_exists(DUAL_EBOOT_27B);
-    int dual_r = dual && dual_get() == 27 ? sceSystemServiceLoadExec(DUAL_EBOOT_27B, NULL) : 0;
+    int dual_chosen = dual ? dual_get() : 0, dual_left = 0, dual_r = 0;
+    if (dual && dual_try_start(dual_chosen, &dual_left)) {
+        dual_try_arm();
+        dual_r = sceSystemServiceLoadExec(DUAL_EBOOT_27B, NULL);
+        dual_try_clear();   // (it did not start)
+    }
+    int dual_failed = dual_left && dual_chosen == 27;
 #elif defined(GARLIC_27B)
     dual = dual_exists(DUAL_EBOOT_27B);
 #endif
@@ -2900,6 +2917,14 @@ int main(void) {
     if (dual) say("dual: the package with both models; this is the %s's program", DUAL_SELF == 27 ? "27B" : "9B");
 #if !defined(GARLIC_27B)
     if (dual_r) say("dual: the 27B's program did not start (0x%08x): the 9B starts", (unsigned)dual_r);
+    if (dual_failed) {   // (the choice back to the 9B: closing the app on the list leaves the 9B for the next start)
+        say("dual: the 27B's last start did not get to ready (its marker " DUAL_TRY_FILE " was still there, deleted "
+            "now): the list of models instead of the 27B");
+        dual_set(9);
+    } else if (dual_left)
+        say("dual: an old start-up marker of the 27B deleted (" DUAL_TRY_FILE ")");
+#else
+    if (dual) say("dual: the 27B's start-up marker %s", dual_exists(DUAL_TRY_FILE) ? "is there" : "is not there");
 #endif
 #endif
     boot_report();
@@ -2966,7 +2991,7 @@ int main(void) {
     say("video and fonts ready; system RAM free %u KiB", flex_kib());
     ts_init();
 #if !defined(GARLIC_4B) && !defined(GARLIC_27B)
-    if (dual && !dual_get()) dual_first();   // (the package with both models, the first time)
+    if (dual && (dual_failed || !dual_get())) dual_first(dual_failed);   // (the first time, or a 27B that did not start)
 #endif
     model_choose();   // (only if the models folder has another model for it)
     loading((void*)tr(S_PREPARING), 0.0f, NULL);
@@ -3085,6 +3110,9 @@ int main(void) {
         (unsigned)(flex2 >> 20), eng.max_seq, eng.lend_ctx, (unsigned)(eng.kv_split >> 20),
         eng.snap_n ? "saved" : "not saved", (unsigned)(eng.snap_cap >> 20),
         eng.snap_floor ? ", in the context's last 8K" : "");
+#ifdef GARLIC_27B
+    if (dual && dual_try_clear()) say("dual: the 27B is ready, its start-up marker is deleted (" DUAL_TRY_FILE ")");
+#endif
 
     uint32_t prev = 0;
     int scroll_held = 0;

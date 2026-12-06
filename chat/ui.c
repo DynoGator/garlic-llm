@@ -2800,10 +2800,16 @@ void draw_error(const char* what) {
 #define MODEL_ROW_GAP 14
 #define MODEL_ROWS 4   // rows on the screen at once; the list scrolls with the selection
 
+const char* ui_models_note;
+
 void draw_models(const char* const* names, const char* const* notes, int n, int sel) {
     draw_background();
     brand_block(150);
     int cx = SCREEN_W / 2, y = 150 + logo_l.h + 28 + font_big.line + 30;
+    if (ui_models_note) {   // (the package with both models: the 27B's last start did not get to ready)
+        draw_center(&font, cx, y, ui_models_note, 0xF2A65A);
+        y += font.line + 12;
+    }
     draw_center(&font, cx, y, tr(S_MODEL_TITLE), C_TEXT_DIM);
     y += font.line + 26;
     int top = sel < MODEL_ROWS ? 0 : sel - MODEL_ROWS + 1, x = cx - MODEL_ROW_W / 2;
