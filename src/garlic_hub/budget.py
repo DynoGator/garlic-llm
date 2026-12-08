@@ -271,6 +271,41 @@ _PARAM_BLOCK_RE = re.compile(
     r"<parameter\s*=\s*([\"']?)([A-Za-z0-9_.\-]+)\1\s*>([\s\S]*?)</parameter\s*>",
     re.IGNORECASE,
 )
+# A max_tokens cut can land before `_` or `=`, so the held fragment is only `<tool`, `<to>`, or `<func`.
+_BROKEN_TOOL_TAG_RE = re.compile(
+    r"<(?:t|to|too|tool|f|fu|fun|func|funct|functi|functio|function)>",
+    re.IGNORECASE,
+)
+
+
+def _trailing_incomplete_tool_prefix(text: str) -> int | None:
+    """Index of a trailing cut-off `<tool_call` / `<function=` opener, including a mid-name cut.
+
+    Completed `<tool_call>` and `<function=name>` tags are not prefixes: the block scanners own those.
+    """
+    if not text:
+        return None
+    last_lt = text.rfind("<")
+    if last_lt < 0:
+        return None
+    tail = text[last_lt:]
+    if len(tail) >= 80 or "\n" in tail or "\r" in tail:
+        return None
+    low = tail.lower()
+    if _OPEN_TOOL_CALL_RE.fullmatch(tail):
+        return None
+    if _OPEN_FUNCTION_RE.match(tail):
+        return None
+    incomplete = (
+        "<tool_call>".startswith(low)
+        or (low.startswith("<tool_call") and ">" not in tail)
+        or ("<function=".startswith(low) and not low.startswith("<function="))
+        or (low.startswith("<function=") and ">" not in tail)
+        or _BROKEN_TOOL_TAG_RE.fullmatch(tail) is not None
+    )
+    if not incomplete:
+        return None
+    return last_lt
 
 
 def _build_param_type_map(tools_schema: list[dict[str, Any]] | None) -> dict[str, dict[str, str]]:
@@ -385,7 +420,12 @@ def extract_qwen_xml_tool_calls(
     if not text:
         return [], text, False
     low_text = text.lower()
-    if "<tool_call" not in low_text and "<function=" not in low_text:
+    if (
+        "<tool_call" not in low_text
+        and "<function=" not in low_text
+        and "<function" not in low_text
+        and _trailing_incomplete_tool_prefix(text) is None
+    ):
         return [], text, False
 
     param_types = _build_param_type_map(tools_schema)
@@ -400,8 +440,12 @@ def extract_qwen_xml_tool_calls(
         if not m_open:
             tail = text[pos:]
             m_part = _PARTIAL_OPEN_TOOL_CALL_RE.search(tail)
-            if m_part:
-                visible_segments.append(tail[: m_part.start()])
+            held_at = _trailing_incomplete_tool_prefix(tail)
+            cut = m_part.start() if m_part else None
+            if held_at is not None and (cut is None or held_at < cut):
+                cut = held_at
+            if cut is not None:
+                visible_segments.append(tail[:cut])
                 had_truncated = True
             else:
                 visible_segments.append(tail)
@@ -431,12 +475,18 @@ def extract_qwen_xml_tool_calls(
             if not m_fn_open:
                 tail = remaining[bpos:]
                 m_part_fn = _PARTIAL_OPEN_FUNCTION_RE.search(tail)
+                held_at = _trailing_incomplete_tool_prefix(tail)
+                cut = None
                 if m_part_fn:
                     partial_nm = m_part_fn.group(2).strip()
                     if not partial_nm or any(n.startswith(partial_nm) for n in allowed_names):
-                        bare_segments.append(tail[: m_part_fn.start()])
-                        had_truncated = True
-                        break
+                        cut = m_part_fn.start()
+                if held_at is not None and (cut is None or held_at < cut):
+                    cut = held_at
+                if cut is not None:
+                    bare_segments.append(tail[:cut])
+                    had_truncated = True
+                    break
                 bare_segments.append(tail)
                 break
 
@@ -524,21 +574,14 @@ class ToolCallStreamFilter:
                 self._in_block = kind
                 continue
 
-            # Hold back a trailing partial `<tool_call` or `<function=` prefix across chunks
-            last_lt = self._buf.rfind("<")
-            if last_lt != -1:
-                tail = self._buf[last_lt:]
-                low_tail = tail.lower()
-                if len(tail) < 80 and (
-                    "<tool_call>".startswith(low_tail)
-                    or low_tail.startswith("<tool_call")
-                    or "<function=".startswith(low_tail)
-                    or low_tail.startswith("<function=")
-                ):
-                    if last_lt > 0:
-                        emitted.append(self._buf[:last_lt])
-                    self._buf = tail
-                    break
+            # Hold back a trailing partial `<tool_call` or `<function=` prefix across chunks,
+            # including a max_tokens cut before `_` or `=` (`<tool`, `<to>`, `<func`).
+            held_at = _trailing_incomplete_tool_prefix(self._buf)
+            if held_at is not None:
+                if held_at > 0:
+                    emitted.append(self._buf[:held_at])
+                self._buf = self._buf[held_at:]
+                break
 
             emitted.append(self._buf)
             self._buf = ""
@@ -550,6 +593,11 @@ class ToolCallStreamFilter:
         if self._in_block is not None:
             self._buf = ""
             return ""
+        held_at = _trailing_incomplete_tool_prefix(self._buf)
+        if held_at is not None:
+            rem = self._buf[:held_at]
+            self._buf = ""
+            return rem
         low = self._buf.lower()
         if (
             _PARTIAL_OPEN_TOOL_CALL_RE.match(self._buf)

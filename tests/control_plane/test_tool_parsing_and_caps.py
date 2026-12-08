@@ -25,6 +25,7 @@ from garlic_hub.app import create_app
 from garlic_hub.browser_escalation import BrowserEscalationService
 from garlic_hub.budget import (
     TRUNCATED_TOOL_CALL_NOTICE,
+    ToolCallStreamFilter,
     extract_qwen_xml_tool_calls,
 )
 from garlic_hub.config import ConfigManager
@@ -477,6 +478,31 @@ def test_core_md_contains_operational_rules() -> None:
     assert "1–3 tool calls" in txt or "1-3 tool calls" in txt
 
 
+def test_qwen_xml_prefix_cut_before_underscore_is_truncated() -> None:
+    """A max_tokens cut before `_` or `=` must not survive as visible `<tool` / `<to>` / `<func`."""
+    complete = "<tool_call><function=rag_search><parameter=query>q</parameter></function></tool_call>"
+    for fragment in ("<tool", "<to", "<to>", "<func"):
+        raw = f"ok\n{complete}\n{fragment}"
+        calls, cleaned, truncated = extract_qwen_xml_tool_calls(
+            raw,
+            allowed_names=ALLOWED_TOOL_NAMES,
+            tools_schema=OPENAI_TOOLS_SCHEMA,
+        )
+        assert truncated is True
+        assert len(calls) == 1
+        assert calls[0]["function"]["name"] == "rag_search"
+        assert fragment not in cleaned
+        assert "<tool_call" not in cleaned
+        assert "ok" in cleaned
+        assert TRUNCATED_TOOL_CALL_NOTICE in cleaned
+
+        stream = ToolCallStreamFilter(ALLOWED_TOOL_NAMES)
+        visible = stream.feed("ok\n") + stream.feed(complete + "\n") + stream.feed(fragment) + stream.flush()
+        assert fragment not in visible
+        assert "<tool_call" not in visible
+        assert "ok" in visible
+
+
 def test_qwen_xml_mid_opening_tag_and_bare_function_recovery() -> None:
     raw = (
         "Checking memory.\n"
@@ -494,6 +520,72 @@ def test_qwen_xml_mid_opening_tag_and_bare_function_recovery() -> None:
     assert "<tool_ca" not in cleaned
     assert "<function=" not in cleaned
     assert TRUNCATED_TOOL_CALL_NOTICE in cleaned
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_drops_prefix_cut_before_tool_call_underscore(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Drive /api/chat/stream: a finished rag_search call plus a final `<tool` chunk must not leak."""
+    state: dict[str, Any] = {
+        "model_id": "Qwen3.5-9B-Mock",
+        "context_length": 16384,
+        "requests": [],
+        "first_round_finish": "length",
+        "first_round_chunks": [
+            "ok\n",
+            "<tool_call>\n<function=rag_search>\n<parameter=query>",
+            "prefix_cut_marker",
+            "</parameter>\n</function>\n</tool_call>\n",
+            "<tool",
+        ],
+    }
+    mock_ps4 = _build_xml_mock_ps4(state)
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    ps4_port = sock.getsockname()[1]
+    sock.close()
+
+    uv_srv = uvicorn.Server(uvicorn.Config(mock_ps4, host="127.0.0.1", port=ps4_port, log_level="error"))
+    srv_task = asyncio.create_task(uv_srv.serve())
+    while not uv_srv.started:
+        await asyncio.sleep(0.05)
+
+    try:
+        monkeypatch.setenv("GARLIC_LLM_HOME", str(tmp_path / "memory"))
+        monkeypatch.setenv("GARLIC_PS4_HOST", "127.0.0.1")
+        monkeypatch.setenv("GARLIC_PS4_PORT", str(ps4_port))
+
+        app = create_app(config_dir=tmp_path / "cfg")
+        app.state.memory.add_note("prefix_cut_marker verification note", category="technical_docs", tags="xml")
+        await app.state.ps4.probe(force=True)
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            resp = await client.post(
+                "/api/chat/stream",
+                json={"messages": [{"role": "user", "content": "Look up prefix_cut_marker"}]},
+            )
+            assert resp.status_code == 200
+            evts = [
+                json.loads(ln[5:].strip())
+                for ln in resp.text.splitlines()
+                if ln.startswith("data:") and ln[5:].strip()
+            ]
+            tool_starts = [e for e in evts if e["type"] == "tool_start"]
+            assert [e["name"] for e in tool_starts] == ["rag_search"]
+            streamed_content = "".join(e["text"] for e in evts if e["type"] == "content_delta")
+            assert "<tool" not in streamed_content
+            assert "<to>" not in streamed_content
+            assert "<func" not in streamed_content
+            assert "<tool_call" not in streamed_content
+            assert "<function=" not in streamed_content
+            assert TRUNCATED_TOOL_CALL_NOTICE in streamed_content
+            assert "ok" in streamed_content
+    finally:
+        uv_srv.should_exit = True
+        await srv_task
 
 
 @pytest.mark.asyncio
