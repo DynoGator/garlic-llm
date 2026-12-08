@@ -1,0 +1,1032 @@
+/* ==========================================================================
+   Garlic LLM Control Plane — Carbon CRT Hacker Stylesheet
+   Zero external assets. Pure CSS carbon-fiber weave, translucent dark glass,
+   CRT phosphor green typography, and red text-only selection highlight.
+   ========================================================================== */
+
+:root {
+  --bg-canvas: #000000;
+  --crt-text: #33FF33;
+  --crt-muted: #00CC44;
+  --selection-red: #FF1E2D;
+  --selection-bg: transparent;
+  --accent-border: #19AA44;
+  --panel-alpha: 0.72;
+  --panel-blur: 8px;
+  --font-scale: 1;
+  --danger-red: #FF1E2D;
+  --warn-amber: #FFB000;
+  --info-cyan: #00E5FF;
+  --mono-font: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", "Liberation Mono", ui-monospace, monospace;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+::selection {
+  color: var(--selection-red, #FF1E2D);
+  background: var(--selection-bg, transparent);
+  text-shadow: 0 0 8px rgba(255, 30, 45, 0.75);
+}
+
+::-moz-selection {
+  color: var(--selection-red, #FF1E2D);
+  background: var(--selection-bg, transparent);
+  text-shadow: 0 0 8px rgba(255, 30, 45, 0.75);
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background-color: var(--bg-canvas);
+  color: var(--crt-text);
+  font-family: var(--mono-font);
+  font-size: calc(13.5px * var(--font-scale));
+  line-height: 1.48;
+  overflow: hidden;
+  -webkit-font-smoothing: antialiased;
+}
+
+body.phosphor-glow {
+  text-shadow: 0 0 5px rgba(51, 255, 51, 0.28);
+}
+
+body.crt-scanlines::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 9998;
+  background: repeating-linear-gradient(
+    to bottom,
+    rgba(0, 0, 0, 0) 0px,
+    rgba(0, 0, 0, 0) 2px,
+    rgba(0, 20, 0, 0.17) 3px,
+    rgba(0, 0, 0, 0.24) 4px
+  );
+}
+
+body.low-resource::after {
+  display: none !important;
+}
+
+body.low-resource * {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  text-shadow: none !important;
+  transition: none !important;
+}
+
+/* Zero-Asset Carbon-Fiber Weave Bars & Menus */
+.carbon-bar {
+  background-color: #090c0a;
+  background-image:
+    radial-gradient(rgba(32, 48, 36, 0.55) 15%, transparent 16%),
+    radial-gradient(rgba(32, 48, 36, 0.55) 15%, transparent 16%),
+    radial-gradient(rgba(0, 0, 0, 0.85) 15%, transparent 20%),
+    radial-gradient(rgba(0, 0, 0, 0.85) 15%, transparent 20%),
+    linear-gradient(135deg, #060807 25%, #0e1410 25%, #0e1410 50%, #060807 50%, #060807 75%, #0e1410 75%, #0e1410 100%);
+  background-position: 0 0, 4px 4px, 0 1px, 4px 5px, 0 0;
+  background-size: 8px 8px, 8px 8px, 8px 8px, 8px 8px, 8px 8px;
+  border-bottom: 1px solid var(--accent-border);
+}
+
+body.no-carbon .carbon-bar {
+  background-image: none;
+  background-color: #050805;
+}
+
+/* Translucent Dark Glass Panels */
+.glass-panel {
+  background-color: rgba(0, 0, 0, var(--panel-alpha, 0.72));
+  border: 1px solid var(--accent-border);
+  backdrop-filter: blur(var(--panel-blur, 8px));
+  -webkit-backdrop-filter: blur(var(--panel-blur, 8px));
+  border-radius: 4px;
+  box-shadow: 0 0 18px rgba(0, 0, 0, 0.85), inset 0 0 12px rgba(25, 170, 68, 0.06);
+}
+
+/* Scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: #020402;
+}
+::-webkit-scrollbar-thumb {
+  background: #145a28;
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--crt-text);
+}
+
+/* App Shell */
+#app-shell {
+  display: flex;
+  flex-direction: column;
+  width: 100vw;
+  height: 100vh;
+  background-color: var(--bg-canvas);
+}
+
+/* Top Carbon-Fiber Menu Bar */
+#top-menubar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 10px;
+  min-height: 38px;
+  z-index: 1200;
+  user-select: none;
+}
+
+.menubar-left {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: nowrap;
+  min-width: 0;
+}
+
+.brand-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  padding: 3px 8px;
+  border: 1px solid var(--accent-border);
+  background: rgba(0, 0, 0, 0.82);
+  border-radius: 3px;
+  margin-right: 6px;
+  color: var(--crt-text);
+  white-space: nowrap;
+}
+
+.brand-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--crt-text);
+  box-shadow: 0 0 8px var(--crt-text);
+}
+
+.menu-group {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.menu-item {
+  position: relative;
+}
+
+.menu-trigger {
+  background: transparent;
+  color: var(--crt-text);
+  border: 1px solid transparent;
+  font-family: var(--mono-font);
+  font-size: 0.92em;
+  padding: 5px 9px;
+  border-radius: 3px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.menu-trigger:hover,
+.menu-trigger:focus-visible,
+.menu-item.open .menu-trigger {
+  background: rgba(25, 170, 68, 0.18);
+  border-color: var(--accent-border);
+  outline: none;
+}
+
+.dropdown-menu {
+  display: none;
+  position: absolute;
+  top: calc(100% + 2px);
+  left: 0;
+  min-width: 245px;
+  padding: 5px;
+  border: 1px solid var(--accent-border);
+  border-radius: 4px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.96);
+  z-index: 2000;
+}
+
+.menu-item.open .dropdown-menu {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.dropdown-action {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  text-align: left;
+  background: rgba(0, 0, 0, 0.72);
+  color: var(--crt-text);
+  border: 1px solid transparent;
+  padding: 6px 10px;
+  font-family: var(--mono-font);
+  font-size: 0.89em;
+  border-radius: 3px;
+  cursor: pointer;
+}
+
+.dropdown-action:hover,
+.dropdown-action:focus-visible {
+  background: rgba(51, 255, 51, 0.14);
+  border-color: var(--accent-border);
+  outline: none;
+}
+
+.dropdown-sep {
+  height: 1px;
+  background: rgba(25, 170, 68, 0.35);
+  margin: 3px 2px;
+}
+
+.kbd-hint {
+  color: var(--crt-muted);
+  font-size: 0.82em;
+  margin-left: 12px;
+}
+
+/* Status Telemetry Strip in Menu Bar */
+.menubar-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  background: rgba(0, 0, 0, 0.8);
+  border: 1px solid var(--accent-border);
+  border-radius: 3px;
+  font-size: 0.85em;
+  white-space: nowrap;
+}
+
+.status-led {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--danger-red);
+  box-shadow: 0 0 6px var(--danger-red);
+}
+
+.status-led.online {
+  background: var(--crt-text);
+  box-shadow: 0 0 7px var(--crt-text);
+}
+
+.status-led.warn {
+  background: var(--warn-amber);
+  box-shadow: 0 0 7px var(--warn-amber);
+}
+
+/* Buttons & Inputs */
+.crt-btn {
+  background: rgba(0, 18, 6, 0.82);
+  color: var(--crt-text);
+  border: 1px solid var(--accent-border);
+  font-family: var(--mono-font);
+  font-size: 0.88em;
+  padding: 5px 10px;
+  border-radius: 3px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.crt-btn:hover,
+.crt-btn:focus-visible {
+  background: rgba(51, 255, 51, 0.16);
+  box-shadow: 0 0 8px rgba(51, 255, 51, 0.25);
+  outline: none;
+}
+
+.crt-btn.primary {
+  background: rgba(25, 170, 68, 0.25);
+  font-weight: 700;
+}
+
+.crt-btn.danger {
+  border-color: var(--danger-red);
+  color: var(--danger-red);
+  background: rgba(35, 0, 4, 0.82);
+}
+
+.crt-btn.danger:hover {
+  background: rgba(255, 30, 45, 0.22);
+  box-shadow: 0 0 8px rgba(255, 30, 45, 0.38);
+}
+
+.crt-btn.small {
+  padding: 2px 7px;
+  font-size: 0.82em;
+}
+
+.crt-input,
+.crt-select,
+.crt-textarea {
+  background: rgba(0, 0, 0, 0.86);
+  color: var(--crt-text);
+  border: 1px solid var(--accent-border);
+  border-radius: 3px;
+  padding: 6px 9px;
+  font-family: var(--mono-font);
+  font-size: 0.93em;
+}
+
+.crt-input:focus,
+.crt-select:focus,
+.crt-textarea:focus {
+  outline: none;
+  border-color: var(--crt-text);
+  box-shadow: 0 0 8px rgba(51, 255, 51, 0.28);
+}
+
+.crt-input::placeholder,
+.crt-textarea::placeholder {
+  color: rgba(0, 204, 68, 0.55);
+}
+
+/* Workspace Tab Bar */
+#workspace-tabbar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px;
+  min-height: 36px;
+  overflow-x: auto;
+  z-index: 900;
+}
+
+.tab-btn {
+  background: rgba(0, 0, 0, 0.72);
+  color: var(--crt-muted);
+  border: 1px solid rgba(25, 170, 68, 0.45);
+  font-family: var(--mono-font);
+  font-size: 0.89em;
+  padding: 5px 12px;
+  border-radius: 3px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.tab-btn:hover {
+  color: var(--crt-text);
+  border-color: var(--accent-border);
+}
+
+.tab-btn.active {
+  color: var(--crt-text);
+  background: rgba(25, 170, 68, 0.22);
+  border-color: var(--crt-text);
+  font-weight: 700;
+  box-shadow: inset 0 -2px 0 var(--crt-text);
+}
+
+/* Workspace Main Area */
+#workspace-main {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  display: flex;
+  background-color: var(--bg-canvas);
+  overflow: hidden;
+}
+
+.tab-pane {
+  display: none;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.tab-pane.active {
+  display: flex;
+}
+
+.pane-scroll {
+  flex: 1;
+  padding: 14px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+body.compact-density .pane-scroll {
+  padding: 8px;
+  gap: 8px;
+}
+
+/* ==========================================================================
+   TAB 1: CHAT & SAVED SESSIONS SIDEBAR
+   ========================================================================== */
+#session-sidebar {
+  width: 300px;
+  min-width: 250px;
+  max-width: 340px;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  border-right: 1px solid var(--accent-border);
+  background: rgba(0, 0, 0, var(--panel-alpha, 0.72));
+  flex-shrink: 0;
+}
+
+#session-sidebar.collapsed {
+  display: none;
+}
+
+.sidebar-header {
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border-bottom: 1px solid rgba(25, 170, 68, 0.45);
+}
+
+.sidebar-top-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+#session-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.session-card {
+  padding: 8px;
+  border: 1px solid rgba(25, 170, 68, 0.4);
+  background: rgba(0, 0, 0, 0.78);
+  border-radius: 3px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.session-card:hover,
+.session-card.active {
+  border-color: var(--crt-text);
+  background: rgba(25, 170, 68, 0.14);
+}
+
+.session-id-line {
+  font-size: 0.77em;
+  color: var(--crt-muted);
+  word-break: break-all;
+}
+
+.session-title-line {
+  font-weight: 600;
+  font-size: 0.9em;
+  color: var(--crt-text);
+}
+
+.session-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  font-size: 0.76em;
+  color: var(--crt-muted);
+}
+
+.session-actions {
+  display: flex;
+  gap: 4px;
+}
+
+/* Chat Column */
+#chat-column {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+
+#chat-Subbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 12px;
+  border-bottom: 1px solid rgba(25, 170, 68, 0.4);
+  background: rgba(0, 0, 0, 0.74);
+  flex-wrap: wrap;
+}
+
+.context-bar-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 0.83em;
+  color: var(--crt-muted);
+}
+
+.context-meter-track {
+  width: 110px;
+  height: 8px;
+  background: #061309;
+  border: 1px solid var(--accent-border);
+  border-radius: 2px;
+  overflow: hidden;
+}
+
+.context-meter-fill {
+  height: 100%;
+  width: 0%;
+  background: var(--crt-text);
+}
+
+#chat-messages {
+  flex: 1;
+  overflow-y: auto;
+  padding: 14px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.msg-card {
+  padding: 10px 13px;
+  border-radius: 4px;
+  border: 1px solid rgba(25, 170, 68, 0.52);
+  background: rgba(0, 0, 0, var(--panel-alpha, 0.72));
+  max-width: 960px;
+}
+
+.msg-card.user {
+  align-self: flex-end;
+  border-color: var(--crt-text);
+  background: rgba(8, 28, 12, 0.76);
+  min-width: min(75%, 520px);
+}
+
+.msg-card.assistant {
+  align-self: flex-start;
+  width: min(96%, 940px);
+}
+
+.msg-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.8em;
+  color: var(--crt-muted);
+  margin-bottom: 6px;
+  border-bottom: 1px dashed rgba(25, 170, 68, 0.3);
+  padding-bottom: 4px;
+}
+
+.msg-body {
+  white-space: pre-wrap;
+  word-wrap: break-word;
+}
+
+.msg-body code {
+  background: rgba(25, 170, 68, 0.15);
+  padding: 1px 5px;
+  border-radius: 2px;
+  border: 1px solid rgba(25, 170, 68, 0.35);
+}
+
+.msg-body pre {
+  background: rgba(0, 0, 0, 0.92);
+  border: 1px solid var(--accent-border);
+  padding: 9px;
+  border-radius: 3px;
+  overflow-x: auto;
+}
+
+.reasoning-box,
+.tool-box {
+  margin: 6px 0;
+  border: 1px solid rgba(0, 204, 68, 0.42);
+  background: rgba(0, 14, 5, 0.68);
+  border-radius: 3px;
+  padding: 5px 9px;
+  font-size: 0.88em;
+}
+
+.reasoning-box summary,
+.tool-box summary {
+  cursor: pointer;
+  color: var(--crt-muted);
+  font-weight: 600;
+}
+
+.reasoning-content,
+.tool-content {
+  margin-top: 6px;
+  white-space: pre-wrap;
+  color: var(--crt-muted);
+  max-height: 240px;
+  overflow-y: auto;
+}
+
+/* Composer */
+#chat-composer {
+  padding: 10px 14px;
+  border-top: 1px solid var(--accent-border);
+  background: rgba(0, 0, 0, 0.84);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.composer-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 0.85em;
+}
+
+.composer-toggles {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.composer-row {
+  display: flex;
+  gap: 8px;
+  align-items: flex-end;
+}
+
+#chat-input {
+  flex: 1;
+  min-height: 54px;
+  max-height: 180px;
+  resize: vertical;
+}
+
+/* ==========================================================================
+   GRID LAYOUTS FOR WORKSPACE TABS 2 - 6
+   ========================================================================== */
+.grid-2 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+  gap: 14px;
+}
+
+.grid-3 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 12px;
+}
+
+.grid-presets {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
+  gap: 10px;
+}
+
+.panel-card {
+  padding: 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.panel-title {
+  margin: 0;
+  font-size: 1.02em;
+  font-weight: 700;
+  color: var(--crt-text);
+  border-bottom: 1px solid rgba(25, 170, 68, 0.45);
+  padding-bottom: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.stat-metric {
+  font-size: 1.45em;
+  font-weight: 700;
+  color: var(--crt-text);
+}
+
+.muted-label {
+  color: var(--crt-muted);
+  font-size: 0.86em;
+}
+
+.form-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.inline-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.console-box {
+  background: rgba(0, 0, 0, 0.92);
+  border: 1px solid var(--accent-border);
+  border-radius: 3px;
+  padding: 10px;
+  font-size: 0.87em;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 360px;
+  overflow-y: auto;
+}
+
+.preset-card {
+  padding: 10px;
+  border: 1px solid var(--accent-border);
+  background: rgba(0, 0, 0, 0.82);
+  border-radius: 4px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.preset-card.active {
+  border-width: 2px;
+  border-color: var(--crt-text);
+  box-shadow: 0 0 12px rgba(51, 255, 51, 0.3);
+}
+
+.swatch-row {
+  display: flex;
+  gap: 5px;
+}
+
+.swatch {
+  width: 18px;
+  height: 18px;
+  border-radius: 2px;
+  border: 1px solid rgba(255, 255, 255, 0.35);
+}
+
+/* ==========================================================================
+   FLOATING LIVE AGENT TELEMETRY HUD (DEFAULT ON + POP-OUT CAPABLE)
+   ========================================================================== */
+#telemetry-hud {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  width: 440px;
+  height: 320px;
+  min-width: 300px;
+  min-height: 140px;
+  max-width: 94vw;
+  max-height: 82vh;
+  display: flex;
+  flex-direction: column;
+  z-index: 1500;
+  resize: both;
+  overflow: hidden;
+}
+
+#telemetry-hud.hidden {
+  display: none !important;
+}
+
+#telemetry-hud.minimized {
+  height: 38px !important;
+  min-height: 38px !important;
+  resize: none;
+}
+
+body.popout-telemetry #top-menubar,
+body.popout-telemetry #workspace-tabbar,
+body.popout-telemetry #workspace-main {
+  display: none !important;
+}
+
+body.popout-telemetry #telemetry-hud {
+  position: fixed !important;
+  inset: 0 !important;
+  width: 100vw !important;
+  height: 100vh !important;
+  max-width: 100vw !important;
+  max-height: 100vh !important;
+  resize: none;
+  border-radius: 0;
+}
+
+.hud-titlebar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 10px;
+  cursor: move;
+  user-select: none;
+  flex-shrink: 0;
+}
+
+.hud-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  background: rgba(0, 0, 0, 0.85);
+}
+
+.job-card {
+  border: 1px solid rgba(25, 170, 68, 0.45);
+  background: rgba(0, 8, 3, 0.85);
+  border-radius: 3px;
+  padding: 7px 9px;
+  font-size: 0.84em;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.job-card.RUNNING {
+  border-color: var(--crt-text);
+  box-shadow: inset 2px 0 0 var(--crt-text);
+}
+
+.job-card.FAILED,
+.job-card.KILLED {
+  border-color: var(--danger-red);
+}
+
+.job-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.job-badge {
+  padding: 1px 6px;
+  border-radius: 2px;
+  font-size: 0.78em;
+  font-weight: 700;
+  border: 1px solid currentColor;
+}
+
+.job-badge.RUNNING {
+  color: var(--crt-text);
+}
+.job-badge.DONE {
+  color: var(--crt-muted);
+}
+.job-badge.FAILED,
+.job-badge.KILLED {
+  color: var(--danger-red);
+}
+
+.job-metrics-line {
+  font-size: 0.8em;
+  color: var(--crt-muted);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.job-logs {
+  background: #000000;
+  border: 1px solid rgba(25, 170, 68, 0.35);
+  padding: 6px;
+  font-size: 0.82em;
+  max-height: 150px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+/* Modal Dialog */
+#modal-backdrop {
+  display: none;
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.78);
+  z-index: 3000;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+#modal-backdrop.open {
+  display: flex;
+}
+
+#modal-card {
+  width: min(520px, 95vw);
+  max-height: 88vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+/* Toast Notification */
+#toast-stack {
+  position: fixed;
+  top: 46px;
+  right: 14px;
+  z-index: 3500;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  pointer-events: none;
+}
+
+.toast-item {
+  background: rgba(0, 0, 0, 0.92);
+  border: 1px solid var(--crt-text);
+  color: var(--crt-text);
+  padding: 7px 12px;
+  border-radius: 3px;
+  font-size: 0.86em;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.9);
+}
+
+/* ==========================================================================
+   RESPONSIVE MOBILE / PWA BREAKPOINTS (Pixel 8 Pro & Pixel 9 Pro XL 412x915)
+   ========================================================================== */
+@media (max-width: 960px) {
+  #top-menubar {
+    flex-wrap: wrap;
+    padding: 4px 8px;
+    gap: 4px;
+  }
+
+  .menubar-left {
+    width: 100%;
+    overflow-x: auto;
+    padding-bottom: 2px;
+  }
+
+  .menubar-right {
+    width: 100%;
+    justify-content: space-between;
+    overflow-x: auto;
+  }
+
+  #session-sidebar {
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    z-index: 1100;
+    width: min(300px, 86vw);
+    background: rgba(0, 0, 0, 0.95);
+  }
+
+  #telemetry-hud {
+    right: 6px;
+    left: 6px;
+    bottom: 6px;
+    width: auto;
+    height: 220px;
+  }
+
+  .grid-2,
+  .grid-3 {
+    grid-template-columns: 1fr;
+  }
+}

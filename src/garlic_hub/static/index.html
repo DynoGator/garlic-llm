@@ -1,0 +1,654 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#000000" />
+  <title>Garlic LLM :: Carbon CRT Control Plane</title>
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" href="/static/icon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body class="crt-scanlines phosphor-glow">
+  <div id="app-shell">
+    <!-- ==================================================================
+         TOP CARBON-FIBER MENU BAR (6 KEYBOARD-ACCESSIBLE DROPDOWNS)
+         ================================================================== -->
+    <header id="top-menubar" class="carbon-bar" role="menubar" aria-label="Control Plane Menu Bar">
+      <div class="menubar-left">
+        <div class="brand-badge" title="Garlic LLM Host Control Plane">
+          <span class="brand-dot"></span>
+          <span>GARLIC::HUB</span>
+        </div>
+
+        <nav class="menu-group" aria-label="Main Menus">
+          <!-- 1. Session -->
+          <div class="menu-item" data-menu="session">
+            <button type="button" class="menu-trigger" aria-haspopup="true" aria-expanded="false">Session</button>
+            <div class="dropdown-menu carbon-bar" role="menu">
+              <button type="button" class="dropdown-action" data-action="session-new" role="menuitem">
+                <span>New Chat Session</span><span class="kbd-hint">Alt+N</span>
+              </button>
+              <button type="button" class="dropdown-action" data-action="session-save" role="menuitem">
+                <span>Force Autosave Now</span>
+              </button>
+              <button type="button" class="dropdown-action" data-action="session-rename" role="menuitem">
+                <span>Rename Active Session...</span>
+              </button>
+              <div class="dropdown-sep"></div>
+              <button type="button" class="dropdown-action" data-action="session-export-md" role="menuitem">
+                <span>Export Session (.md)</span>
+              </button>
+              <button type="button" class="dropdown-action" data-action="session-export-json" role="menuitem">
+                <span>Export Session (.json)</span>
+              </button>
+              <div class="dropdown-sep"></div>
+              <button type="button" class="dropdown-action" data-action="session-toggle-sidebar" role="menuitem">
+                <span>Toggle Sessions Sidebar</span><span class="kbd-hint">Alt+S</span>
+              </button>
+              <button type="button" class="dropdown-action" data-action="session-delete" role="menuitem">
+                <span>Delete Active Session</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- 2. PS4 / Models -->
+          <div class="menu-item" data-menu="ps4">
+            <button type="button" class="menu-trigger" aria-haspopup="true" aria-expanded="false">PS4 / Models</button>
+            <div class="dropdown-menu carbon-bar" role="menu">
+              <button type="button" class="dropdown-action" data-action="ps4-resync" role="menuitem">
+                <span>Resync PS4 Model Now</span><span class="kbd-hint">Alt+R</span>
+              </button>
+              <button type="button" class="dropdown-action" data-action="ps4-open-profile" role="menuitem">
+                <span>Edit Active Model Profile...</span>
+              </button>
+              <button type="button" class="dropdown-action" data-action="ps4-open-endpoint" role="menuitem">
+                <span>Configure PS4 Pro IP / Port...</span>
+              </button>
+              <div class="dropdown-sep"></div>
+              <button type="button" class="dropdown-action" data-action="ps4-cycle-toolmode" role="menuitem">
+                <span>Cycle Tool Calling Mode</span>
+              </button>
+              <button type="button" class="dropdown-action" data-action="ps4-toggle-thinking" role="menuitem">
+                <span>Toggle Thinking / Reasoning</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- 3. Agents & Web -->
+          <div class="menu-item" data-menu="agents">
+            <button type="button" class="menu-trigger" aria-haspopup="true" aria-expanded="false">Agents &amp; Web</button>
+            <div class="dropdown-menu carbon-bar" role="menu">
+              <button type="button" class="dropdown-action" data-action="goto-web-interact" role="menuitem">
+                <span>Playwright Web Interact...</span>
+              </button>
+              <div class="dropdown-sep"></div>
+              <button type="button" class="dropdown-action" data-action="escalate-kimi" role="menuitem">
+                <span>Escalate to Kimi (Web)</span>
+              </button>
+              <button type="button" class="dropdown-action" data-action="escalate-gemini" role="menuitem">
+                <span>Escalate to Gemini (Web)</span>
+              </button>
+              <button type="button" class="dropdown-action" data-action="escalate-grok" role="menuitem">
+                <span>Escalate to Grok (Web)</span>
+              </button>
+              <button type="button" class="dropdown-action" data-action="manage-logins" role="menuitem">
+                <span>Manage / Login Web Accounts...</span>
+              </button>
+              <div class="dropdown-sep"></div>
+              <button type="button" class="dropdown-action" data-action="escalate-agy" role="menuitem">
+                <span>Delegate Task to Antigravity (agy)</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- 4. Memory & Research -->
+          <div class="menu-item" data-menu="memory">
+            <button type="button" class="menu-trigger" aria-haspopup="true" aria-expanded="false">Memory &amp; Research</button>
+            <div class="dropdown-menu carbon-bar" role="menu">
+              <button type="button" class="dropdown-action" data-action="goto-rag-search" role="menuitem">
+                <span>Search Local RAG (mem.py)</span>
+              </button>
+              <button type="button" class="dropdown-action" data-action="goto-rag-add" role="menuitem">
+                <span>Add Persistent Knowledge Note</span>
+              </button>
+              <button type="button" class="dropdown-action" data-action="rag-ingest-now" role="menuitem">
+                <span>Run Incremental FTS5 Ingest</span>
+              </button>
+              <div class="dropdown-sep"></div>
+              <button type="button" class="dropdown-action" data-action="goto-arxiv" role="menuitem">
+                <span>Fetch arXiv Papers...</span>
+              </button>
+              <button type="button" class="dropdown-action" data-action="goto-hn" role="menuitem">
+                <span>Fetch HackerNews Threads...</span>
+              </button>
+              <button type="button" class="dropdown-action" data-action="sync-github-now" role="menuitem">
+                <span>Sync DynoGator GitHub Portfolio</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- 5. System & Server -->
+          <div class="menu-item" data-menu="system">
+            <button type="button" class="menu-trigger" aria-haspopup="true" aria-expanded="false">System &amp; Server</button>
+            <div class="dropdown-menu carbon-bar" role="menu">
+              <button type="button" class="dropdown-action" data-action="run-doctor" role="menuitem">
+                <span>Run System Doctor Diagnostics</span>
+              </button>
+              <button type="button" class="dropdown-action" data-action="view-logs" role="menuitem">
+                <span>Inspect Control Plane Logs</span>
+              </button>
+              <div class="dropdown-sep"></div>
+              <button type="button" class="dropdown-action" data-action="restart-afterglow" role="menuitem">
+                <span>Restart Afterglow (:8000)</span>
+              </button>
+              <button type="button" class="dropdown-action" data-action="restart-hub" role="menuitem">
+                <span>Restart Control Plane (:8787)</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- 6. View & Themes -->
+          <div class="menu-item" data-menu="view">
+            <button type="button" class="menu-trigger" aria-haspopup="true" aria-expanded="false">View &amp; Themes</button>
+            <div class="dropdown-menu carbon-bar" role="menu">
+              <button type="button" class="dropdown-action" data-action="toggle-hud-visibility" role="menuitem">
+                <span>Show / Hide Telemetry HUD</span><span class="kbd-hint">Alt+T</span>
+              </button>
+              <button type="button" class="dropdown-action" data-action="popout-hud" role="menuitem">
+                <span>Pop-Out Telemetry Window</span>
+              </button>
+              <button type="button" class="dropdown-action" data-action="toggle-telemetry-engine" role="menuitem">
+                <span>Toggle Telemetry Engine ON/OFF</span>
+              </button>
+              <div class="dropdown-sep"></div>
+              <button type="button" class="dropdown-action" data-action="preset-carbon-crt-green" role="menuitem">
+                <span>Theme: Carbon CRT Green</span>
+              </button>
+              <button type="button" class="dropdown-action" data-action="preset-amber-phosphor" role="menuitem">
+                <span>Theme: Amber Phosphor</span>
+              </button>
+              <button type="button" class="dropdown-action" data-action="preset-crimson-breach" role="menuitem">
+                <span>Theme: Crimson Breach</span>
+              </button>
+              <button type="button" class="dropdown-action" data-action="preset-ice-cyan-netrunner" role="menuitem">
+                <span>Theme: Ice Cyan Netrunner</span>
+              </button>
+              <button type="button" class="dropdown-action" data-action="preset-high-contrast-stealth" role="menuitem">
+                <span>Theme: High-Contrast Stealth</span>
+              </button>
+              <div class="dropdown-sep"></div>
+              <button type="button" class="dropdown-action" data-action="goto-settings" role="menuitem">
+                <span>Open Deep Settings...</span>
+              </button>
+            </div>
+          </div>
+        </nav>
+      </div>
+
+      <!-- Live PS4 Model-Agnostic Status & Resource Telemetry Pills -->
+      <div class="menubar-right">
+        <div class="status-pill" id="ps4-pill" title="Active PS4 Pro Model (Dynamic Discovery)">
+          <span class="status-led" id="ps4-led"></span>
+          <span id="ps4-model-label">probing...</span>
+        </div>
+        <button type="button" class="crt-btn small" id="btn-resync-ps4" title="Probe PS4 /v1/models and hot-update active model">
+          Resync PS4 Model
+        </button>
+        <div class="status-pill" title="Latest PS4 Pro Generation Speed">
+          <span id="ps4-tps-label">0.0 tok/s</span>
+        </div>
+        <button type="button" class="crt-btn small" id="btn-telemetry-master" title="Resource-saving Telemetry Engine ON/OFF toggle">
+          Telemetry: <strong id="telemetry-state-label">ON</strong> (<span id="telemetry-running-count">0</span>)
+        </button>
+      </div>
+    </header>
+
+    <!-- ==================================================================
+         CARBON-FIBER WORKSPACE TAB BAR (6 TABS)
+         ================================================================== -->
+    <div id="workspace-tabbar" class="carbon-bar" role="tablist" aria-label="Workspace Views">
+      <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="chat">Chat</button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="memory">Memory &amp; RAG</button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="research">Research &amp; GitHub</button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="escalation">Escalation &amp; Web</button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="server">Server &amp; Diagnostics</button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="settings">Deep Settings</button>
+    </div>
+
+    <!-- ==================================================================
+         MAIN WORKSPACE CANVAS (PURE #000000 + GLASS PANELS)
+         ================================================================== -->
+    <main id="workspace-main">
+      <!-- 1. CHAT WORKSPACE -->
+      <section id="tab-chat" class="tab-pane active" role="tabpanel">
+        <aside id="session-sidebar" class="glass-panel" aria-label="Saved Sessions">
+          <div class="sidebar-header">
+            <div class="sidebar-top-row">
+              <strong>SAVED SESSIONS</strong>
+              <div class="inline-row">
+                <button type="button" class="crt-btn small primary" id="btn-new-session">+ New</button>
+                <button type="button" class="crt-btn small" id="btn-hide-sidebar" title="Collapse sidebar">&laquo;</button>
+              </div>
+            </div>
+            <input type="search" id="session-search" class="crt-input" placeholder="Filter YYYY-MON-DD or topic..." />
+          </div>
+          <div id="session-list" aria-live="polite"></div>
+        </aside>
+
+        <div id="chat-column">
+          <div id="chat-Subbar">
+            <div class="inline-row">
+              <button type="button" class="crt-btn small" id="btn-open-sidebar" title="Toggle Saved Sessions Sidebar">&#9776; Sessions</button>
+              <span class="muted-label">Thread:</span>
+              <code id="active-thread-badge">(new unsaved session)</code>
+            </div>
+            <div class="context-bar-wrap" title="Dynamic model context budget utilization">
+              <span id="context-meter-text">Ctx: 0 / --</span>
+              <div class="context-meter-track">
+                <div class="context-meter-fill" id="context-meter-fill"></div>
+              </div>
+              <span class="muted-label" id="tool-mode-badge">Tools: auto</span>
+            </div>
+          </div>
+
+          <div id="chat-messages"></div>
+
+          <form id="chat-composer" autocomplete="off">
+            <div class="composer-controls">
+              <div class="composer-toggles">
+                <label><input type="checkbox" id="chk-enable-tools" checked /> Agent Tools</label>
+                <label><input type="checkbox" id="chk-enable-thinking" checked /> Reasoning</label>
+                <label><input type="checkbox" id="chk-auto-tts" /> Read Aloud (TTS)</label>
+                <button type="button" class="crt-btn small" id="btn-voice-input" title="Browser Speech-to-Text Input">Mic</button>
+              </div>
+              <span class="muted-label">Tip: <code>/agy &lt;task&gt;</code> delegates directly to Antigravity CLI | Click <code>Ref</code> on any session to cite it</span>
+            </div>
+            <div class="composer-row">
+              <textarea id="chat-input" class="crt-textarea" placeholder="Transmit instructions to active PS4 Pro model (Ctrl+Enter or Enter to send, Shift+Enter for newline)..."></textarea>
+              <button type="submit" class="crt-btn primary" id="btn-send-chat">TRANSMIT</button>
+              <button type="button" class="crt-btn danger" id="btn-stop-chat" style="display:none;">ABORT</button>
+            </div>
+          </form>
+        </div>
+      </section>
+
+      <!-- 2. MEMORY & RAG WORKSPACE -->
+      <section id="tab-memory" class="tab-pane" role="tabpanel">
+        <div class="pane-scroll">
+          <div class="grid-3">
+            <div class="glass-panel panel-card">
+              <span class="muted-label">INDEXED DOCUMENTS</span>
+              <div class="stat-metric" id="mem-stat-docs">0</div>
+              <span class="muted-label" id="mem-stat-cats">--</span>
+            </div>
+            <div class="glass-panel panel-card">
+              <span class="muted-label">FTS5 BM25 CHUNKS</span>
+              <div class="stat-metric" id="mem-stat-chunks">0</div>
+              <span class="muted-label" id="mem-stat-size">0 KB</span>
+            </div>
+            <div class="glass-panel panel-card">
+              <span class="muted-label">CORE.MD SYSTEM PROMPT</span>
+              <div class="stat-metric" id="mem-stat-core">0 words</div>
+              <div class="inline-row">
+                <button type="button" class="crt-btn small primary" id="btn-mem-ingest">Run Incremental Ingest</button>
+                <button type="button" class="crt-btn small" id="btn-mem-refresh">Refresh</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="glass-panel panel-card">
+              <h3 class="panel-title">SQLite FTS5 Search (mem.py)</h3>
+              <div class="inline-row">
+                <input type="text" id="rag-search-input" class="crt-input" style="flex:1;" placeholder="Query local memory &amp; saved sessions..." />
+                <select id="rag-search-cat" class="crt-select">
+                  <option value="">All Categories</option>
+                  <option value="technical_docs">technical_docs</option>
+                  <option value="research_breakthroughs">research_breakthroughs</option>
+                  <option value="current_events">current_events</option>
+                  <option value="sessions">sessions</option>
+                </select>
+                <button type="button" class="crt-btn primary" id="btn-rag-search">Search</button>
+              </div>
+              <div id="rag-search-results" class="console-box">Enter a query above to search local FTS5 chunks.</div>
+            </div>
+
+            <div class="glass-panel panel-card">
+              <h3 class="panel-title">Add Persistent Knowledge Note</h3>
+              <div class="inline-row">
+                <select id="rag-note-cat" class="crt-select">
+                  <option value="technical_docs">technical_docs</option>
+                  <option value="research_breakthroughs">research_breakthroughs</option>
+                  <option value="current_events">current_events</option>
+                </select>
+                <input type="text" id="rag-note-tags" class="crt-input" style="flex:1;" placeholder="Tags (e.g. ps4, vulkan, sdr)" />
+              </div>
+              <textarea id="rag-note-text" class="crt-textarea" rows="4" placeholder="Write concise markdown knowledge to index into rag.db..."></textarea>
+              <button type="button" class="crt-btn primary" id="btn-rag-add-note">Save Note &amp; Re-Index</button>
+            </div>
+          </div>
+
+          <div class="glass-panel panel-card">
+            <h3 class="panel-title">
+              <span>Memory Document Browser</span>
+              <select id="mem-doc-selector" class="crt-select" style="min-width:260px;"></select>
+            </h3>
+            <div id="mem-doc-viewer" class="console-box">Select an indexed Markdown file above to inspect its contents.</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 3. RESEARCH & GITHUB WORKSPACE -->
+      <section id="tab-research" class="tab-pane" role="tabpanel">
+        <div class="pane-scroll">
+          <div class="grid-2">
+            <div class="glass-panel panel-card">
+              <h3 class="panel-title">arXiv &amp; HackerNews Fetcher (fetch_research.py)</h3>
+              <div class="inline-row">
+                <select id="res-source" class="crt-select">
+                  <option value="arxiv">arXiv Papers (Atom API)</option>
+                  <option value="hn">HackerNews (Algolia API)</option>
+                </select>
+                <input type="number" id="res-limit" class="crt-input" value="5" min="1" max="20" style="width:80px;" title="Max items" />
+              </div>
+              <input type="text" id="res-query" class="crt-input" placeholder="Topic (e.g. GGUF quantization speculative decoding)..." />
+              <input type="text" id="res-tags" class="crt-input" placeholder="Optional custom tags..." />
+              <button type="button" class="crt-btn primary" id="btn-run-research">Fetch &amp; Auto-Index into RAG</button>
+            </div>
+
+            <div class="glass-panel panel-card">
+              <h3 class="panel-title">GitHub Portfolio Sync (sync_github.py)</h3>
+              <div class="form-row">
+                <label class="muted-label" for="gh-username">GitHub Username</label>
+                <input type="text" id="gh-username" class="crt-input" value="DynoGator" />
+              </div>
+              <label><input type="checkbox" id="gh-noforks" /> Skip forked repositories (<code>--no-forks</code>)</label>
+              <button type="button" class="crt-btn primary" id="btn-run-gh-sync">Sync GitHub Repos &amp; READMEs into RAG</button>
+            </div>
+          </div>
+
+          <div class="glass-panel panel-card">
+            <h3 class="panel-title">Research &amp; Ingestion Output Console</h3>
+            <div id="research-console" class="console-box">Ready. Trigger an arXiv fetch, HackerNews fetch, or GitHub sync above.</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 4. ESCALATION & WEB WORKSPACE -->
+      <section id="tab-escalation" class="tab-pane" role="tabpanel">
+        <div class="pane-scroll">
+          <div class="grid-2">
+            <!-- Playwright Web Interact -->
+            <div class="glass-panel panel-card">
+              <h3 class="panel-title">Playwright Webpage Interaction (web_interact)</h3>
+              <input type="url" id="web-url" class="crt-input" placeholder="https://example.com" />
+              <div class="inline-row">
+                <select id="web-action" class="crt-select">
+                  <option value="extract">extract (Clean DOM + Headings)</option>
+                  <option value="screenshot">screenshot (Capture PNG + Extract)</option>
+                  <option value="click">click (Selector + Extract)</option>
+                  <option value="fill">fill (Selector + Value)</option>
+                </select>
+                <input type="text" id="web-selector" class="crt-input" style="flex:1;" placeholder="Optional CSS selector..." />
+              </div>
+              <input type="text" id="web-value" class="crt-input" placeholder="Fill value (when action = fill)..." />
+              <button type="button" class="crt-btn primary" id="btn-web-run">Execute Browser Action</button>
+              <div id="web-output" class="console-box">Playwright headless inspector ready.</div>
+              <img id="web-screenshot-img" alt="Webpage screenshot preview" style="display:none; max-width:100%; border:1px solid var(--accent-border); border-radius:3px;" />
+            </div>
+
+            <!-- Zero-Key Subscription Web LLM Escalation -->
+            <div class="glass-panel panel-card">
+              <h3 class="panel-title">Zero-Key Subscription LLM Escalation (delegate_llm)</h3>
+              <span class="muted-label">Uses persistent local Chromium profile outside git (<code>~/.config/garlic-hub/browser_profile/</code>). Log in once via the buttons below:</span>
+              <div class="inline-row">
+                <button type="button" class="crt-btn small" data-login-provider="kimi">Manage / Login Kimi</button>
+                <button type="button" class="crt-btn small" data-login-provider="gemini">Manage / Login Gemini</button>
+                <button type="button" class="crt-btn small" data-login-provider="grok">Manage / Login Grok</button>
+              </div>
+              <div class="inline-row">
+                <select id="esc-provider" class="crt-select">
+                  <option value="kimi">Kimi (Moonshot Web)</option>
+                  <option value="gemini">Google Gemini (Web Subscription)</option>
+                  <option value="grok">xAI Grok (Web Subscription)</option>
+                </select>
+                <button type="button" class="crt-btn primary" id="btn-esc-llm">Escalate Prompt</button>
+              </div>
+              <textarea id="esc-llm-prompt" class="crt-textarea" rows="4" placeholder="Enter deep reasoning or synthesis prompt for frontier web LLM..."></textarea>
+              <div id="esc-llm-output" class="console-box">Select provider and transmit prompt above.</div>
+            </div>
+          </div>
+
+          <!-- Antigravity CLI (agy) Delegation -->
+          <div class="glass-panel panel-card">
+            <h3 class="panel-title">
+              <span>Antigravity CLI Coding &amp; Operations Bridge (delegate_agy)</span>
+              <span class="muted-label" id="agy-cli-badge">agy: checking...</span>
+            </h3>
+            <div class="inline-row">
+              <select id="agy-mode" class="crt-select">
+                <option value="accept-edits">Mode: accept-edits (Autonomous Execution)</option>
+                <option value="plan">Mode: plan (Read-Only Architecture Plan)</option>
+              </select>
+              <input type="text" id="agy-workspace" class="crt-input" style="flex:1;" placeholder="Workspace path (e.g. ~/Desktop/memory)" />
+              <button type="button" class="crt-btn primary" id="btn-esc-agy">Delegate to Antigravity (agy)</button>
+            </div>
+            <textarea id="agy-task" class="crt-textarea" rows="3" placeholder="Describe coding, refactoring, or debugging task for agy -p ..."></textarea>
+            <div id="agy-output" class="console-box">Antigravity CLI bridge ready.</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 5. SERVER & DIAGNOSTICS WORKSPACE -->
+      <section id="tab-server" class="tab-pane" role="tabpanel">
+        <div class="pane-scroll">
+          <div class="grid-3">
+            <div class="glass-panel panel-card">
+              <span class="muted-label">CONTROL PLANE (:8787)</span>
+              <div class="stat-metric" id="srv-hub-state">ACTIVE</div>
+              <span class="muted-label" id="srv-uptime">uptime: --</span>
+            </div>
+            <div class="glass-panel panel-card">
+              <span class="muted-label">AFTERGLOW (:8000)</span>
+              <div class="stat-metric" id="srv-afterglow-state">--</div>
+              <div class="inline-row">
+                <button type="button" class="crt-btn small" id="btn-srv-restart-afterglow">Restart :8000</button>
+                <button type="button" class="crt-btn small" id="btn-srv-restart-hub">Restart :8787</button>
+              </div>
+            </div>
+            <div class="glass-panel panel-card">
+              <span class="muted-label">HOST PLATFORM &amp; RESOURCES</span>
+              <div class="stat-metric" id="srv-arch-label">--</div>
+              <span class="muted-label" id="srv-res-label">--</span>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <!-- PS4 Pro Endpoint & Dynamic Model Profile -->
+            <div class="glass-panel panel-card">
+              <h3 class="panel-title">
+                <span>Model-Agnostic PS4 Pro Endpoint &amp; Active Profile</span>
+                <button type="button" class="crt-btn small primary" id="btn-srv-resync">Resync PS4</button>
+              </h3>
+              <div class="inline-row">
+                <input type="text" id="cfg-ps4-host" class="crt-input" placeholder="PS4 IP (e.g. 192.168.8.50)" style="flex:1;" />
+                <input type="number" id="cfg-ps4-port" class="crt-input" placeholder="8080" style="width:100px;" />
+                <button type="button" class="crt-btn primary" id="btn-save-ps4-endpoint">Save Endpoint</button>
+              </div>
+              <div class="muted-label" id="srv-ps4-summary">Active Model: --</div>
+              <div class="grid-2" style="grid-template-columns: 1fr 1fr; gap:8px;">
+                <div class="form-row">
+                  <label class="muted-label" for="prof-ctx">Context Window</label>
+                  <input type="number" id="prof-ctx" class="crt-input" min="1024" step="512" />
+                </div>
+                <div class="form-row">
+                  <label class="muted-label" for="prof-max-out">Max Output Tokens</label>
+                  <input type="number" id="prof-max-out" class="crt-input" min="128" max="8192" step="128" />
+                </div>
+                <div class="form-row">
+                  <label class="muted-label" for="prof-tool-mode">Tool Calling Mode</label>
+                  <select id="prof-tool-mode" class="crt-select">
+                    <option value="auto">auto (Native -> JSON Fallback)</option>
+                    <option value="native">native (OpenAI tools)</option>
+                    <option value="json_fallback">json_fallback (Prompt JSON)</option>
+                    <option value="none">none (Chat Only)</option>
+                  </select>
+                </div>
+                <div class="form-row">
+                  <label class="muted-label" for="prof-reasoning-tag">Reasoning Tag Parser</label>
+                  <select id="prof-reasoning-tag" class="crt-select">
+                    <option value="auto">auto (&lt;think&gt; &amp; &lt;thought&gt;)</option>
+                    <option value="think">&lt;think&gt;...&lt;/think&gt;</option>
+                    <option value="thought">&lt;thought&gt;...&lt;/thought&gt;</option>
+                    <option value="none">none (Raw Output)</option>
+                  </select>
+                </div>
+              </div>
+              <button type="button" class="crt-btn primary" id="btn-save-model-profile">Save Active Model Override Profile</button>
+            </div>
+
+            <!-- Doctor Diagnostics -->
+            <div class="glass-panel panel-card">
+              <h3 class="panel-title">
+                <span>System Doctor Health Verification</span>
+                <button type="button" class="crt-btn small primary" id="btn-run-doctor">Run Doctor Now</button>
+              </h3>
+              <div id="doctor-output" class="console-box">Click "Run Doctor Now" to execute scripts/doctor.sh health checks.</div>
+            </div>
+          </div>
+
+          <div class="glass-panel panel-card">
+            <h3 class="panel-title">
+              <span>Service Logs</span>
+              <div class="inline-row">
+                <select id="srv-log-unit" class="crt-select">
+                  <option value="garlic-ps4-hub.service">garlic-ps4-hub.service (:8787)</option>
+                  <option value="local-web-8000.service">local-web-8000.service (:8000)</option>
+                </select>
+                <button type="button" class="crt-btn small" id="btn-refresh-logs">Refresh Logs</button>
+              </div>
+            </h3>
+            <div id="server-logs-box" class="console-box">Loading logs...</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 6. DEEP SETTINGS & THEME CUSTOMIZATION ENGINE -->
+      <section id="tab-settings" class="tab-pane" role="tabpanel">
+        <div class="pane-scroll">
+          <div class="glass-panel panel-card">
+            <h3 class="panel-title">Theme Presets (Persisted to localStorage + ~/.config/garlic-hub/ui_prefs.json)</h3>
+            <div class="grid-presets" id="preset-cards-container"></div>
+          </div>
+
+          <div class="grid-2">
+            <div class="glass-panel panel-card">
+              <h3 class="panel-title">Custom CRT &amp; Carbon Color Matrix</h3>
+              <div class="inline-row">
+                <label class="muted-label" style="min-width:190px;">Canvas Background</label>
+                <input type="color" id="clr-bg-canvas" value="#000000" />
+                <code id="hex-bg-canvas">#000000</code>
+              </div>
+              <div class="inline-row">
+                <label class="muted-label" style="min-width:190px;">Primary CRT Text</label>
+                <input type="color" id="clr-crt-text" value="#33FF33" />
+                <code id="hex-crt-text">#33FF33</code>
+              </div>
+              <div class="inline-row">
+                <label class="muted-label" style="min-width:190px;">Secondary Muted Text</label>
+                <input type="color" id="clr-crt-muted" value="#00CC44" />
+                <code id="hex-crt-muted">#00CC44</code>
+              </div>
+              <div class="inline-row">
+                <label class="muted-label" style="min-width:190px;">Text Selection Highlight</label>
+                <input type="color" id="clr-selection-red" value="#FF1E2D" />
+                <code id="hex-selection-red">#FF1E2D</code>
+              </div>
+              <div class="inline-row">
+                <label class="muted-label" style="min-width:190px;">Panel Hairline Border</label>
+                <input type="color" id="clr-accent-border" value="#19AA44" />
+                <code id="hex-accent-border">#19AA44</code>
+              </div>
+            </div>
+
+            <div class="glass-panel panel-card">
+              <h3 class="panel-title">Glass Transparency, Blur &amp; Performance</h3>
+              <div class="form-row">
+                <label class="muted-label">Panel Glass Opacity (<span id="val-panel-alpha">0.72</span>)</label>
+                <input type="range" id="rng-panel-alpha" min="0.35" max="0.98" step="0.02" value="0.72" />
+              </div>
+              <div class="form-row">
+                <label class="muted-label">Backdrop Blur Radius (<span id="val-panel-blur">8</span>px)</label>
+                <input type="range" id="rng-panel-blur" min="0" max="20" step="1" value="8" />
+              </div>
+              <div class="form-row">
+                <label class="muted-label">Typography Scale (<span id="val-font-scale">1.00</span>x)</label>
+                <input type="range" id="rng-font-scale" min="0.85" max="1.25" step="0.05" value="1.0" />
+              </div>
+              <label><input type="checkbox" id="tgl-carbon-texture" checked /> Carbon-Fiber Weave Toolbar Texture</label>
+              <label><input type="checkbox" id="tgl-crt-scanlines" checked /> Subtle CRT Scanline Overlay</label>
+              <label><input type="checkbox" id="tgl-phosphor-glow" checked /> Phosphor Text-Shadow Glow</label>
+              <label><input type="checkbox" id="tgl-selection-tint" /> Faint Red Selection Background Tint (Default OFF = Pure Red Text Only)</label>
+              <label><input type="checkbox" id="tgl-compact-density" /> Compact Workspace Density</label>
+              <label><input type="checkbox" id="tgl-low-resource" /> Low-Resource Mode (Pi 5 / Mobile Termux — Disables Blur &amp; Glow)</label>
+              <label><input type="checkbox" id="tgl-telemetry-enabled" checked /> Live Agent Operations Telemetry Engine (SSE + /proc Polling)</label>
+            </div>
+          </div>
+
+          <div class="glass-panel panel-card">
+            <h3 class="panel-title">Theme Profile Portability</h3>
+            <div class="inline-row">
+              <button type="button" class="crt-btn primary" id="btn-export-theme">Export Theme JSON</button>
+              <label class="crt-btn" style="cursor:pointer;">
+                Import Theme JSON
+                <input type="file" id="inp-import-theme" accept="application/json" style="display:none;" />
+              </label>
+              <button type="button" class="crt-btn danger" id="btn-reset-theme">Reset to Carbon CRT Defaults</button>
+            </div>
+            <p class="muted-label" style="margin:0;">Select this sample line with your cursor to verify red text-only selection highlight (#FF1E2D, transparent background).</p>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- ==================================================================
+         LIVE AGENT OPERATIONS TELEMETRY FLOATING HUD (ON BY DEFAULT)
+         ================================================================== -->
+    <aside id="telemetry-hud" class="glass-panel" aria-label="Live Agent Operations Telemetry">
+      <div class="hud-titlebar carbon-bar" id="hud-drag-handle">
+        <div class="inline-row" style="gap:6px;">
+          <span class="status-led online" id="hud-led"></span>
+          <strong>AGENT TELEMETRY</strong>
+          <span class="muted-label" id="hud-subcount">(0 active)</span>
+        </div>
+        <div class="inline-row" style="gap:4px;">
+          <button type="button" class="crt-btn small" id="btn-hud-toggle-power" title="Resource-saving ON/OFF switch">ON</button>
+          <button type="button" class="crt-btn small" id="btn-hud-clear" title="Clear completed jobs">Clear</button>
+          <button type="button" class="crt-btn small" id="btn-hud-popout" title="Open in dedicated Pop-Out window">Pop</button>
+          <button type="button" class="crt-btn small" id="btn-hud-min" title="Minimize / Restore HUD">_</button>
+          <button type="button" class="crt-btn small" id="btn-hud-close" title="Hide HUD (re-open via View & Themes)">X</button>
+        </div>
+      </div>
+      <div class="hud-body" id="hud-jobs-list">
+        <div class="muted-label">Telemetry stream active. Waiting for agent/tool operations...</div>
+      </div>
+    </aside>
+
+    <!-- Modal Dialog -->
+    <div id="modal-backdrop" role="dialog" aria-modal="true">
+      <div id="modal-card" class="glass-panel">
+        <div class="hud-titlebar carbon-bar" style="cursor:default;">
+          <strong id="modal-title">Action</strong>
+          <button type="button" class="crt-btn small" id="btn-modal-close">X</button>
+        </div>
+        <div class="panel-card" id="modal-body"></div>
+      </div>
+    </div>
+
+    <div id="toast-stack" aria-live="polite"></div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
