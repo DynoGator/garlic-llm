@@ -253,3 +253,311 @@ def extract_json_tool_calls(text: str, allowed_names: set[str]) -> tuple[list[di
             break
 
     return calls, cleaned
+
+
+TRUNCATED_TOOL_CALL_NOTICE = "[Output truncated at max_tokens — partial tool call dropped]"
+
+_OPEN_TOOL_CALL_RE = re.compile(r"<tool_call\s*>", re.IGNORECASE)
+_CLOSE_TOOL_CALL_RE = re.compile(r"</tool_call\s*>", re.IGNORECASE)
+_PARTIAL_OPEN_TOOL_CALL_RE = re.compile(r"<tool_(?:c(?:a(?:l(?:l)?)?)?)?\b[^>]*$|<tool_call\b[^>]*$", re.IGNORECASE)
+_FUNCTION_BLOCK_RE = re.compile(
+    r"<function\s*=\s*([\"']?)([A-Za-z0-9_.\-]+)\1\s*>([\s\S]*?)</function\s*>",
+    re.IGNORECASE,
+)
+_OPEN_FUNCTION_RE = re.compile(r"<function\s*=\s*([\"']?)([A-Za-z0-9_.\-]+)\1\s*>", re.IGNORECASE)
+_CLOSE_FUNCTION_RE = re.compile(r"</function\s*>", re.IGNORECASE)
+_PARTIAL_OPEN_FUNCTION_RE = re.compile(r"<function\s*=\s*([\"']?)([A-Za-z0-9_.\-]*)$", re.IGNORECASE)
+_PARAM_BLOCK_RE = re.compile(
+    r"<parameter\s*=\s*([\"']?)([A-Za-z0-9_.\-]+)\1\s*>([\s\S]*?)</parameter\s*>",
+    re.IGNORECASE,
+)
+
+
+def _build_param_type_map(tools_schema: list[dict[str, Any]] | None) -> dict[str, dict[str, str]]:
+    mapping: dict[str, dict[str, str]] = {}
+    for tool in tools_schema or []:
+        fn = tool.get("function") or {}
+        fn_name = str(fn.get("name") or "").strip()
+        if not fn_name:
+            continue
+        props = (fn.get("parameters") or {}).get("properties") or {}
+        if isinstance(props, dict):
+            mapping[fn_name] = {
+                str(k): str(v.get("type", "string")).lower()
+                for k, v in props.items()
+                if isinstance(v, dict)
+            }
+    return mapping
+
+
+def _coerce_xml_param_value(raw_val: str, expected_type: str | None) -> Any:
+    val = re.sub(r"^\r?\n", "", raw_val, count=1)
+    val = re.sub(r"\r?\n$", "", val, count=1)
+    trimmed = val.strip()
+
+    if expected_type == "integer":
+        try:
+            return int(trimmed)
+        except ValueError:
+            return val
+    if expected_type == "number":
+        try:
+            return float(trimmed)
+        except ValueError:
+            return val
+    if expected_type == "boolean":
+        low = trimmed.lower()
+        if low in ("true", "1", "yes"):
+            return True
+        if low in ("false", "0", "no"):
+            return False
+        return val
+    if expected_type in ("object", "array") or (expected_type is None and trimmed[:1] in ("{", "[")):
+        try:
+            parsed = json.loads(trimmed)
+            if isinstance(parsed, (dict, list)):
+                return parsed
+        except Exception:
+            pass
+    return val
+
+
+def _make_openai_tool_call(name: str, arguments: dict[str, Any] | str) -> dict[str, Any]:
+    args_str = json.dumps(arguments, ensure_ascii=False) if isinstance(arguments, dict) else str(arguments)
+    return {
+        "id": f"call_{uuid.uuid4().hex[:10]}",
+        "type": "function",
+        "function": {"name": name, "arguments": args_str},
+    }
+
+
+def _parse_xml_function_blocks(
+    body: str,
+    allowed_names: set[str],
+    param_types: dict[str, dict[str, str]],
+) -> list[dict[str, Any]]:
+    calls: list[dict[str, Any]] = []
+    for fn_m in _FUNCTION_BLOCK_RE.finditer(body):
+        fn_name = fn_m.group(2).strip()
+        if fn_name not in allowed_names:
+            continue
+        fn_body = fn_m.group(3)
+        schema_for_fn = param_types.get(fn_name, {})
+        args: dict[str, Any] = {}
+        for p_m in _PARAM_BLOCK_RE.finditer(fn_body):
+            p_name = p_m.group(2).strip()
+            p_raw = p_m.group(3)
+            args[p_name] = _coerce_xml_param_value(p_raw, schema_for_fn.get(p_name))
+        calls.append(_make_openai_tool_call(fn_name, args))
+    return calls
+
+
+def _parse_json_inside_tool_call(body: str, allowed_names: set[str]) -> list[dict[str, Any]]:
+    candidate = body.strip()
+    if not candidate.startswith("{"):
+        return []
+    try:
+        parsed = json.loads(candidate)
+    except Exception:
+        return []
+    if not isinstance(parsed, dict):
+        return []
+    if isinstance(parsed.get("tool_call"), dict):
+        parsed = parsed["tool_call"]
+    fn_name = str(parsed.get("name") or "").strip()
+    if fn_name not in allowed_names:
+        return []
+    args = parsed.get("arguments") or {}
+    return [_make_openai_tool_call(fn_name, args)]
+
+
+def extract_qwen_xml_tool_calls(
+    text: str,
+    allowed_names: set[str],
+    tools_schema: list[dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], str, bool]:
+    """
+    Parse Qwen XML `<tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call>`
+    (and JSON-inside-<tool_call> or bare `<function=NAME>...</function>`) blocks.
+    Returns (openai_tool_calls, cleaned_visible_text, had_truncated_tool_call).
+    Any unclosed trailing `<tool_call>...` fragment is dropped and replaced with a clean notice.
+    """
+    if not text:
+        return [], text, False
+    low_text = text.lower()
+    if "<tool_call" not in low_text and "<function=" not in low_text:
+        return [], text, False
+
+    param_types = _build_param_type_map(tools_schema)
+    calls: list[dict[str, Any]] = []
+    visible_segments: list[str] = []
+    had_truncated = False
+
+    # 1. Process explicit <tool_call>...</tool_call> spans and unclosed trailing <tool_call>
+    pos = 0
+    while pos < len(text):
+        m_open = _OPEN_TOOL_CALL_RE.search(text, pos)
+        if not m_open:
+            tail = text[pos:]
+            m_part = _PARTIAL_OPEN_TOOL_CALL_RE.search(tail)
+            if m_part:
+                visible_segments.append(tail[: m_part.start()])
+                had_truncated = True
+            else:
+                visible_segments.append(tail)
+            break
+
+        visible_segments.append(text[pos : m_open.start()])
+        m_close = _CLOSE_TOOL_CALL_RE.search(text, m_open.end())
+        if not m_close:
+            had_truncated = True
+            break
+
+        body = text[m_open.end() : m_close.start()]
+        block_calls = _parse_xml_function_blocks(body, allowed_names, param_types)
+        if not block_calls:
+            block_calls = _parse_json_inside_tool_call(body, allowed_names)
+        calls.extend(block_calls)
+        pos = m_close.end()
+
+    remaining = "".join(visible_segments)
+
+    # 2. Also handle bare <function=ALLOWED_NAME>...</function> (or truncated bare <function=)
+    if "<function" in remaining.lower():
+        bare_segments: list[str] = []
+        bpos = 0
+        while bpos < len(remaining):
+            m_fn_open = _OPEN_FUNCTION_RE.search(remaining, bpos)
+            if not m_fn_open:
+                tail = remaining[bpos:]
+                m_part_fn = _PARTIAL_OPEN_FUNCTION_RE.search(tail)
+                if m_part_fn:
+                    partial_nm = m_part_fn.group(2).strip()
+                    if not partial_nm or any(n.startswith(partial_nm) for n in allowed_names):
+                        bare_segments.append(tail[: m_part_fn.start()])
+                        had_truncated = True
+                        break
+                bare_segments.append(tail)
+                break
+
+            fn_name = m_fn_open.group(2).strip()
+            if fn_name not in allowed_names:
+                bare_segments.append(remaining[bpos : m_fn_open.end()])
+                bpos = m_fn_open.end()
+                continue
+
+            bare_segments.append(remaining[bpos : m_fn_open.start()])
+            m_fn_close = _CLOSE_FUNCTION_RE.search(remaining, m_fn_open.end())
+            if not m_fn_close:
+                had_truncated = True
+                break
+
+            fn_slice = remaining[m_fn_open.start() : m_fn_close.end()]
+            calls.extend(_parse_xml_function_blocks(fn_slice, allowed_names, param_types))
+            bpos = m_fn_close.end()
+        remaining = "".join(bare_segments)
+
+    cleaned = re.sub(r"\n{3,}", "\n\n", remaining).strip()
+    if had_truncated:
+        cleaned = f"{cleaned}\n\n{TRUNCATED_TOOL_CALL_NOTICE}" if cleaned else TRUNCATED_TOOL_CALL_NOTICE
+
+    return calls, cleaned, had_truncated
+
+
+class ToolCallStreamFilter:
+    """
+    Stateful streaming filter that holds back Qwen XML `<tool_call>...</tool_call>`
+    (and bare `<function=ALLOWED>...</function>`) blocks during SSE streaming so
+    raw XML — including partial fragments cut off at max_tokens — never leaks to the UI.
+    """
+
+    def __init__(self, allowed_names: set[str]) -> None:
+        self.allowed_names = set(allowed_names)
+        self.raw_text: str = ""
+        self._buf: str = ""
+        self._in_block: str | None = None
+
+    def feed(self, chunk: str) -> str:
+        if not chunk:
+            return ""
+        self.raw_text += chunk
+        self._buf += chunk
+        emitted: list[str] = []
+
+        while self._buf:
+            if self._in_block == "tool_call":
+                m_close = _CLOSE_TOOL_CALL_RE.search(self._buf)
+                if not m_close:
+                    break
+                self._buf = self._buf[m_close.end() :]
+                self._in_block = None
+                continue
+
+            if self._in_block == "function":
+                m_close = _CLOSE_FUNCTION_RE.search(self._buf)
+                if not m_close:
+                    break
+                self._buf = self._buf[m_close.end() :]
+                self._in_block = None
+                continue
+
+            m_tc = _OPEN_TOOL_CALL_RE.search(self._buf)
+            m_fn: re.Match[str] | None = None
+            for cand in _OPEN_FUNCTION_RE.finditer(self._buf):
+                if cand.group(2).strip() in self.allowed_names:
+                    m_fn = cand
+                    break
+
+            chosen: tuple[str, re.Match[str]] | None = None
+            if m_tc and m_fn:
+                chosen = ("tool_call", m_tc) if m_tc.start() <= m_fn.start() else ("function", m_fn)
+            elif m_tc:
+                chosen = ("tool_call", m_tc)
+            elif m_fn:
+                chosen = ("function", m_fn)
+
+            if chosen is not None:
+                kind, match = chosen
+                if match.start() > 0:
+                    emitted.append(self._buf[: match.start()])
+                self._buf = self._buf[match.end() :]
+                self._in_block = kind
+                continue
+
+            # Hold back a trailing partial `<tool_call` or `<function=` prefix across chunks
+            last_lt = self._buf.rfind("<")
+            if last_lt != -1:
+                tail = self._buf[last_lt:]
+                low_tail = tail.lower()
+                if len(tail) < 80 and (
+                    "<tool_call>".startswith(low_tail)
+                    or low_tail.startswith("<tool_call")
+                    or "<function=".startswith(low_tail)
+                    or low_tail.startswith("<function=")
+                ):
+                    if last_lt > 0:
+                        emitted.append(self._buf[:last_lt])
+                    self._buf = tail
+                    break
+
+            emitted.append(self._buf)
+            self._buf = ""
+            break
+
+        return "".join(emitted)
+
+    def flush(self) -> str:
+        if self._in_block is not None:
+            self._buf = ""
+            return ""
+        low = self._buf.lower()
+        if (
+            _PARTIAL_OPEN_TOOL_CALL_RE.match(self._buf)
+            or _PARTIAL_OPEN_FUNCTION_RE.match(self._buf)
+            or (len(low) >= 6 and "<function=".startswith(low))
+        ):
+            self._buf = ""
+            return ""
+        rem = self._buf
+        self._buf = ""
+        return rem

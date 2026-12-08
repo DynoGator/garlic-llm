@@ -39,7 +39,7 @@ fail() { echo -e "  ${C_RED}[FAIL]${C_RESET} $*" >&2; exit 1; }
 trap 'echo -e "\n  ${C_RED}[FAIL]${C_RESET} Installer aborted on line ${LINENO}. Run bash scripts/doctor.sh for diagnostics." >&2' ERR
 
 echo "======================================================================"
-echo " Garlic LLM Host Control Plane — Automated Installer (v1.0.0)"
+echo " Garlic LLM Host Control Plane — Automated Installer (v1.0.1)"
 echo " Repository : ${REPO_ROOT}"
 echo " Config Dir : ${CONFIG_DIR}"
 echo " Memory Dir : ${DEFAULT_LLM_HOME}"
@@ -129,6 +129,11 @@ if [[ ! -f "${DEFAULT_LLM_HOME}/CORE.md" ]]; then
 # Local Control Plane Core Directives
 You are an engineering assistant powered by a local PS4 Pro Garlic LLM inference node and orchestrated by the Host Control Plane.
 Use `rag_search`, `run_shell`, `web_search`, `web_interact`, `delegate_llm`, and `delegate_agy` concisely while respecting dynamic context window budgets.
+
+## Operational Tool Rules
+1. When asked about DynoGator GitHub repos, read `~/Desktop/memory/technical_docs/github_profile_index.md` or use `rag_search` FIRST—only run `sync_github` if the user asks to refresh or a repo is missing.
+2. Emit at most **1–3 tool calls per turn** with concise arguments to stay well inside local output token limits.
+3. Never manually re-save synced GitHub repo summaries with `rag_add_note` unless the user asks to store a custom note.
 EOF
 fi
 "${VENV_DIR}/bin/python" -c "

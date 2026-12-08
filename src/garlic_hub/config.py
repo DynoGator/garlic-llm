@@ -231,7 +231,7 @@ class ConfigManager:
                     "reasoning_tag": str(defaults.get("reasoning_tag", "auto")),
                     "temperature": float(defaults.get("default_temperature", 0.6)),
                     "top_p": float(defaults.get("default_top_p", 0.95)),
-                    "max_output": int(defaults.get("default_max_output", 1024)),
+                    "max_output": int(defaults.get("default_max_output", 2048)),
                     "supports_thinking_kwarg": bool(defaults.get("supports_thinking_kwarg", True)),
                 }
                 profiles[model_id] = existing
@@ -252,7 +252,7 @@ class ConfigManager:
                 "reasoning_tag": str(defaults.get("reasoning_tag", "auto")),
                 "temperature": float(defaults.get("default_temperature", 0.6)),
                 "top_p": float(defaults.get("default_top_p", 0.95)),
-                "max_output": int(defaults.get("default_max_output", 1024)),
+                "max_output": int(defaults.get("default_max_output", 2048)),
                 "supports_thinking_kwarg": bool(defaults.get("supports_thinking_kwarg", True)),
             }
 

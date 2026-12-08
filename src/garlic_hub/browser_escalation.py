@@ -50,7 +50,7 @@ def _find_chromium_executable() -> str | None:
     return None
 
 
-def _clean_html_to_structured(html: str, max_chars: int = 16000) -> tuple[str, list[str], str]:
+def _clean_html_to_structured(html: str, max_chars: int = 32000) -> tuple[str, list[str], str]:
     soup = BeautifulSoup(html or "", "html.parser")
     title = (soup.title.string.strip() if (soup.title and soup.title.string) else "").strip()
 
@@ -215,7 +215,7 @@ class BrowserEscalationService:
         action: str = "extract",
         selector: str = "",
         value: str = "",
-        word_cap: int = 450,
+        word_cap: int = 350,
     ) -> dict[str, Any]:
         caps = detect_platform()
         if not (caps.has_playwright_pkg and caps.has_chromium_binary):
@@ -321,9 +321,10 @@ class BrowserEscalationService:
                     parts.append(f"Screenshot: {screenshot_path} ({screenshot_url})")
                 parts.append("\nExtracted Text:\n" + (clean_body or "(no readable text extracted)"))
 
+                effective_word_cap = max(50, min(int(word_cap), 350))
                 summary = cap_tool_output(
                     "\n".join(parts),
-                    word_cap=word_cap,
+                    word_cap=effective_word_cap,
                     overflow_dir=self.cfg.llm_home / "tmp",
                     prefix="web_interact",
                 )

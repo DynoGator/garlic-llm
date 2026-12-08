@@ -14,9 +14,13 @@ tool_calling_mode = "auto"
 reasoning_tag = "auto"
 default_temperature = 0.6
 default_top_p = 0.95
-default_max_output = 1024
+default_max_output = 2048
 supports_thinking_kwarg = true
 
 [profiles]
 # Per-model overrides are keyed by the dynamic model ID returned by the PS4 Pro's /v1/models endpoint.
 # Leave empty by default so any loaded PS4 model is auto-detected and profiled without assumptions.
+# Example per-model override:
+# [profiles."Qwen3.5-9B-abliterated-wangzhang"]
+# max_output = 2048
+# tool_calling_mode = "auto"

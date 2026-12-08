@@ -630,7 +630,7 @@
       $("#prof-ctx").value = prof.context_length || ps4.context_length || 16384;
     }
     if (document.activeElement !== $("#prof-max-out") && $("#prof-max-out")) {
-      $("#prof-max-out").value = prof.max_output || 1024;
+      $("#prof-max-out").value = prof.max_output || 2048;
     }
     if (document.activeElement !== $("#prof-tool-mode") && $("#prof-tool-mode")) {
       $("#prof-tool-mode").value = prof.tool_calling_mode || "auto";
@@ -1666,7 +1666,7 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
           body: {
             model_id: state.ps4.active_model_id,
             context_length: parseInt($("#prof-ctx")?.value || "16384", 10),
-            max_output: parseInt($("#prof-max-out")?.value || "1024", 10),
+            max_output: parseInt($("#prof-max-out")?.value || "2048", 10),
             tool_calling_mode: $("#prof-tool-mode")?.value || "auto",
             reasoning_tag: $("#prof-reasoning-tag")?.value || "auto",
           },

@@ -172,7 +172,7 @@ OPENAI_TOOLS_SCHEMA: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "sync_github",
-            "description": "Sync a GitHub user's repositories and READMEs into local RAG memory.",
+            "description": "Sync a GitHub user's repositories into ~/Desktop/memory/technical_docs/github_repos/<repo_name>.md and rag.db. Only run if missing or user asks to refresh.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -281,7 +281,7 @@ class ToolDispatcher:
                 return cap_tool_output(combined, word_cap=word_cap, overflow_dir=self.overflow_dir, prefix="shell")
 
             if name == "read_file":
-                target = expand_path(str(args.get("path", "")))
+                target = expand_path(str(args.get("path", "")).strip())
                 if not target.is_file():
                     return f"File not found: {target}"
                 start_ln = max(1, int(args.get("start_line", 1)))
@@ -295,10 +295,15 @@ class ToolDispatcher:
                 )
 
             if name == "write_file":
-                target = expand_path(str(args.get("path", "")))
+                target = expand_path(str(args.get("path", "")).strip())
                 target.parent.mkdir(parents=True, exist_ok=True)
                 content = str(args.get("content", ""))
-                append = bool(args.get("append", False))
+                raw_append = args.get("append", False)
+                append = (
+                    raw_append.strip().lower() in ("true", "1", "yes")
+                    if isinstance(raw_append, str)
+                    else bool(raw_append)
+                )
                 mode = "a" if append else "w"
                 with target.open(mode, encoding="utf-8") as f:
                     f.write(content)
@@ -320,7 +325,7 @@ class ToolDispatcher:
                     action=str(args.get("action", "extract")),
                     selector=str(args.get("selector", "")),
                     value=str(args.get("value", "")),
-                    word_cap=word_cap,
+                    word_cap=min(word_cap, 350),
                 )
                 return str(res.get("summary") if res.get("ok") else f"web_interact error: {res.get('error')}")
 
@@ -339,12 +344,31 @@ class ToolDispatcher:
 
             if name == "sync_github":
                 res = await self.memory.run_sync_github(username=str(args.get("username", "DynoGator")))
-                return cap_tool_output(
+                if res.get("ok") is False:
+                    err = res.get("error") or res.get("output") or str(res)
+                    return cap_tool_output(
+                        f"sync_github failed: {err}",
+                        word_cap=word_cap,
+                        overflow_dir=self.overflow_dir,
+                        prefix="github_sync",
+                    )
+                default_home = expand_path("~/Desktop/memory")
+                base_display = "~/Desktop/memory" if self.cfg.llm_home == default_home else str(self.cfg.llm_home)
+                guidance = (
+                    f"Index file path: {base_display}/technical_docs/github_profile_index.md\n"
+                    f"Repo file pattern: {base_display}/technical_docs/github_repos/<repo_name>.md "
+                    "(flat files — there are NO <repo>/README.md subfolders)\n"
+                    "Already indexed in rag.db. Use rag_search or read_file on these .md files—"
+                    "do NOT scrape GitHub with web_interact or re-save with rag_add_note."
+                )
+                body_cap = max(80, word_cap - len(guidance.split()) - 4)
+                body = cap_tool_output(
                     res.get("output") or str(res),
-                    word_cap=word_cap,
+                    word_cap=body_cap,
                     overflow_dir=self.overflow_dir,
                     prefix="github_sync",
                 )
+                return f"{body}\n\n{guidance}"
 
             if name == "delegate_llm":
                 res = await self.browser.delegate_llm(

@@ -24,12 +24,16 @@ from fastapi.staticfiles import StaticFiles
 
 from platform_adapters import detect_platform, get_accelerator
 
+from . import __version__
 from .agy_bridge import AgyBridge
 from .browser_escalation import BrowserEscalationService
 from .budget import (
+    TRUNCATED_TOOL_CALL_NOTICE,
     ReasoningStreamParser,
+    ToolCallStreamFilter,
     build_json_fallback_tool_prompt,
     extract_json_tool_calls,
+    extract_qwen_xml_tool_calls,
     trim_conversation_to_budget,
 )
 from .config import ConfigManager, expand_path
@@ -89,7 +93,7 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
 
     app = FastAPI(
         title="Garlic LLM Control Plane",
-        version="1.0.0",
+        version=__version__,
         lifespan=lifespan,
     )
 
@@ -130,7 +134,7 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
     async def api_health() -> dict[str, Any]:
         return {
             "status": "ok",
-            "version": "1.0.0",
+            "version": __version__,
             "ps4": ps4.status_dict(),
             "telemetry_enabled": telemetry.enabled,
             "running_jobs": telemetry.running_count,
@@ -452,7 +456,7 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
             action=str(body.get("action") or "extract"),
             selector=str(body.get("selector") or ""),
             value=str(body.get("value") or ""),
-            word_cap=int(body.get("word_cap") or ps4.active_profile.get("tool_word_cap", 450)),
+            word_cap=min(350, int(body.get("word_cap") or ps4.active_profile.get("tool_word_cap", 350))),
         )
 
     @app.get("/api/web/screenshots/{filename}")
@@ -532,6 +536,15 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
             if core_path.is_file()
             else "You are a local AI engineering assistant orchestrated by the Garlic LLM Host Control Plane."
         )
+        operational_rules = (
+            "## Operational Tool Rules\n"
+            "1. When asked about DynoGator GitHub repos, read `~/Desktop/memory/technical_docs/github_profile_index.md` "
+            "or use `rag_search` FIRST—only run `sync_github` if the user asks to refresh or a repo is missing.\n"
+            "2. Emit at most **1–3 tool calls per turn** with concise arguments to stay well inside local output token limits.\n"
+            "3. Never manually re-save synced GitHub repo summaries with `rag_add_note` unless the user asks to store a custom note."
+        )
+        if "github_profile_index.md" not in core_text:
+            core_text = f"{core_text}\n\n{operational_rules}"
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
         header = (
             f"{core_text}\n\n"
@@ -635,7 +648,7 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
 
             use_json_fallback = effective_tool_mode == "json_fallback"
             temperature = float(req_temp if req_temp is not None else profile.get("temperature", 0.6))
-            max_out = int(req_max_tokens if req_max_tokens is not None else profile.get("max_output", 1024))
+            max_out = int(req_max_tokens if req_max_tokens is not None else profile.get("max_output", 2048))
             word_cap = int(profile.get("tool_word_cap", 450))
             reasoning_mode = str(profile.get("reasoning_tag", "auto")) if thinking_enabled else "auto"
 
@@ -702,6 +715,7 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
                         payload["chat_template_kwargs"] = {"enable_thinking": thinking_enabled}
 
                     parser = ReasoningStreamParser(mode=reasoning_mode)
+                    tool_filter = ToolCallStreamFilter(ALLOWED_TOOL_NAMES) if effective_tool_mode != "none" else None
                     visible_parts: list[str] = []
                     reasoning_parts: list[str] = []
                     tool_calls_acc: dict[int, dict[str, Any]] = {}
@@ -778,8 +792,10 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
                                                     reasoning_parts.append(piece_txt)
                                                     yield _sse_pack({"type": "reasoning_delta", "text": piece_txt})
                                                 else:
-                                                    visible_parts.append(piece_txt)
-                                                    yield _sse_pack({"type": "content_delta", "text": piece_txt})
+                                                    emit_txt = tool_filter.feed(piece_txt) if tool_filter else piece_txt
+                                                    if emit_txt:
+                                                        visible_parts.append(emit_txt)
+                                                        yield _sse_pack({"type": "content_delta", "text": emit_txt})
 
                                         # 3. Native OpenAI streamed tool_calls
                                         tcs = delta.get("tool_calls")
@@ -814,8 +830,16 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
                             reasoning_parts.append(piece_txt)
                             yield _sse_pack({"type": "reasoning_delta", "text": piece_txt})
                         else:
-                            visible_parts.append(piece_txt)
-                            yield _sse_pack({"type": "content_delta", "text": piece_txt})
+                            emit_txt = tool_filter.feed(piece_txt) if tool_filter else piece_txt
+                            if emit_txt:
+                                visible_parts.append(emit_txt)
+                                yield _sse_pack({"type": "content_delta", "text": emit_txt})
+
+                    if tool_filter:
+                        tail_txt = tool_filter.flush()
+                        if tail_txt:
+                            visible_parts.append(tail_txt)
+                            yield _sse_pack({"type": "content_delta", "text": tail_txt})
 
                     gen_elapsed = max(0.05, time.perf_counter() - t_start)
                     tps = round(chunk_count / gen_elapsed, 2) if chunk_count > 0 else 0.0
@@ -833,15 +857,40 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
                     )
 
                     assistant_text = "".join(visible_parts).strip()
+                    raw_content_text = (tool_filter.raw_text if tool_filter else assistant_text).strip()
                     reasoning_text = "".join(reasoning_parts).strip()
                     ordered_tool_calls = [tool_calls_acc[k] for k in sorted(tool_calls_acc.keys())]
 
-                    # Check JSON prompt-fallback tool calls if no native tool_calls were emitted
-                    if not ordered_tool_calls and effective_tool_mode in ("auto", "json_fallback"):
-                        fb_calls, cleaned_text = extract_json_tool_calls(assistant_text, ALLOWED_TOOL_NAMES)
-                        if fb_calls:
-                            ordered_tool_calls = fb_calls
-                            assistant_text = cleaned_text
+                    if effective_tool_mode != "none":
+                        # Parse Qwen XML <tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call>
+                        # and safely strip any truncated trailing fragment if max_tokens clipped mid-call.
+                        xml_calls, xml_cleaned, had_truncated_xml = extract_qwen_xml_tool_calls(
+                            raw_content_text,
+                            ALLOWED_TOOL_NAMES,
+                            tools_schema=OPENAI_TOOLS_SCHEMA,
+                        )
+                        if xml_calls or had_truncated_xml:
+                            if xml_calls:
+                                ordered_tool_calls.extend(xml_calls)
+                            if had_truncated_xml:
+                                streamed_so_far = "".join(visible_parts)
+                                if not streamed_so_far.strip():
+                                    notice_delta = TRUNCATED_TOOL_CALL_NOTICE
+                                elif streamed_so_far.endswith("\n\n"):
+                                    notice_delta = TRUNCATED_TOOL_CALL_NOTICE
+                                elif streamed_so_far.endswith("\n"):
+                                    notice_delta = "\n" + TRUNCATED_TOOL_CALL_NOTICE
+                                else:
+                                    notice_delta = "\n\n" + TRUNCATED_TOOL_CALL_NOTICE
+                                yield _sse_pack({"type": "content_delta", "text": notice_delta})
+                            assistant_text = xml_cleaned
+
+                        # Check JSON prompt-fallback tool calls if no native or XML tool_calls were emitted
+                        if not ordered_tool_calls and effective_tool_mode in ("auto", "json_fallback"):
+                            fb_calls, cleaned_text = extract_json_tool_calls(assistant_text, ALLOWED_TOOL_NAMES)
+                            if fb_calls:
+                                ordered_tool_calls = fb_calls
+                                assistant_text = cleaned_text
 
                     assistant_record: dict[str, Any] = {
                         "role": "assistant",
