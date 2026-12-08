@@ -1,0 +1,85 @@
+{
+  "providers": {
+    "kimi": {
+      "label": "Kimi (Moonshot Web)",
+      "url": "https://www.kimi.com/",
+      "login_check_selectors": [
+        "div[contenteditable='true']",
+        "textarea"
+      ],
+      "logged_out_indicators": [
+        "button:has-text('Log in')",
+        "button:has-text('Sign in')"
+      ],
+      "input_selectors": [
+        "div[contenteditable='true']",
+        "textarea[placeholder]",
+        "textarea"
+      ],
+      "submit_selectors": [
+        "button[type='submit']",
+        "div[class*='send-button']",
+        "button[aria-label*='Send']"
+      ],
+      "response_selectors": [
+        "div[class*='markdown']",
+        "div[class*='segment-content']",
+        "article"
+      ]
+    },
+    "gemini": {
+      "label": "Google Gemini (Web Subscription)",
+      "url": "https://gemini.google.com/app",
+      "login_check_selectors": [
+        "div.ql-editor[contenteditable='true']",
+        "rich-textarea div[contenteditable='true']"
+      ],
+      "logged_out_indicators": [
+        "a[href*='ServiceLogin']",
+        "button:has-text('Sign in')"
+      ],
+      "input_selectors": [
+        "div.ql-editor[contenteditable='true']",
+        "rich-textarea div[contenteditable='true']",
+        "div[contenteditable='true']"
+      ],
+      "submit_selectors": [
+        "button.send-button",
+        "button[aria-label*='Send message']",
+        "button[aria-label*='Send']"
+      ],
+      "response_selectors": [
+        "message-content",
+        "model-response .markdown",
+        "div.markdown"
+      ]
+    },
+    "grok": {
+      "label": "xAI Grok (Web Subscription)",
+      "url": "https://grok.com/",
+      "login_check_selectors": [
+        "textarea",
+        "div[contenteditable='true']"
+      ],
+      "logged_out_indicators": [
+        "a[href*='sign-in']",
+        "button:has-text('Sign in')"
+      ],
+      "input_selectors": [
+        "textarea[aria-label]",
+        "textarea",
+        "div[contenteditable='true']"
+      ],
+      "submit_selectors": [
+        "button[type='submit']",
+        "button[aria-label*='Submit']",
+        "button[aria-label*='Send']"
+      ],
+      "response_selectors": [
+        "div.message-bubble",
+        "div[class*='prose']",
+        "article"
+      ]
+    }
+  }
+}

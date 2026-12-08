@@ -1,0 +1,22 @@
+# Model-Agnostic PS4 Pro Compatibility Profiles
+# Active model ID & context window are discovered dynamically from /v1/models (and /props or /health).
+# Unknown models automatically inherit [defaults] and persist an editable profile in ~/.config/garlic-hub/models.toml.
+
+[defaults]
+fallback_context_length = 16384
+context_safety_ratio = 0.88
+min_tool_word_cap = 280
+max_tool_word_cap = 800
+tool_word_ratio = 0.032
+# tool_calling_mode: "auto" (tries native OpenAI tools, auto-falls back to JSON prompt mode), "native", or "json_fallback"
+tool_calling_mode = "auto"
+# reasoning_tag: "auto" (detects <think> or <thought>), "think", "thought", or "none"
+reasoning_tag = "auto"
+default_temperature = 0.6
+default_top_p = 0.95
+default_max_output = 1024
+supports_thinking_kwarg = true
+
+[profiles]
+# Per-model overrides are keyed by the dynamic model ID returned by the PS4 Pro's /v1/models endpoint.
+# Leave empty by default so any loaded PS4 model is auto-detected and profiled without assumptions.

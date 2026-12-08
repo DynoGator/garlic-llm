@@ -1,0 +1,41 @@
+# Garlic LLM Control Plane — Default Configuration
+# User overrides live outside the repository at ~/.config/garlic-hub/config.toml
+
+[ps4]
+# Auto-detected from ~/Desktop/Garlic_PS4_Start.desktop when auto_detect_from_desktop = true
+host = "192.168.8.50"
+port = 8080
+auto_detect_from_desktop = true
+poll_interval_sec = 8.0
+request_timeout_sec = 180.0
+
+[server]
+host = "0.0.0.0"
+port = 8787
+afterglow_port = 8000
+log_level = "info"
+
+[paths]
+llm_home = "~/Desktop/memory"
+config_dir = "~/.config/garlic-hub"
+browser_profile = "~/.config/garlic-hub/browser_profile"
+desktop_start_launcher = "~/Desktop/Garlic_PS4_Start.desktop"
+desktop_stop_launcher = "~/Desktop/Garlic_PS4_Stop.desktop"
+
+[telemetry]
+enabled_by_default = true
+proc_poll_ms = 750
+max_jobs = 150
+max_log_lines = 400
+
+[agy]
+binary = "agy"
+default_mode = "accept-edits"
+workspace = "~/Desktop/memory"
+summary_word_cap = 420
+timeout_sec = 240.0
+
+[browser]
+headless_for_tools = true
+cdp_url = ""
+navigation_timeout_ms = 30000

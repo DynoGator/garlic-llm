@@ -1,11 +1,60 @@
-# build output
+# Upstream PS4 C/OpenCL build output
 build/
 __pycache__/
 *.pyc
+*.pyo
 shaders/*.o
 
-# tools and data that are downloaded, not part of the repository
+# Upstream downloaded assets (not part of git repo)
 toolchain/
 models/
 third_party/
 pc/fonts_libres/
+
+# Control Plane virtual environments (PEP 668 isolated)
+.venv/
+venv/
+ENV/
+
+# Strict OPSEC: Databases, sessions, backups, browser profiles & user prefs
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+sessions/
+backups/
+browser_profile/
+ui_prefs.json
+
+# Secrets, tokens, credentials & environment overrides
+.env
+.env.*
+*token*
+*Token*
+*TOKEN*
+*secret*
+*Secret*
+*SECRET*
+*credential*
+*cookies*
+auth*.json
+*.pem
+*.key
+gitauthtoken*
+
+# Runtime logs, screenshots, caches & test artifacts
+*.log
+logs/
+tmp/
+screenshots/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+playwright-report/
+test-results/
+dist/
+*.egg-info/
