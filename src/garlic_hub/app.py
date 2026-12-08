@@ -1,0 +1,944 @@
+"""
+Garlic LLM Host Control Plane — FastAPI Application & Model-Agnostic SSE Router.
+Connects to any model running on the PS4 Pro's OpenAI-compatible inference engine,
+orchestrating local SQLite FTS5 RAG, strict per-turn session autosave, live /proc
+telemetry, Playwright webpage interaction, zero-key web LLM escalation, and AGY CLI.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+from urllib.parse import unquote
+
+import httpx
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+
+from platform_adapters import detect_platform, get_accelerator
+
+from .agy_bridge import AgyBridge
+from .browser_escalation import BrowserEscalationService
+from .budget import (
+    ReasoningStreamParser,
+    build_json_fallback_tool_prompt,
+    extract_json_tool_calls,
+    trim_conversation_to_budget,
+)
+from .config import ConfigManager, expand_path
+from .lifecycle import LifecycleService
+from .memory_rag import MemoryRAGService
+from .ps4_adapter import PS4Adapter
+from .sessions import SessionManager, is_valid_thread_id
+from .telemetry import TelemetryManager
+from .tools import ALLOWED_TOOL_NAMES, OPENAI_TOOLS_SCHEMA, ToolDispatcher
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+REF_SESSION_RE = re.compile(r"\[Ref Session:\s*([A-Za-z0-9_:\-]+)\]")
+
+
+def _sse_pack(payload: dict[str, Any]) -> str:
+    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+def create_app(config_dir: Path | None = None) -> FastAPI:
+    cfg = ConfigManager(config_dir=config_dir)
+    ui_prefs = cfg.load_ui_prefs()
+    telemetry_default = bool(ui_prefs.get("telemetry_enabled", cfg.data["telemetry"].get("enabled_by_default", True)))
+
+    telemetry = TelemetryManager(
+        enabled=telemetry_default,
+        poll_ms=int(cfg.data["telemetry"].get("proc_poll_ms", 750)),
+        max_jobs=int(cfg.data["telemetry"].get("max_jobs", 150)),
+        max_logs=int(cfg.data["telemetry"].get("max_log_lines", 400)),
+    )
+    memory = MemoryRAGService(cfg=cfg, telemetry=telemetry)
+    sessions = SessionManager(sessions_dir=cfg.sessions_dir, on_index_trigger=lambda: memory.ingest_sync())
+    ps4 = PS4Adapter(cfg=cfg, telemetry=telemetry)
+    browser = BrowserEscalationService(cfg=cfg, telemetry=telemetry)
+    agy = AgyBridge(cfg=cfg, telemetry=telemetry)
+    tools = ToolDispatcher(cfg=cfg, telemetry=telemetry, memory=memory, browser=browser, agy=agy)
+    lifecycle = LifecycleService(cfg=cfg, telemetry=telemetry, ps4=ps4, memory=memory)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        # Non-destructive migration of legacy thr_*.json sessions if running against default user home
+        legacy_threads = expand_path("~/garlic-llm-tools/nukbox-hub/threads")
+        if config_dir is None and legacy_threads.is_dir():
+            try:
+                sessions.import_legacy_threads(legacy_threads)
+            except Exception:
+                pass
+        try:
+            memory.ingest_sync()
+        except Exception:
+            pass
+        await ps4.probe(force=True, emit_swap_job=True)
+        ps4.start_background_monitor()
+        try:
+            yield
+        finally:
+            ps4.stop_background_monitor()
+
+    app = FastAPI(
+        title="Garlic LLM Control Plane",
+        version="1.0.0",
+        lifespan=lifespan,
+    )
+
+    app.state.cfg = cfg
+    app.state.telemetry = telemetry
+    app.state.memory = memory
+    app.state.sessions = sessions
+    app.state.ps4 = ps4
+    app.state.browser = browser
+    app.state.agy = agy
+    app.state.tools = tools
+    app.state.lifecycle = lifecycle
+
+    if STATIC_DIR.is_dir():
+        app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    # ------------------------------------------------------------------
+    # PWA Frontend Routes
+    # ------------------------------------------------------------------
+    @app.get("/", response_class=HTMLResponse)
+    async def index_page() -> Response:
+        idx = STATIC_DIR / "index.html"
+        if not idx.is_file():
+            return HTMLResponse("<h1>Garlic LLM Control Plane</h1><p>Static UI missing.</p>", status_code=200)
+        return FileResponse(idx, media_type="text/html")
+
+    @app.get("/manifest.json")
+    async def pwa_manifest() -> FileResponse:
+        mf = STATIC_DIR / "manifest.json"
+        if not mf.is_file():
+            raise HTTPException(status_code=404, detail="manifest.json not found")
+        return FileResponse(mf, media_type="application/manifest+json")
+
+    # ------------------------------------------------------------------
+    # Health, Platform, Configuration & UI Theme Preferences
+    # ------------------------------------------------------------------
+    @app.get("/api/health")
+    async def api_health() -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "version": "1.0.0",
+            "ps4": ps4.status_dict(),
+            "telemetry_enabled": telemetry.enabled,
+            "running_jobs": telemetry.running_count,
+        }
+
+    @app.get("/api/platform")
+    async def api_platform() -> dict[str, Any]:
+        caps = detect_platform()
+        accel = get_accelerator()
+        return {
+            "capabilities": caps.to_dict(),
+            "accelerator": accel.status(),
+        }
+
+    @app.get("/api/config")
+    async def api_get_config() -> dict[str, Any]:
+        return {
+            "config": cfg.data,
+            "models": cfg.models_cfg,
+            "ps4_status": ps4.status_dict(),
+            "agy": agy.status(),
+        }
+
+    @app.put("/api/config")
+    async def api_update_config(request: Request) -> dict[str, Any]:
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="Expected JSON object")
+
+        ps4_patch = body.get("ps4")
+        if isinstance(ps4_patch, dict):
+            host = str(ps4_patch.get("host", cfg.ps4_host)).strip()
+            port = int(ps4_patch.get("port", cfg.ps4_port))
+            cfg.update_ps4_endpoint(host, port)
+            if "poll_interval_sec" in ps4_patch:
+                cfg.data["ps4"]["poll_interval_sec"] = max(2.5, float(ps4_patch["poll_interval_sec"]))
+                cfg.save_config()
+
+        paths_patch = body.get("paths")
+        if isinstance(paths_patch, dict) and paths_patch.get("llm_home"):
+            cfg.data["paths"]["llm_home"] = str(paths_patch["llm_home"]).strip()
+            cfg.save_config()
+            sessions.sessions_dir = cfg.sessions_dir
+            memory.ensure_initialized()
+
+        agy_patch = body.get("agy")
+        if isinstance(agy_patch, dict):
+            for k in ("default_mode", "workspace", "summary_word_cap", "timeout_sec"):
+                if k in agy_patch:
+                    cfg.data["agy"][k] = agy_patch[k]
+            cfg.save_config()
+
+        browser_patch = body.get("browser")
+        if isinstance(browser_patch, dict):
+            for k in ("headless_for_tools", "cdp_url", "navigation_timeout_ms"):
+                if k in browser_patch:
+                    cfg.data["browser"][k] = browser_patch[k]
+            cfg.save_config()
+
+        new_ps4 = await ps4.probe(force=True, emit_swap_job=True)
+        return {"ok": True, "config": cfg.data, "ps4_status": new_ps4}
+
+    @app.get("/api/ui-prefs")
+    async def api_get_ui_prefs() -> dict[str, Any]:
+        prefs = cfg.load_ui_prefs()
+        prefs["telemetry_enabled"] = telemetry.enabled
+        return prefs
+
+    @app.put("/api/ui-prefs")
+    async def api_put_ui_prefs(request: Request) -> dict[str, Any]:
+        patch = await request.json()
+        if not isinstance(patch, dict):
+            raise HTTPException(status_code=400, detail="Expected JSON object")
+        if "telemetry_enabled" in patch:
+            telemetry.set_enabled(bool(patch["telemetry_enabled"]))
+        saved = cfg.save_ui_prefs(patch)
+        saved["telemetry_enabled"] = telemetry.enabled
+        return saved
+
+    @app.post("/api/ui-prefs/reset")
+    async def api_reset_ui_prefs() -> dict[str, Any]:
+        prefs = cfg.reset_ui_prefs()
+        telemetry.set_enabled(bool(prefs.get("telemetry_enabled", True)))
+        return prefs
+
+    # ------------------------------------------------------------------
+    # Model-Agnostic PS4 Pro Status, Resync & Per-Model Profile Controls
+    # ------------------------------------------------------------------
+    @app.get("/api/ps4/status")
+    async def api_ps4_status() -> dict[str, Any]:
+        return ps4.status_dict()
+
+    @app.post("/api/ps4/resync")
+    async def api_ps4_resync() -> dict[str, Any]:
+        return await ps4.probe(force=True, emit_swap_job=True)
+
+    @app.put("/api/ps4/profile")
+    async def api_ps4_update_profile(request: Request) -> dict[str, Any]:
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="Expected JSON object")
+        model_id = str(body.get("model_id") or ps4.active_model_id).strip()
+        if not model_id or model_id == "disconnected":
+            raise HTTPException(status_code=400, detail="No active PS4 model ID to update.")
+        updated_prof = cfg.update_model_profile(model_id, body)
+        if model_id == ps4.active_model_id:
+            ps4.active_profile = updated_prof
+        return {"ok": True, "model_id": model_id, "profile": updated_prof, "ps4": ps4.status_dict()}
+
+    # ------------------------------------------------------------------
+    # Per-Turn Session Autosave & History Management (Colon-Safe IDs)
+    # ------------------------------------------------------------------
+    @app.get("/api/sessions")
+    async def api_list_sessions(q: str = Query(default="")) -> dict[str, Any]:
+        return {"sessions": sessions.list_sessions(query=q)}
+
+    @app.post("/api/sessions")
+    async def api_save_session(request: Request) -> dict[str, Any]:
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="Expected JSON object")
+        raw_tid = body.get("id") or body.get("thread_id")
+        tid = unquote(str(raw_tid)) if raw_tid else None
+        doc = sessions.save_session(
+            messages=body.get("messages") or [],
+            thread_id=tid,
+            title=body.get("title"),
+            active_model_id=body.get("active_model_id") or ps4.active_model_id,
+            metadata=body.get("metadata"),
+        )
+        return {"ok": True, "session": doc}
+
+    @app.get("/api/sessions/{thread_id:path}/export.md", response_class=PlainTextResponse)
+    async def api_export_session_md(thread_id: str) -> PlainTextResponse:
+        tid = unquote(thread_id)
+        md = sessions.get_session_markdown(tid)
+        if md is None:
+            raise HTTPException(status_code=404, detail=f"Session not found: {tid}")
+        return PlainTextResponse(
+            content=md,
+            headers={"Content-Disposition": f'attachment; filename="{tid}.md"'},
+        )
+
+    @app.get("/api/sessions/{thread_id:path}/export.json")
+    async def api_export_session_json(thread_id: str) -> dict[str, Any]:
+        tid = unquote(thread_id)
+        doc = sessions.get_session(tid)
+        if doc is None:
+            raise HTTPException(status_code=404, detail=f"Session not found: {tid}")
+        return doc
+
+    @app.put("/api/sessions/{thread_id:path}/rename")
+    async def api_rename_session(thread_id: str, request: Request) -> dict[str, Any]:
+        tid = unquote(thread_id)
+        body = await request.json()
+        new_title = str((body or {}).get("title") or "").strip()
+        if not new_title:
+            raise HTTPException(status_code=400, detail="Missing 'title'")
+        renamed = sessions.rename_session(tid, new_title)
+        if renamed is None:
+            raise HTTPException(status_code=404, detail=f"Session not found: {tid}")
+        return {"ok": True, "old_id": tid, "session": renamed}
+
+    @app.delete("/api/sessions/{thread_id:path}")
+    async def api_delete_session(thread_id: str) -> dict[str, Any]:
+        tid = unquote(thread_id)
+        ok = sessions.delete_session(tid)
+        if not ok:
+            raise HTTPException(status_code=404, detail=f"Session not found: {tid}")
+        return {"ok": True, "deleted": tid}
+
+    @app.get("/api/sessions/{thread_id:path}")
+    async def api_get_session(thread_id: str) -> dict[str, Any]:
+        tid = unquote(thread_id)
+        doc = sessions.get_session(tid)
+        if doc is None:
+            raise HTTPException(status_code=404, detail=f"Session not found: {tid}")
+        return doc
+
+    # ------------------------------------------------------------------
+    # Live Agent Operations Telemetry API & SSE Stream
+    # ------------------------------------------------------------------
+    @app.get("/api/telemetry")
+    async def api_telemetry_snapshot(logs: bool = Query(default=True)) -> dict[str, Any]:
+        return telemetry.snapshot(include_logs=logs)
+
+    @app.post("/api/telemetry/toggle")
+    async def api_telemetry_toggle(request: Request) -> dict[str, Any]:
+        body = await request.json()
+        enabled = bool((body or {}).get("enabled", not telemetry.enabled))
+        snap = telemetry.set_enabled(enabled)
+        cfg.save_ui_prefs({"telemetry_enabled": enabled})
+        return snap
+
+    @app.post("/api/telemetry/jobs/{job_id}/kill")
+    async def api_telemetry_kill(job_id: str) -> dict[str, Any]:
+        return await telemetry.kill_job(job_id)
+
+    @app.post("/api/telemetry/clear")
+    async def api_telemetry_clear() -> dict[str, Any]:
+        removed = telemetry.clear_finished()
+        return {"ok": True, "removed": removed, "snapshot": telemetry.snapshot(include_logs=False)}
+
+    @app.get("/api/telemetry/stream")
+    async def api_telemetry_stream(request: Request) -> StreamingResponse:
+        async def _gen() -> AsyncIterator[str]:
+            if not telemetry.enabled:
+                yield _sse_pack({"type": "telemetry_paused", "enabled": False})
+                return
+
+            q = telemetry.subscribe()
+            try:
+                yield _sse_pack({"type": "init", "snapshot": telemetry.snapshot(include_logs=True)})
+                while telemetry.enabled:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        evt = await asyncio.wait_for(q.get(), timeout=10.0)
+                        if evt is None:
+                            break
+                        yield _sse_pack(evt)
+                    except TimeoutError:
+                        yield ": keepalive\n\n"
+            finally:
+                telemetry.unsubscribe(q)
+
+        return StreamingResponse(
+            _gen(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    # ------------------------------------------------------------------
+    # Memory (mem.py), Research (fetch_research.py) & GitHub (sync_github.py)
+    # ------------------------------------------------------------------
+    @app.get("/api/memory/stats")
+    async def api_memory_stats() -> dict[str, Any]:
+        return memory.stats()
+
+    @app.get("/api/memory/search")
+    async def api_memory_search(
+        q: str = Query(default=""),
+        limit: int = Query(default=6),
+        category: str = Query(default=""),
+    ) -> dict[str, Any]:
+        hits = memory.search(query=q, limit=max(1, min(25, limit)), category=category)
+        return {"query": q, "count": len(hits), "results": hits}
+
+    @app.post("/api/memory/add")
+    async def api_memory_add(request: Request) -> dict[str, Any]:
+        body = await request.json()
+        text = str((body or {}).get("text") or "").strip()
+        if not text:
+            raise HTTPException(status_code=400, detail="Note 'text' cannot be empty.")
+        return memory.add_note(
+            text=text,
+            category=str(body.get("category") or "technical_docs"),
+            tags=str(body.get("tags") or ""),
+        )
+
+    @app.post("/api/memory/ingest")
+    async def api_memory_ingest() -> dict[str, Any]:
+        job = telemetry.start_job(kind="rag_ingest", title="SQLite FTS5 Incremental Ingest", command="mem.py ingest")
+        res = memory.ingest_sync()
+        telemetry.finish_job(
+            job.job_id,
+            status="DONE",
+            exit_code=0,
+            summary_line=f"Updated {res['updated_files']} file(s), {res['new_chunks']} chunk(s), pruned {res['pruned']}.",
+        )
+        return {**res, "stats": memory.stats()}
+
+    @app.get("/api/memory/docs")
+    async def api_memory_docs(category: str = Query(default="")) -> dict[str, Any]:
+        return {"documents": memory.list_documents(category=category)}
+
+    @app.get("/api/memory/doc")
+    async def api_memory_read_doc(source: str = Query(...)) -> dict[str, Any]:
+        content = memory.read_document(source)
+        if content is None:
+            raise HTTPException(status_code=404, detail=f"Document not found: {source}")
+        return {"source": source, "content": content}
+
+    @app.post("/api/research/fetch")
+    async def api_research_fetch(request: Request) -> dict[str, Any]:
+        body = await request.json()
+        src = str((body or {}).get("source") or "arxiv").strip().lower()
+        if src not in ("arxiv", "hn"):
+            raise HTTPException(status_code=400, detail="source must be 'arxiv' or 'hn'")
+        query = str((body or {}).get("query") or "").strip()
+        if not query:
+            raise HTTPException(status_code=400, detail="query is required")
+        return await memory.run_fetch_research(
+            source=src,
+            query=query,
+            category=str(body.get("category") or ("research_breakthroughs" if src == "arxiv" else "current_events")),
+            tags=str(body.get("tags") or ""),
+            limit=int(body.get("limit") or 5),
+        )
+
+    @app.post("/api/research/sync-github")
+    async def api_research_sync_github(request: Request) -> dict[str, Any]:
+        body = await request.json()
+        username = str((body or {}).get("username") or "DynoGator").strip()
+        no_forks = bool((body or {}).get("no_forks", False))
+        return await memory.run_sync_github(username=username, no_forks=no_forks)
+
+    # ------------------------------------------------------------------
+    # Webpage Automation & Frontier Agent Escalation (Kimi/Gemini/Grok + AGY)
+    # ------------------------------------------------------------------
+    @app.post("/api/web/interact")
+    async def api_web_interact(request: Request) -> dict[str, Any]:
+        body = await request.json()
+        url = str((body or {}).get("url") or "").strip()
+        if not url:
+            raise HTTPException(status_code=400, detail="url is required")
+        return await browser.web_interact(
+            url=url,
+            action=str(body.get("action") or "extract"),
+            selector=str(body.get("selector") or ""),
+            value=str(body.get("value") or ""),
+            word_cap=int(body.get("word_cap") or ps4.active_profile.get("tool_word_cap", 450)),
+        )
+
+    @app.get("/api/web/screenshots/{filename}")
+    async def api_web_screenshot(filename: str) -> FileResponse:
+        safe_name = Path(filename).name
+        target = browser.screenshots_dir / safe_name
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail="Screenshot not found")
+        return FileResponse(target, media_type="image/png")
+
+    @app.get("/api/escalation/providers")
+    async def api_escalation_providers() -> dict[str, Any]:
+        return {
+            "browser": browser.providers_status(),
+            "agy": agy.status(),
+        }
+
+    @app.post("/api/escalation/login/{provider}")
+    async def api_escalation_login(provider: str) -> dict[str, Any]:
+        return browser.open_login_window(provider=provider)
+
+    @app.post("/api/escalation/llm")
+    async def api_escalation_llm(request: Request) -> dict[str, Any]:
+        body = await request.json()
+        provider = str((body or {}).get("provider") or "kimi").strip().lower()
+        prompt = str((body or {}).get("prompt") or "").strip()
+        if not prompt:
+            raise HTTPException(status_code=400, detail="prompt is required")
+        return await browser.delegate_llm(
+            provider=provider,
+            prompt=prompt,
+            word_cap=int(body.get("word_cap") or ps4.active_profile.get("tool_word_cap", 450)),
+        )
+
+    @app.post("/api/escalation/agy")
+    async def api_escalation_agy(request: Request) -> dict[str, Any]:
+        body = await request.json()
+        task = str((body or {}).get("task") or "").strip()
+        if not task:
+            raise HTTPException(status_code=400, detail="task is required")
+        return await agy.delegate(
+            task=task,
+            mode=body.get("mode"),
+            workspace=body.get("workspace"),
+            word_cap=body.get("word_cap"),
+        )
+
+    # ------------------------------------------------------------------
+    # Server & Diagnostics API
+    # ------------------------------------------------------------------
+    @app.get("/api/system/status")
+    async def api_system_status() -> dict[str, Any]:
+        return lifecycle.status()
+
+    @app.post("/api/system/doctor")
+    async def api_system_doctor() -> dict[str, Any]:
+        return await lifecycle.run_doctor()
+
+    @app.get("/api/system/logs")
+    async def api_system_logs(
+        lines: int = Query(default=120),
+        unit: str = Query(default="garlic-ps4-hub.service"),
+    ) -> dict[str, Any]:
+        return lifecycle.read_logs(lines=lines, unit=unit)
+
+    @app.post("/api/system/service/{action}")
+    async def api_system_service_action(action: str) -> dict[str, Any]:
+        return await lifecycle.control_service(action=action)
+
+    # ------------------------------------------------------------------
+    # Model-Agnostic PS4 Chat Streaming + Tool Loop + Per-Turn Autosave
+    # ------------------------------------------------------------------
+    def _build_dynamic_system_prompt(active_model: str, profile: dict[str, Any], json_fallback: bool) -> str:
+        core_path = cfg.llm_home / "CORE.md"
+        core_text = (
+            core_path.read_text(encoding="utf-8", errors="ignore").strip()
+            if core_path.is_file()
+            else "You are a local AI engineering assistant orchestrated by the Garlic LLM Host Control Plane."
+        )
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+        header = (
+            f"{core_text}\n\n"
+            f"[Runtime Context] Host Time: {now_str} | Active PS4 Model: {active_model} "
+            f"| Context Window: {profile['context_length']} (Budget: {profile['max_context_budget']})."
+        )
+        if json_fallback:
+            header += "\n\n" + build_json_fallback_tool_prompt(OPENAI_TOOLS_SCHEMA)
+        return header
+
+    def _expand_session_references(raw_text: str) -> str:
+        matches = REF_SESSION_RE.findall(raw_text or "")
+        if not matches:
+            return raw_text
+        blocks: list[str] = [raw_text]
+        for ref_id in dict.fromkeys(matches):
+            if not is_valid_thread_id(ref_id):
+                continue
+            ref_doc = sessions.get_session(ref_id)
+            if not ref_doc:
+                continue
+            snippets: list[str] = [f"\n--- Referenced Session {ref_id} ({ref_doc.get('title', '')}) ---"]
+            for m in (ref_doc.get("messages") or [])[-6:]:
+                r = m.get("role", "user")
+                c = str(m.get("content") or "")[:500]
+                if c:
+                    snippets.append(f"[{r}]: {c}")
+            blocks.append("\n".join(snippets))
+        return "\n\n".join(blocks)
+
+    @app.post("/api/chat/stream")
+    async def api_chat_stream(request: Request) -> StreamingResponse:
+        body = await request.json()
+        raw_messages: list[dict[str, Any]] = list(body.get("messages") or [])
+        req_thread_id = unquote(str(body["thread_id"])) if body.get("thread_id") else None
+        req_title = str(body.get("title") or "").strip() or None
+        tools_enabled = bool(body.get("tools_enabled", True))
+        thinking_enabled = bool(body.get("thinking_enabled", True))
+        req_temp = body.get("temperature")
+        req_max_tokens = body.get("max_tokens")
+
+        if not raw_messages:
+            raise HTTPException(status_code=400, detail="messages array cannot be empty")
+
+        async def _event_stream() -> AsyncIterator[str]:
+            persisted_messages: list[dict[str, Any]] = [dict(m) for m in raw_messages]
+            last_user_msg = str(persisted_messages[-1].get("content") or "").strip()
+
+            # Direct /agy <task> slash-command shortcut (works even if PS4 is offline)
+            if last_user_msg.lower().startswith("/agy "):
+                agy_task = last_user_msg[5:].strip()
+                yield _sse_pack({"type": "tool_start", "name": "delegate_agy", "arguments": {"task": agy_task}})
+                res = await agy.delegate(task=agy_task)
+                yield _sse_pack({"type": "tool_end", "name": "delegate_agy", "ok": res.get("ok", False)})
+                reply_txt = (
+                    f"**Antigravity CLI (`{res.get('mode', 'accept-edits')}`) Summary:**\n\n{res.get('summary', '')}"
+                    if res.get("ok")
+                    else f"**Antigravity CLI Error:** {res.get('error') or res.get('summary')}"
+                )
+                yield _sse_pack({"type": "content_delta", "text": reply_txt})
+                persisted_messages.append({"role": "assistant", "content": reply_txt, "model": "agy-cli"})
+                saved = sessions.save_session(
+                    messages=persisted_messages,
+                    thread_id=req_thread_id,
+                    title=req_title,
+                    active_model_id=ps4.active_model_id,
+                )
+                yield _sse_pack({"type": "session_saved", "session": _session_summary(saved)})
+                yield _sse_pack({"type": "done"})
+                return
+
+            # Auto-probe PS4 Pro to catch any live hot-swapped model without restarting server
+            ps4_state = await ps4.probe(force=False, emit_swap_job=True)
+            yield _sse_pack({"type": "ps4_status", "ps4": ps4_state})
+
+            if not ps4_state["online"]:
+                err_msg = (
+                    f"PS4 Pro inference engine is unreachable at `{ps4_state['base_url']}` "
+                    f"({ps4_state['last_error']}). Verify the PS4 Pro Garlic LLM app is running or click **Resync PS4 Model**."
+                )
+                yield _sse_pack({"type": "error", "message": err_msg})
+                saved = sessions.save_session(
+                    messages=persisted_messages,
+                    thread_id=req_thread_id,
+                    title=req_title,
+                    active_model_id="disconnected",
+                )
+                yield _sse_pack({"type": "session_saved", "session": _session_summary(saved)})
+                yield _sse_pack({"type": "done"})
+                return
+
+            active_model = ps4.active_model_id
+            profile = ps4.active_profile
+            configured_tool_mode = str(profile.get("tool_calling_mode", "auto")).lower()
+            if not tools_enabled or configured_tool_mode == "none":
+                effective_tool_mode = "none"
+            elif configured_tool_mode in ("native", "json_fallback"):
+                effective_tool_mode = configured_tool_mode
+            else:
+                effective_tool_mode = "auto"
+
+            use_json_fallback = effective_tool_mode == "json_fallback"
+            temperature = float(req_temp if req_temp is not None else profile.get("temperature", 0.6))
+            max_out = int(req_max_tokens if req_max_tokens is not None else profile.get("max_output", 1024))
+            word_cap = int(profile.get("tool_word_cap", 450))
+            reasoning_mode = str(profile.get("reasoning_tag", "auto")) if thinking_enabled else "auto"
+
+            # Build working API message list (expanding any [Ref Session: ...] on the latest user turn)
+            working_msgs: list[dict[str, Any]] = []
+            for idx, m in enumerate(persisted_messages):
+                clean_m: dict[str, Any] = {"role": m.get("role", "user")}
+                content_val = m.get("content")
+                if idx == len(persisted_messages) - 1 and clean_m["role"] == "user" and isinstance(content_val, str):
+                    content_val = _expand_session_references(content_val)
+                if content_val is not None:
+                    clean_m["content"] = content_val
+                if m.get("tool_calls"):
+                    clean_m["tool_calls"] = m["tool_calls"]
+                if m.get("tool_call_id"):
+                    clean_m["tool_call_id"] = m["tool_call_id"]
+                if m.get("name"):
+                    clean_m["name"] = m["name"]
+                working_msgs.append(clean_m)
+
+            max_rounds = 6
+            req_timeout = float(cfg.data["ps4"].get("request_timeout_sec", 180.0))
+
+            async with ps4.inference_lock:
+                for _round_idx in range(max_rounds):
+                    sys_prompt = _build_dynamic_system_prompt(active_model, profile, json_fallback=use_json_fallback)
+                    full_api_msgs = [{"role": "system", "content": sys_prompt}] + [
+                        m for m in working_msgs if m.get("role") != "system"
+                    ]
+                    active_tools = (
+                        OPENAI_TOOLS_SCHEMA
+                        if (effective_tool_mode in ("auto", "native") and not use_json_fallback)
+                        else None
+                    )
+
+                    trimmed_msgs, est_used = trim_conversation_to_budget(
+                        messages=full_api_msgs,
+                        tools=active_tools,
+                        max_output_units=max_out,
+                        budget_units=int(profile["max_context_budget"]),
+                    )
+                    yield _sse_pack(
+                        {
+                            "type": "context_meter",
+                            "used": est_used,
+                            "budget": profile["max_context_budget"],
+                            "context_length": profile["context_length"],
+                            "model": active_model,
+                        }
+                    )
+
+                    payload: dict[str, Any] = {
+                        "model": active_model,
+                        "messages": trimmed_msgs,
+                        "stream": True,
+                        "temperature": temperature,
+                        "top_p": float(profile.get("top_p", 0.95)),
+                        "max_tokens": max_out,
+                    }
+                    if active_tools:
+                        payload["tools"] = active_tools
+                        payload["tool_choice"] = "auto"
+                    if profile.get("supports_thinking_kwarg", True):
+                        payload["chat_template_kwargs"] = {"enable_thinking": thinking_enabled}
+
+                    parser = ReasoningStreamParser(mode=reasoning_mode)
+                    visible_parts: list[str] = []
+                    reasoning_parts: list[str] = []
+                    tool_calls_acc: dict[int, dict[str, Any]] = {}
+                    chunk_count = 0
+                    t_start = time.perf_counter()
+                    ttft_ms: int | None = None
+                    retry_in_fallback = False
+
+                    try:
+                        async with httpx.AsyncClient(
+                            timeout=httpx.Timeout(req_timeout, connect=5.0)
+                        ) as client:
+                            async with client.stream(
+                                "POST",
+                                f"{cfg.ps4_v1_url}/chat/completions",
+                                json=payload,
+                            ) as resp:
+                                if resp.status_code in (400, 422, 501) and active_tools and effective_tool_mode == "auto":
+                                    # Model or template rejected native OpenAI tools; seamlessly fall back to JSON tool mode
+                                    use_json_fallback = True
+                                    retry_in_fallback = True
+                                elif resp.status_code >= 400:
+                                    err_body = (await resp.aread()).decode("utf-8", errors="replace")[:400]
+                                    yield _sse_pack(
+                                        {
+                                            "type": "error",
+                                            "message": f"PS4 HTTP {resp.status_code}: {err_body}",
+                                        }
+                                    )
+                                    break
+                                else:
+                                    async for raw_line in resp.aiter_lines():
+                                        line = raw_line.strip()
+                                        if not line.startswith("data:"):
+                                            continue
+                                        data_str = line[5:].strip()
+                                        if not data_str or data_str == "[DONE]":
+                                            continue
+                                        try:
+                                            chunk = json.loads(data_str)
+                                        except Exception:
+                                            continue
+
+                                        # Capture live model ID if PS4 swapped between probe and stream
+                                        chunk_model = chunk.get("model")
+                                        if isinstance(chunk_model, str) and chunk_model and chunk_model != active_model:
+                                            active_model = chunk_model
+
+                                        choices = chunk.get("choices") or []
+                                        if not choices:
+                                            continue
+                                        delta = choices[0].get("delta") or {}
+
+                                        if ttft_ms is None and (
+                                            delta.get("content")
+                                            or delta.get("reasoning_content")
+                                            or delta.get("tool_calls")
+                                        ):
+                                            ttft_ms = int((time.perf_counter() - t_start) * 1000)
+
+                                        # 1. Native reasoning_content field
+                                        rc_piece = delta.get("reasoning_content")
+                                        if isinstance(rc_piece, str) and rc_piece:
+                                            chunk_count += 1
+                                            reasoning_parts.append(rc_piece)
+                                            yield _sse_pack({"type": "reasoning_delta", "text": rc_piece})
+
+                                        # 2. Content delta routed through configurable <think>/<thought> tag parser
+                                        c_piece = delta.get("content")
+                                        if isinstance(c_piece, str) and c_piece:
+                                            chunk_count += 1
+                                            for evt_kind, piece_txt in parser.feed(c_piece):
+                                                if evt_kind == "reasoning":
+                                                    reasoning_parts.append(piece_txt)
+                                                    yield _sse_pack({"type": "reasoning_delta", "text": piece_txt})
+                                                else:
+                                                    visible_parts.append(piece_txt)
+                                                    yield _sse_pack({"type": "content_delta", "text": piece_txt})
+
+                                        # 3. Native OpenAI streamed tool_calls
+                                        tcs = delta.get("tool_calls")
+                                        if isinstance(tcs, list):
+                                            for tc in tcs:
+                                                idx_tc = int(tc.get("index", 0))
+                                                slot = tool_calls_acc.setdefault(
+                                                    idx_tc,
+                                                    {
+                                                        "id": tc.get("id") or f"call_{idx_tc}_{int(time.time())}",
+                                                        "type": "function",
+                                                        "function": {"name": "", "arguments": ""},
+                                                    },
+                                                )
+                                                if tc.get("id"):
+                                                    slot["id"] = tc["id"]
+                                                fn_delta = tc.get("function") or {}
+                                                if fn_delta.get("name"):
+                                                    slot["function"]["name"] += fn_delta["name"]
+                                                if fn_delta.get("arguments"):
+                                                    slot["function"]["arguments"] += fn_delta["arguments"]
+
+                    except Exception as exc:
+                        yield _sse_pack({"type": "error", "message": f"PS4 stream connection error: {exc}"})
+                        break
+
+                    if retry_in_fallback:
+                        continue
+
+                    for evt_kind, piece_txt in parser.flush():
+                        if evt_kind == "reasoning":
+                            reasoning_parts.append(piece_txt)
+                            yield _sse_pack({"type": "reasoning_delta", "text": piece_txt})
+                        else:
+                            visible_parts.append(piece_txt)
+                            yield _sse_pack({"type": "content_delta", "text": piece_txt})
+
+                    gen_elapsed = max(0.05, time.perf_counter() - t_start)
+                    tps = round(chunk_count / gen_elapsed, 2) if chunk_count > 0 else 0.0
+                    ps4.record_generation_metrics(tps=tps, ttft_ms=ttft_ms, context_used=est_used)
+                    yield _sse_pack(
+                        {
+                            "type": "metrics",
+                            "tps": tps,
+                            "ttft_ms": ttft_ms,
+                            "chunks": chunk_count,
+                            "context_used": est_used,
+                            "context_budget": profile["max_context_budget"],
+                            "model": active_model,
+                        }
+                    )
+
+                    assistant_text = "".join(visible_parts).strip()
+                    reasoning_text = "".join(reasoning_parts).strip()
+                    ordered_tool_calls = [tool_calls_acc[k] for k in sorted(tool_calls_acc.keys())]
+
+                    # Check JSON prompt-fallback tool calls if no native tool_calls were emitted
+                    if not ordered_tool_calls and effective_tool_mode in ("auto", "json_fallback"):
+                        fb_calls, cleaned_text = extract_json_tool_calls(assistant_text, ALLOWED_TOOL_NAMES)
+                        if fb_calls:
+                            ordered_tool_calls = fb_calls
+                            assistant_text = cleaned_text
+
+                    assistant_record: dict[str, Any] = {
+                        "role": "assistant",
+                        "content": assistant_text,
+                        "model": active_model,
+                    }
+                    if reasoning_text:
+                        assistant_record["reasoning_content"] = reasoning_text
+                    if ordered_tool_calls:
+                        assistant_record["tool_calls"] = ordered_tool_calls
+
+                    persisted_messages.append(assistant_record)
+
+                    if not ordered_tool_calls:
+                        break
+
+                    # Append assistant turn to working_msgs and execute tools
+                    if use_json_fallback:
+                        working_msgs.append({"role": "assistant", "content": assistant_text or "(calling tool)"})
+                    else:
+                        working_msgs.append(
+                            {
+                                "role": "assistant",
+                                "content": assistant_text or "",
+                                "tool_calls": ordered_tool_calls,
+                            }
+                        )
+
+                    for tc in ordered_tool_calls:
+                        fn = tc.get("function") or {}
+                        fn_name = str(fn.get("name") or "")
+                        fn_args = fn.get("arguments") or "{}"
+                        yield _sse_pack(
+                            {
+                                "type": "tool_start",
+                                "id": tc.get("id"),
+                                "name": fn_name,
+                                "arguments": fn_args,
+                            }
+                        )
+                        tool_result = await tools.execute(name=fn_name, raw_arguments=fn_args, word_cap=word_cap)
+                        yield _sse_pack(
+                            {
+                                "type": "tool_end",
+                                "id": tc.get("id"),
+                                "name": fn_name,
+                                "result": tool_result,
+                            }
+                        )
+
+                        tool_msg_persist = {
+                            "role": "tool",
+                            "tool_call_id": tc.get("id"),
+                            "name": fn_name,
+                            "content": tool_result,
+                        }
+                        persisted_messages.append(tool_msg_persist)
+
+                        if use_json_fallback:
+                            working_msgs.append(
+                                {
+                                    "role": "user",
+                                    "content": f"[Tool Output for {fn_name}]:\n{tool_result}",
+                                }
+                            )
+                        else:
+                            working_msgs.append(tool_msg_persist)
+
+            # Automatic Per-Turn Session Autosave (.json + .md + async FTS5 index)
+            saved_doc = sessions.save_session(
+                messages=persisted_messages,
+                thread_id=req_thread_id,
+                title=req_title,
+                active_model_id=active_model,
+            )
+            yield _sse_pack({"type": "session_saved", "session": _session_summary(saved_doc)})
+            yield _sse_pack({"type": "done"})
+
+        return StreamingResponse(
+            _event_stream(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    return app
+
+
+def _session_summary(doc: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": doc["id"],
+        "title": doc["title"],
+        "created_at": doc.get("created_at"),
+        "updated_at": doc.get("updated_at"),
+        "active_model_id": doc.get("active_model_id"),
+        "models_used": doc.get("models_used", []),
+        "message_count": doc.get("message_count", len(doc.get("messages") or [])),
+    }
+
+
+app = create_app()
