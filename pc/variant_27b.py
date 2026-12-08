@@ -78,10 +78,15 @@ def options(s, ix):
 
 
 class Base:
-    """The built-in weights file (a path or a URL): the few parts taken from it."""
+    """The built-in weights file (a path, URL, or all-in-one Fake PKG path/URL): the few parts taken from it."""
 
     def __init__(self, where, size, cache=None):
-        self.src = open_source(where, cache)
+        w_str = str(where)
+        if w_str.split("?", 1)[0].lower().endswith(".pkg"):
+            from fpkg_read import FpkgArchive
+            self.src = FpkgArchive(w_str, cache=cache).open_inner(f"models/{cv.WEIGHTS_NAME}")
+        else:
+            self.src = open_source(where, cache)
         if self.src.size != size:
             raise ValueError(f"{where}: {self.src.size} bytes, the built-in model's file has {size}")
 

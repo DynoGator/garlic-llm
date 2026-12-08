@@ -39,6 +39,7 @@ from .budget import (
 from .config import ConfigManager, expand_path
 from .lifecycle import LifecycleService
 from .memory_rag import MemoryRAGService
+from .model_catalog import ModelCatalogService
 from .ps4_adapter import PS4Adapter
 from .sessions import SessionManager, is_valid_thread_id
 from .telemetry import TelemetryManager
@@ -66,6 +67,7 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
     memory = MemoryRAGService(cfg=cfg, telemetry=telemetry)
     sessions = SessionManager(sessions_dir=cfg.sessions_dir, on_index_trigger=lambda: memory.ingest_sync())
     ps4 = PS4Adapter(cfg=cfg, telemetry=telemetry)
+    catalog = ModelCatalogService(cfg=cfg, telemetry=telemetry, ps4=ps4)
     browser = BrowserEscalationService(cfg=cfg, telemetry=telemetry)
     agy = AgyBridge(cfg=cfg, telemetry=telemetry)
     tools = ToolDispatcher(cfg=cfg, telemetry=telemetry, memory=memory, browser=browser, agy=agy)
@@ -81,15 +83,17 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
             except Exception:
                 pass
         try:
-            memory.ingest_sync()
+            await memory.ingest_async()
         except Exception:
             pass
         await ps4.probe(force=True, emit_swap_job=True)
         ps4.start_background_monitor()
+        catalog.start_background_watcher()
         try:
             yield
         finally:
-            ps4.stop_background_monitor()
+            catalog.stop_background_watcher()
+            await ps4.aclose()
 
     app = FastAPI(
         title="Garlic LLM Control Plane",
@@ -102,6 +106,7 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
     app.state.memory = memory
     app.state.sessions = sessions
     app.state.ps4 = ps4
+    app.state.catalog = catalog
     app.state.browser = browser
     app.state.agy = agy
     app.state.tools = tools
@@ -243,6 +248,30 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
         if model_id == ps4.active_model_id:
             ps4.active_profile = updated_prof
         return {"ok": True, "model_id": model_id, "profile": updated_prof, "ps4": ps4.status_dict()}
+
+    @app.get("/api/ps4/catalog")
+    async def api_ps4_catalog(probe_ftp: bool = Query(default=True)) -> dict[str, Any]:
+        return await catalog.get_catalog(probe_ftp=probe_ftp)
+
+    @app.post("/api/ps4/switch")
+    async def api_ps4_switch_model(request: Request) -> dict[str, Any]:
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="Expected JSON object")
+        target_model = str(body.get("model") or body.get("target_model") or "").strip()
+        if not target_model:
+            raise HTTPException(status_code=400, detail="Missing 'model'")
+        return await ps4.request_model_switch(target_model)
+
+    @app.post("/api/ps4/sync-ftp")
+    async def api_ps4_sync_ftp(request: Request) -> dict[str, Any]:
+        body = {}
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        upload_pkgs = bool((body or {}).get("upload_pkgs", True))
+        return await catalog.sync_staged_to_ps4_ftp(upload_pkgs=upload_pkgs)
 
     # ------------------------------------------------------------------
     # Per-Turn Session Autosave & History Management (Colon-Safe IDs)
@@ -389,16 +418,17 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
         text = str((body or {}).get("text") or "").strip()
         if not text:
             raise HTTPException(status_code=400, detail="Note 'text' cannot be empty.")
-        return memory.add_note(
-            text=text,
-            category=str(body.get("category") or "technical_docs"),
-            tags=str(body.get("tags") or ""),
+        return await asyncio.to_thread(
+            memory.add_note,
+            text,
+            str(body.get("category") or "technical_docs"),
+            str(body.get("tags") or ""),
         )
 
     @app.post("/api/memory/ingest")
     async def api_memory_ingest() -> dict[str, Any]:
         job = telemetry.start_job(kind="rag_ingest", title="SQLite FTS5 Incremental Ingest", command="mem.py ingest")
-        res = memory.ingest_sync()
+        res = await memory.ingest_async()
         telemetry.finish_job(
             job.job_id,
             status="DONE",
@@ -650,7 +680,7 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
             temperature = float(req_temp if req_temp is not None else profile.get("temperature", 0.6))
             max_out = int(req_max_tokens if req_max_tokens is not None else profile.get("max_output", 2048))
             word_cap = int(profile.get("tool_word_cap", 450))
-            reasoning_mode = str(profile.get("reasoning_tag", "auto")) if thinking_enabled else "auto"
+            reasoning_mode = str(profile.get("reasoning_tag", "auto"))
 
             # Build working API message list (expanding any [Ref Session: ...] on the latest user turn)
             working_msgs: list[dict[str, Any]] = []
@@ -704,6 +734,7 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
                         "model": active_model,
                         "messages": trimmed_msgs,
                         "stream": True,
+                        "stream_options": {"include_usage": True},
                         "temperature": temperature,
                         "top_p": float(profile.get("top_p", 0.95)),
                         "max_tokens": max_out,
@@ -720,103 +751,128 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
                     reasoning_parts: list[str] = []
                     tool_calls_acc: dict[int, dict[str, Any]] = {}
                     chunk_count = 0
+                    usage_prompt_tokens = 0
+                    usage_cached_tokens = 0
+                    usage_completion_tokens = 0
                     t_start = time.perf_counter()
+                    t_first_token: float | None = None
                     ttft_ms: int | None = None
                     retry_in_fallback = False
 
                     try:
-                        async with httpx.AsyncClient(
-                            timeout=httpx.Timeout(req_timeout, connect=5.0)
-                        ) as client:
-                            async with client.stream(
-                                "POST",
-                                f"{cfg.ps4_v1_url}/chat/completions",
-                                json=payload,
-                            ) as resp:
-                                if resp.status_code in (400, 422, 501) and active_tools and effective_tool_mode == "auto":
-                                    # Model or template rejected native OpenAI tools; seamlessly fall back to JSON tool mode
-                                    use_json_fallback = True
-                                    retry_in_fallback = True
-                                elif resp.status_code >= 400:
-                                    err_body = (await resp.aread()).decode("utf-8", errors="replace")[:400]
-                                    yield _sse_pack(
-                                        {
-                                            "type": "error",
-                                            "message": f"PS4 HTTP {resp.status_code}: {err_body}",
-                                        }
-                                    )
-                                    break
-                                else:
-                                    async for raw_line in resp.aiter_lines():
-                                        line = raw_line.strip()
-                                        if not line.startswith("data:"):
-                                            continue
-                                        data_str = line[5:].strip()
-                                        if not data_str or data_str == "[DONE]":
-                                            continue
-                                        try:
-                                            chunk = json.loads(data_str)
-                                        except Exception:
-                                            continue
+                        client = ps4.get_http_client()
+                        async with client.stream(
+                            "POST",
+                            f"{cfg.ps4_v1_url}/chat/completions",
+                            json=payload,
+                            timeout=httpx.Timeout(req_timeout, connect=5.0),
+                        ) as resp:
+                            if resp.status_code in (400, 422, 501) and active_tools and effective_tool_mode == "auto":
+                                # Model or template rejected native OpenAI tools; seamlessly fall back to JSON tool mode
+                                use_json_fallback = True
+                                retry_in_fallback = True
+                            elif resp.status_code == 503:
+                                err_body = (await resp.aread()).decode("utf-8", errors="replace")[:400]
+                                retry_hdr = resp.headers.get("retry-after", "5")
+                                yield _sse_pack(
+                                    {
+                                        "type": "error",
+                                        "message": f"PS4 busy or switching models (HTTP 503, Retry-After {retry_hdr}s): {err_body}",
+                                    }
+                                )
+                                break
+                            elif resp.status_code >= 400:
+                                err_body = (await resp.aread()).decode("utf-8", errors="replace")[:400]
+                                yield _sse_pack(
+                                    {
+                                        "type": "error",
+                                        "message": f"PS4 HTTP {resp.status_code}: {err_body}",
+                                    }
+                                )
+                                break
+                            else:
+                                async for raw_line in resp.aiter_lines():
+                                    line = raw_line.strip()
+                                    if not line.startswith("data:"):
+                                        continue
+                                    data_str = line[5:].strip()
+                                    if not data_str or data_str == "[DONE]":
+                                        continue
+                                    try:
+                                        chunk = json.loads(data_str)
+                                    except Exception:
+                                        continue
 
-                                        # Capture live model ID if PS4 swapped between probe and stream
-                                        chunk_model = chunk.get("model")
-                                        if isinstance(chunk_model, str) and chunk_model and chunk_model != active_model:
-                                            active_model = chunk_model
+                                    # Capture live model ID if PS4 swapped between probe and stream
+                                    chunk_model = chunk.get("model")
+                                    if isinstance(chunk_model, str) and chunk_model and chunk_model != active_model:
+                                        active_model = chunk_model
 
-                                        choices = chunk.get("choices") or []
-                                        if not choices:
-                                            continue
-                                        delta = choices[0].get("delta") or {}
+                                    # Capture final OpenAI stream_options.include_usage chunk
+                                    usage_obj = chunk.get("usage")
+                                    if isinstance(usage_obj, dict):
+                                        usage_prompt_tokens = int(usage_obj.get("prompt_tokens") or usage_prompt_tokens)
+                                        usage_completion_tokens = int(
+                                            usage_obj.get("completion_tokens") or usage_completion_tokens
+                                        )
+                                        p_det = usage_obj.get("prompt_tokens_details")
+                                        if isinstance(p_det, dict):
+                                            usage_cached_tokens = int(p_det.get("cached_tokens") or 0)
 
-                                        if ttft_ms is None and (
-                                            delta.get("content")
-                                            or delta.get("reasoning_content")
-                                            or delta.get("tool_calls")
-                                        ):
-                                            ttft_ms = int((time.perf_counter() - t_start) * 1000)
+                                    choices = chunk.get("choices") or []
+                                    if not choices:
+                                        continue
+                                    delta = choices[0].get("delta") or {}
 
-                                        # 1. Native reasoning_content field
-                                        rc_piece = delta.get("reasoning_content")
-                                        if isinstance(rc_piece, str) and rc_piece:
-                                            chunk_count += 1
-                                            reasoning_parts.append(rc_piece)
-                                            yield _sse_pack({"type": "reasoning_delta", "text": rc_piece})
+                                    if ttft_ms is None and (
+                                        delta.get("content")
+                                        or delta.get("reasoning_content")
+                                        or delta.get("tool_calls")
+                                    ):
+                                        t_first_token = time.perf_counter()
+                                        ttft_ms = int((t_first_token - t_start) * 1000)
 
-                                        # 2. Content delta routed through configurable <think>/<thought> tag parser
-                                        c_piece = delta.get("content")
-                                        if isinstance(c_piece, str) and c_piece:
-                                            chunk_count += 1
-                                            for evt_kind, piece_txt in parser.feed(c_piece):
-                                                if evt_kind == "reasoning":
-                                                    reasoning_parts.append(piece_txt)
-                                                    yield _sse_pack({"type": "reasoning_delta", "text": piece_txt})
-                                                else:
-                                                    emit_txt = tool_filter.feed(piece_txt) if tool_filter else piece_txt
-                                                    if emit_txt:
-                                                        visible_parts.append(emit_txt)
-                                                        yield _sse_pack({"type": "content_delta", "text": emit_txt})
+                                    # 1. Native reasoning_content field
+                                    rc_piece = delta.get("reasoning_content")
+                                    if isinstance(rc_piece, str) and rc_piece:
+                                        chunk_count += 1
+                                        reasoning_parts.append(rc_piece)
+                                        yield _sse_pack({"type": "reasoning_delta", "text": rc_piece})
 
-                                        # 3. Native OpenAI streamed tool_calls
-                                        tcs = delta.get("tool_calls")
-                                        if isinstance(tcs, list):
-                                            for tc in tcs:
-                                                idx_tc = int(tc.get("index", 0))
-                                                slot = tool_calls_acc.setdefault(
-                                                    idx_tc,
-                                                    {
-                                                        "id": tc.get("id") or f"call_{idx_tc}_{int(time.time())}",
-                                                        "type": "function",
-                                                        "function": {"name": "", "arguments": ""},
-                                                    },
-                                                )
-                                                if tc.get("id"):
-                                                    slot["id"] = tc["id"]
-                                                fn_delta = tc.get("function") or {}
-                                                if fn_delta.get("name"):
-                                                    slot["function"]["name"] += fn_delta["name"]
-                                                if fn_delta.get("arguments"):
-                                                    slot["function"]["arguments"] += fn_delta["arguments"]
+                                    # 2. Content delta routed through configurable <think>/<thought> tag parser
+                                    c_piece = delta.get("content")
+                                    if isinstance(c_piece, str) and c_piece:
+                                        chunk_count += 1
+                                        for evt_kind, piece_txt in parser.feed(c_piece):
+                                            if evt_kind == "reasoning":
+                                                reasoning_parts.append(piece_txt)
+                                                yield _sse_pack({"type": "reasoning_delta", "text": piece_txt})
+                                            else:
+                                                emit_txt = tool_filter.feed(piece_txt) if tool_filter else piece_txt
+                                                if emit_txt:
+                                                    visible_parts.append(emit_txt)
+                                                    yield _sse_pack({"type": "content_delta", "text": emit_txt})
+
+                                    # 3. Native OpenAI streamed tool_calls
+                                    tcs = delta.get("tool_calls")
+                                    if isinstance(tcs, list):
+                                        for tc in tcs:
+                                            idx_tc = int(tc.get("index", 0))
+                                            slot = tool_calls_acc.setdefault(
+                                                idx_tc,
+                                                {
+                                                    "id": tc.get("id") or f"call_{idx_tc}_{int(time.time())}",
+                                                    "type": "function",
+                                                    "function": {"name": "", "arguments": ""},
+                                                },
+                                            )
+                                            if tc.get("id"):
+                                                slot["id"] = tc["id"]
+                                            fn_delta = tc.get("function") or {}
+                                            if fn_delta.get("name"):
+                                                slot["function"]["name"] += fn_delta["name"]
+                                            if fn_delta.get("arguments"):
+                                                slot["function"]["arguments"] += fn_delta["arguments"]
 
                     except Exception as exc:
                         yield _sse_pack({"type": "error", "message": f"PS4 stream connection error: {exc}"})
@@ -841,16 +897,36 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
                             visible_parts.append(tail_txt)
                             yield _sse_pack({"type": "content_delta", "text": tail_txt})
 
-                    gen_elapsed = max(0.05, time.perf_counter() - t_start)
-                    tps = round(chunk_count / gen_elapsed, 2) if chunk_count > 0 else 0.0
-                    ps4.record_generation_metrics(tps=tps, ttft_ms=ttft_ms, context_used=est_used)
+                    t_end = time.perf_counter()
+                    decode_tokens = usage_completion_tokens if usage_completion_tokens > 0 else chunk_count
+                    if t_first_token is not None and (t_end - t_first_token) >= 0.03 and decode_tokens > 1:
+                        # Exclude prompt prefill latency (ttft_ms) so reported tok/s reflects true PS4 GPU decode speed
+                        decode_elapsed = t_end - t_first_token
+                        effective_tokens = max(1, decode_tokens - 1) if usage_completion_tokens > 1 else decode_tokens
+                        tps = round(effective_tokens / decode_elapsed, 2)
+                    else:
+                        total_elapsed = max(0.05, t_end - t_start)
+                        tps = round(decode_tokens / total_elapsed, 2) if decode_tokens > 0 else 0.0
+
+                    reported_ctx_used = usage_prompt_tokens if usage_prompt_tokens > 0 else est_used
+                    ps4.record_generation_metrics(
+                        tps=tps,
+                        ttft_ms=ttft_ms,
+                        context_used=reported_ctx_used,
+                        prompt_tokens=usage_prompt_tokens,
+                        cached_tokens=usage_cached_tokens,
+                        completion_tokens=usage_completion_tokens,
+                    )
                     yield _sse_pack(
                         {
                             "type": "metrics",
                             "tps": tps,
                             "ttft_ms": ttft_ms,
                             "chunks": chunk_count,
-                            "context_used": est_used,
+                            "prompt_tokens": usage_prompt_tokens,
+                            "cached_tokens": usage_cached_tokens,
+                            "completion_tokens": usage_completion_tokens,
+                            "context_used": reported_ctx_used,
                             "context_budget": profile["max_context_budget"],
                             "model": active_model,
                         }

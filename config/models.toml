@@ -19,8 +19,79 @@ supports_thinking_kwarg = true
 
 [profiles]
 # Per-model overrides are keyed by the dynamic model ID returned by the PS4 Pro's /v1/models endpoint.
-# Leave empty by default so any loaded PS4 model is auto-detected and profiled without assumptions.
-# Example per-model override:
-# [profiles."Qwen3.5-9B-abliterated-wangzhang"]
-# max_output = 2048
-# tool_calling_mode = "auto"
+# Unknown models automatically inherit [defaults]; reported context_length from /v1/models updates dynamically
+# unless lock_context_override = true is explicitly set.
+
+[profiles."Qwen3.5-9B"]
+tool_calling_mode = "auto"
+reasoning_tag = "auto"
+temperature = 0.6
+top_p = 0.95
+max_output = 2048
+supports_thinking_kwarg = true
+
+[profiles."Qwen3.5-9B-abliterated-huihui"]
+tool_calling_mode = "auto"
+reasoning_tag = "auto"
+temperature = 0.6
+top_p = 0.95
+max_output = 2048
+supports_thinking_kwarg = true
+
+[profiles."Qwen3.5-9B-Uncensored-bowman"]
+tool_calling_mode = "auto"
+reasoning_tag = "auto"
+temperature = 0.6
+top_p = 0.95
+max_output = 2048
+supports_thinking_kwarg = true
+
+[profiles."Qwen3.5-9B-Heretic-llmfan46"]
+tool_calling_mode = "auto"
+reasoning_tag = "auto"
+temperature = 0.6
+top_p = 0.95
+max_output = 2048
+supports_thinking_kwarg = true
+
+[profiles."DarkGarlic-1.20-9B"]
+tool_calling_mode = "auto"
+reasoning_tag = "auto"
+temperature = 0.6
+top_p = 0.95
+max_output = 2048
+supports_thinking_kwarg = true
+
+[profiles."Qwen3.5-9B-abliterated-wangzhang"]
+tool_calling_mode = "auto"
+reasoning_tag = "auto"
+temperature = 0.6
+top_p = 0.95
+max_output = 2048
+supports_thinking_kwarg = true
+
+[profiles."Qwen3.5-9B-abliterated-lukey03"]
+tool_calling_mode = "auto"
+reasoning_tag = "auto"
+temperature = 0.6
+top_p = 0.95
+max_output = 2048
+supports_thinking_kwarg = true
+
+[profiles."Ternary Bonsai 2.5 27B"]
+context_length = 32768
+tool_calling_mode = "auto"
+reasoning_tag = "auto"
+temperature = 0.6
+top_p = 0.95
+max_output = 3072
+supports_thinking_kwarg = true
+
+[profiles."Bonsai-2.5-27B-Uncensored"]
+context_length = 32768
+tool_calling_mode = "auto"
+reasoning_tag = "auto"
+temperature = 0.6
+top_p = 0.95
+max_output = 3072
+supports_thinking_kwarg = true

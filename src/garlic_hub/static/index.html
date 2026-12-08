@@ -59,6 +59,12 @@
               <button type="button" class="dropdown-action" data-action="ps4-resync" role="menuitem">
                 <span>Resync PS4 Model Now</span><span class="kbd-hint">Alt+R</span>
               </button>
+              <button type="button" class="dropdown-action" data-action="ps4-open-catalog" role="menuitem">
+                <span>PS4 Pro Model Roster &amp; FTP Sync...</span>
+              </button>
+              <button type="button" class="dropdown-action" data-action="ps4-sync-ftp" role="menuitem">
+                <span>Sync Staged Models to PS4 FTP (:2121)</span>
+              </button>
               <button type="button" class="dropdown-action" data-action="ps4-open-profile" role="menuitem">
                 <span>Edit Active Model Profile...</span>
               </button>
@@ -516,6 +522,20 @@
               </h3>
               <div id="doctor-output" class="console-box">Click "Run Doctor Now" to execute scripts/doctor.sh health checks.</div>
             </div>
+          </div>
+
+          <!-- PS4 Pro Model Roster & Non-Destructive FTP Sync -->
+          <div class="glass-panel panel-card" id="ps4-catalog-panel">
+            <h3 class="panel-title">
+              <span>PS4 Pro Model Roster &amp; Non-Destructive GoldHEN FTP Deployment (:2121)</span>
+              <div class="inline-row">
+                <span class="muted-label" id="ps4-ftp-badge">FTP :2121 checking...</span>
+                <button type="button" class="crt-btn small" id="btn-refresh-catalog">Refresh Roster</button>
+                <button type="button" class="crt-btn small primary" id="btn-sync-ps4-ftp">Sync Staged Models to PS4 FTP</button>
+              </div>
+            </h3>
+            <div class="inline-row" id="ps4-dual-switch-row" style="display:none;"></div>
+            <div id="ps4-catalog-box" class="console-box">Loading PS4 Pro 9B &amp; 27B model roster...</div>
           </div>
 
           <div class="glass-panel panel-card">

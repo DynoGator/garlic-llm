@@ -141,8 +141,12 @@ class ConfigManager:
             merged["ps4"]["host"] = os.environ["GARLIC_PS4_HOST"]
         if os.environ.get("GARLIC_PS4_PORT"):
             merged["ps4"]["port"] = int(os.environ["GARLIC_PS4_PORT"])
+        if os.environ.get("GARLIC_PS4_FTP_PORT"):
+            merged["ps4"]["ftp_port"] = int(os.environ["GARLIC_PS4_FTP_PORT"])
         if os.environ.get("GARLIC_LLM_HOME"):
             merged["paths"]["llm_home"] = os.environ["GARLIC_LLM_HOME"]
+        if os.environ.get("GARLIC_STAGING_DIR"):
+            merged["paths"]["staging_dir"] = os.environ["GARLIC_STAGING_DIR"]
         if os.environ.get("GARLIC_HUB_PORT"):
             merged["server"]["port"] = int(os.environ["GARLIC_HUB_PORT"])
 
@@ -166,6 +170,15 @@ class ConfigManager:
     @property
     def ps4_port(self) -> int:
         return int(self.data["ps4"]["port"])
+
+    @property
+    def ps4_ftp_port(self) -> int:
+        return int(self.data["ps4"].get("ftp_port", 2121))
+
+    @property
+    def staging_dir(self) -> Path:
+        raw = self.data["paths"].get("staging_dir", "~/garlic-llm-tools/ps4-models-staging")
+        return expand_path(raw)
 
     @property
     def ps4_root_url(self) -> str:

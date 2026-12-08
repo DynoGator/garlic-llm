@@ -106,7 +106,7 @@ class LifecycleService:
                     "unit": "garlic-ps4-hub.service",
                     "systemd_state": _systemd_unit_state("garlic-ps4-hub.service") if caps.has_systemd_user else "direct",
                     "port": hub_port,
-                    "listening": _port_listening(hub_port) or True,
+                    "listening": _port_listening(hub_port),
                 },
                 "afterglow": {
                     "unit": "local-web-8000.service",

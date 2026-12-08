@@ -485,6 +485,15 @@
       case "ps4-resync":
         await resyncPs4Model();
         break;
+      case "ps4-open-catalog":
+        switchTab("server");
+        await refreshPs4Catalog();
+        $("#ps4-catalog-panel")?.scrollIntoView({ behavior: "smooth", block: "start" });
+        break;
+      case "ps4-sync-ftp":
+        switchTab("server");
+        await syncStagedModelsToPs4Ftp();
+        break;
       case "ps4-open-profile":
       case "ps4-open-endpoint":
         switchTab("server");
@@ -621,8 +630,10 @@
       $("#cfg-ps4-port").value = ps4.port || 8080;
     }
     if ($("#srv-ps4-summary")) {
+      const cacheNote = ps4.last_cached_tokens ? ` | PrefixCache=${ps4.last_cached_tokens}t` : "";
+      const switchNote = ps4.switching_to ? ` | SWITCHING->${ps4.switching_to} (~${ps4.switch_eta_sec ?? "?"}s)` : "";
       $("#srv-ps4-summary").textContent = ps4.online
-        ? `ONLINE :: Model='${ps4.active_model_id}' | Latency=${ps4.latency_ms ?? "--"}ms | Budget=${ps4.max_context_budget}/${ps4.context_length} | ToolCap=${ps4.tool_word_cap}w | Swaps=${ps4.swap_count}`
+        ? `ONLINE :: Model='${ps4.active_model_id}' | Latency=${ps4.latency_ms ?? "--"}ms | Budget=${ps4.max_context_budget}/${ps4.context_length} | ToolCap=${ps4.tool_word_cap}w | Swaps=${ps4.swap_count}${cacheNote}${switchNote}`
         : `OFFLINE :: ${ps4.last_error || "Unreachable"}`;
     }
     const prof = ps4.profile || {};
@@ -1016,6 +1027,9 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
             }
           } else if (evt.type === "metrics") {
             if ($("#ps4-tps-label")) $("#ps4-tps-label").textContent = `${Number(evt.tps || 0).toFixed(1)} tok/s`;
+            if (evt.context_used && evt.context_budget) {
+              updateContextMeter(evt.context_used, evt.context_budget, state.ps4?.context_length || evt.context_budget);
+            }
             if (evt.model) finalModel = evt.model;
           } else if (evt.type === "error") {
             accContent += `\n[ERROR] ${evt.message}`;
@@ -1374,9 +1388,85 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
         const r = st.resources;
         $("#srv-res-label").textContent = `RAM ${r.ram_used_mb}/${r.ram_total_mb} MB | Disk Free ${r.disk_free_gb} GB | Load ${r.load_avg.join(", ")}`;
       }
+      await refreshPs4Catalog();
       await refreshServerLogs();
     } catch (err) {
       toast(`System status error: ${err.message}`);
+    }
+  }
+
+  async function refreshPs4Catalog() {
+    const box = $("#ps4-catalog-box");
+    const badge = $("#ps4-ftp-badge");
+    const dualRow = $("#ps4-dual-switch-row");
+    try {
+      const cat = await apiJson("/api/ps4/catalog");
+      if (badge) {
+        badge.textContent = cat.ftp_online
+          ? `FTP ${cat.ps4_host}:${cat.ps4_ftp_port} ONLINE`
+          : `FTP ${cat.ps4_host}:${cat.ps4_ftp_port} STANDBY (Auto-Sync Armed)`;
+      }
+      if (dualRow) {
+        const standby = cat.standby_models || [];
+        if (standby.length) {
+          dualRow.style.display = "flex";
+          dualRow.innerHTML = `<span class="muted-label">Dual 9B/27B Hot-Switch Available:</span>`;
+          for (const sm of standby) {
+            const b = document.createElement("button");
+            b.type = "button";
+            b.className = "crt-btn small primary";
+            b.textContent = `Switch PS4 Engine -> ${sm}`;
+            b.addEventListener("click", async () => {
+              toast(`Requesting PS4 engine switch to ${sm}...`);
+              const r = await apiJson("/api/ps4/switch", { method: "POST", body: { model: sm } });
+              toast(r.ok ? r.message || `Switching to ${sm}` : r.error);
+              await refreshPs4Catalog();
+            });
+            dualRow.appendChild(b);
+          }
+        } else {
+          dualRow.style.display = "none";
+          dualRow.innerHTML = "";
+        }
+      }
+      if (box) {
+        const lines = [];
+        for (const m of cat.roster || []) {
+          const flags = [];
+          if (m.active_now) flags.push("ACTIVE NOW (:8080)");
+          else if (m.on_ps4) flags.push("ON PS4 (/data/garlic/models)");
+          if (m.staged_locally) flags.push("STAGED READY ON HOST");
+          const statusStr = flags.length ? flags.join(" | ") : "PENDING CONVERSION";
+          lines.push(`[${m.family}] ${m.id}  ::  ${statusStr}\n    Source: ${m.source}\n    ${m.notes}`);
+        }
+        if ((cat.staged_pkgs || []).length) {
+          lines.push("\n--- Verified PS4 Fake PKGs Staged on Host ---");
+          for (const p of cat.staged_pkgs) {
+            const gb = (p.size_bytes / 1073741824).toFixed(2);
+            const vtag = p.verified ? `SHA-256 VERIFIED (${p.sha256.slice(0, 12)}...)` : "UNVERIFIED";
+            const rtag = cat.remote_pkgs && cat.remote_pkgs[p.name] ? " | UPLOADED TO /data/pkg/" : "";
+            lines.push(`  • ${p.name} (${gb} GiB) — ${vtag}${rtag}`);
+          }
+        }
+        box.textContent = lines.join("\n\n");
+      }
+    } catch (err) {
+      if (box) box.textContent = `Catalog load error: ${err.message}`;
+    }
+  }
+
+  async function syncStagedModelsToPs4Ftp() {
+    toast("Probing GoldHEN FTP (:2121) and syncing staged models...");
+    try {
+      const res = await apiJson("/api/ps4/sync-ftp", { method: "POST", body: { upload_pkgs: true } });
+      if (res.ok) {
+        toast(res.summary || "PS4 FTP model sync complete!");
+      } else {
+        toast(res.error || "GoldHEN FTP (:2121) not reachable yet.");
+      }
+      await refreshPs4Catalog();
+    } catch (err) {
+      toast(`FTP sync failed: ${err.message}`);
     }
   }
 
@@ -1679,6 +1769,8 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
     });
 
     $("#btn-run-doctor")?.addEventListener("click", runDoctorDiagnostics);
+    $("#btn-refresh-catalog")?.addEventListener("click", refreshPs4Catalog);
+    $("#btn-sync-ps4-ftp")?.addEventListener("click", syncStagedModelsToPs4Ftp);
     $("#btn-refresh-logs")?.addEventListener("click", refreshServerLogs);
     $("#srv-log-unit")?.addEventListener("change", refreshServerLogs);
     $("#btn-srv-restart-afterglow")?.addEventListener("click", () => controlService("restart-afterglow"));

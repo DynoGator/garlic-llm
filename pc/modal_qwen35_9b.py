@@ -68,7 +68,14 @@ def convert_remote(src: str = STOCK, prefix: str = "model.language_model.", name
                                allow_patterns=["*.json", "*.safetensors", "*.jinja", "merges.txt"]))
     cfg = json.loads((d / "config.json").read_text())
     cfg = cfg.get("text_config", cfg)
-    wmap = json.loads((d / "model.safetensors.index.json").read_text())["weight_map"]
+    idx_file = d / "model.safetensors.index.json"
+    if idx_file.is_file():
+        wmap = json.loads(idx_file.read_text())["weight_map"]
+    elif (d / "model.safetensors").is_file():
+        with safe_open(str(d / "model.safetensors"), framework="pt") as sf:
+            wmap = {k: "model.safetensors" for k in sf.keys()}
+    else:
+        raise FileNotFoundError(f"{repo}: neither model.safetensors.index.json nor model.safetensors found")
     NAME = f"{name}-mix"
     files = {}
 

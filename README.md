@@ -48,8 +48,11 @@ flowchart LR
 
 ## Key Capabilities
 
-### 1. Seamless Model-Agnostic PS4 Pro Hot-Swapping
-- **Zero Hardcoded Model Names or Context Sizes:** The Control Plane dynamically probes `/v1/models` (plus `/health` and `/props` fallbacks) on startup, background heartbeat, before every chat turn, and via the 1-click **Resync PS4 Model** button.
+### 1. Seamless Model-Agnostic PS4 Pro Hot-Swapping & Multi-Model Catalog
+- **Zero Hardcoded Model Names or Context Sizes:** The Control Plane dynamically probes `/v1/models` (plus `/health` and `/props` fallbacks) on startup, background heartbeat, before every chat turn, and via the 1-click **Resync PS4 Model** button, honoring Garlic 1.22+ Dual-package `loaded: true/false` flags and persistent HTTP keep-alive connection pooling.
+- **1-Click Dual 9B ↔ 27B Engine Switching & Non-Destructive GoldHEN FTP Sync (`:2121`):** Switch between 9B and 27B engines remotely via `/api/ps4/switch` (`503 model_loading` + `Retry-After` auto-reconnect), inspect the full PS4 Pro 9B & 27B model roster (`/api/ps4/catalog`), and non-destructively deploy staged `/data/garlic/models/<name>/` variants + side-by-side Fake PKGs (`/data/pkg/`) via **Sync Staged Models to PS4 FTP** (`garlic-ps4-sync`) or background auto-sync when GoldHEN FTP opens.
+- **Pure-Python PS4 Fake PKG Reader (`pc/fpkg_read.py`) & Enhanced Converters:** Inspect or extract embedded weights from any OpenOrbis Fake PKG (`Garlic-LLM-*-1.22.pkg`, `DarkGarlic-LLM-1.20-full.pkg`) using stdlib OpenSSL `EVP_aes_128_xts` + PFSC (no `.NET` or `libssl1.1` required), pass `.pkg` paths or Hugging Face URLs directly as `pc/variant_27b.py --base=...`, and convert both sharded and single-file (`model.safetensors`) Qwen3.5-9B checkpoints via `pc/checkpoint.py` & `pc/modal_qwen35_9b.py`.
+- **Accurate Prefill-Separated Decode `tok/s` & Prefix-Cache Telemetry:** Streams with `stream_options.include_usage = true` to report true PS4 GPU decode `tok/s` (excluding TTFT prefill latency) alongside authoritative `prompt_tokens` and `cached_tokens` prefix-cache hits.
 - **Live Adaptation Without Server Restarts:** Boot or switch to *any* model on the PS4 Pro's Garlic LLM console UI and the Control Plane automatically:
   1. Hot-updates the active model badge, live `tok/s` meter, and context budget bar.
   2. Scales input trimming and per-tool word caps (`config/models.toml` + `~/.config/garlic-hub/models.toml`).
@@ -119,10 +122,16 @@ garlic-llm/
 │   ├── PORTING.md              # Raspberry Pi 5 ARM64, Pixel 8 Pro & Pixel 9 Pro XL (GrapheneOS)
 │   ├── TROUBLESHOOTING.md      # LAN, model hot-swap, PEP 668, Playwright & AGY diagnostics
 │   └── UPSTREAM_PS4_CONSOLE.md # Original upstream PS4 Garlic LLM documentation
+├── pc/
+│   ├── fpkg_read.py            # Pure-Python PS4 Fake PKG (AES-128-XTS + PFS/PFSC) reader & extractor
+│   ├── variant_27b.py          # Ternary Bonsai 2.5 27B PTQ1_0 GGUF -> PS4 converter (accepts .pkg --base)
+│   ├── checkpoint.py           # Sharded & single-file Qwen3.5-9B safetensors validator
+│   └── modal_qwen35_9b.py      # Modal cloud Q4I/Q3I converter for Qwen3.5-9B fine-tunes/abliterations
 ├── scripts/
 │   ├── install.sh              # Idempotent installer (.venv, Chromium, systemd, Desktop icons)
 │   ├── configure.sh            # Interactive & CLI-flag configuration wizard
 │   ├── doctor.sh               # Comprehensive stack health & connectivity checker
+│   ├── sync_ps4_models.py      # Non-destructive PS4 Pro model roster & GoldHEN FTP (:2121) / USB sync CLI
 │   └── uninstall.sh            # Clean removal (preserves ~/Desktop/memory by default)
 ├── src/
 │   ├── platform_adapters/      # OS/arch/Termux/GrapheneOS/Pi 5 Hailo detection & hooks

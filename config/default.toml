@@ -5,7 +5,9 @@
 # Auto-detected from ~/Desktop/Garlic_PS4_Start.desktop when auto_detect_from_desktop = true
 host = "192.168.8.50"
 port = 8080
+ftp_port = 2121
 auto_detect_from_desktop = true
+auto_sync_staged_ftp = true
 poll_interval_sec = 8.0
 request_timeout_sec = 180.0
 
@@ -19,6 +21,7 @@ log_level = "info"
 llm_home = "~/Desktop/memory"
 config_dir = "~/.config/garlic-hub"
 browser_profile = "~/.config/garlic-hub/browser_profile"
+staging_dir = "~/garlic-llm-tools/ps4-models-staging"
 desktop_start_launcher = "~/Desktop/Garlic_PS4_Start.desktop"
 desktop_stop_launcher = "~/Desktop/Garlic_PS4_Stop.desktop"
 

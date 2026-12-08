@@ -9,6 +9,7 @@ import os
 import re
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, unquote, urlparse
 
 import httpx
 from bs4 import BeautifulSoup
@@ -216,6 +217,21 @@ OPENAI_TOOLS_SCHEMA: list[dict[str, Any]] = [
 ALLOWED_TOOL_NAMES: set[str] = {t["function"]["name"] for t in OPENAI_TOOLS_SCHEMA}
 
 
+def _unwrap_ddg_url(raw_href: str) -> str:
+    """Decode DuckDuckGo HTML redirect wrappers (//duckduckgo.com/l/?uddg=...) into direct URLs."""
+    if not raw_href:
+        return ""
+    candidate = f"https:{raw_href}" if raw_href.startswith("//") else raw_href
+    try:
+        parsed = urlparse(candidate)
+        qs = parse_qs(parsed.query)
+        if "uddg" in qs and qs["uddg"]:
+            return unquote(qs["uddg"][0])
+    except Exception:
+        pass
+    return candidate
+
+
 class ToolDispatcher:
     def __init__(
         self,
@@ -420,7 +436,8 @@ class ToolDispatcher:
                     if not a_tag:
                         continue
                     title = a_tag.get_text(" ", strip=True)
-                    href = a_tag.get("href", "")
+                    raw_href = str(a_tag.get("href", "")).strip()
+                    href = _unwrap_ddg_url(raw_href)
                     snippet = snip_tag.get_text(" ", strip=True) if snip_tag else ""
                     items.append(f"[{idx}] {title}\n    URL: {href}\n    {snippet}")
                     if len(items) >= lim:

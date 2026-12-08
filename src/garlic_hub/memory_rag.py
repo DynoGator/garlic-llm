@@ -4,6 +4,7 @@ and GitHub Portfolio Sync (sync_github.py) integration with full Telemetry track
 """
 from __future__ import annotations
 
+import asyncio
 import os
 import re
 import sqlite3
@@ -133,6 +134,10 @@ class MemoryRAGService:
                 conn.close()
 
         return {"ok": True, "updated_files": updated_files, "new_chunks": new_chunks, "pruned": pruned}
+
+    async def ingest_async(self) -> dict[str, Any]:
+        """Run thread-safe FTS5 incremental ingest off the asyncio event loop."""
+        return await asyncio.to_thread(self.ingest_sync)
 
     def stats(self) -> dict[str, Any]:
         self.ensure_initialized()
@@ -300,7 +305,7 @@ class MemoryRAGService:
             env=env,
             timeout_sec=45.0,
         )
-        ing = self.ingest_sync()
+        ing = await self.ingest_async()
         return {"ok": rc == 0, "exit_code": rc, "output": out, "job_id": job.job_id, "ingest": ing}
 
     async def run_sync_github(self, username: str = "DynoGator", no_forks: bool = False) -> dict[str, Any]:
@@ -323,5 +328,5 @@ class MemoryRAGService:
             env=env,
             timeout_sec=120.0,
         )
-        ing = self.ingest_sync()
+        ing = await self.ingest_async()
         return {"ok": rc == 0, "exit_code": rc, "output": out, "job_id": job.job_id, "ingest": ing}

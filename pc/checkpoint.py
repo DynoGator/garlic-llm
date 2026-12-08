@@ -21,8 +21,6 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-import numpy as np
-
 STOCK = "Qwen/Qwen3.5-9B"
 # Qwen3.5-9B's text model (config.json "text_config"): what the app is built for
 SHAPE = dict(num_hidden_layers=32, hidden_size=4096, intermediate_size=12288, num_attention_heads=16,
@@ -103,15 +101,31 @@ class Checkpoint:
         try:
             self.weight_map = self.json("model.safetensors.index.json")["weight_map"]
         except CheckpointError as e:
-            raise CheckpointError(f"{e}\nThe converters take sharded safetensors with model.safetensors.index.json, as "
-                                  f"{STOCK} has; save the model that way (save_pretrained does) and try again.")
-        # the text model's tensors: model.language_model.* as in Qwen3.5-9B, or model.* when only the text model
-        # was saved
-        self.prefix = next((p for p in ("model.language_model.", "model.") if p + "embed_tokens.weight" in
-                            self.weight_map), None)
+            # Support single-file unsharded checkpoints (model.safetensors without an index JSON)
+            try:
+                _, single_hdr = self.header("model.safetensors")
+                self.weight_map = {k: "model.safetensors" for k in single_hdr if k != "__metadata__"}
+            except CheckpointError:
+                raise CheckpointError(
+                    f"{e}\nThe converters take sharded safetensors with model.safetensors.index.json "
+                    f"(or a single model.safetensors file), as {STOCK} has; save the model that way and try again."
+                )
+        # the text model's tensors: model.language_model.* as in Qwen3.5-9B, model.* when only the text model
+        # was saved, or nested model.language_model.(language_model.)* wrappers emitted by some VLM fine-tune tools
+        self.prefix = next(
+            (p for p in ("model.language_model.", "model.") if p + "embed_tokens.weight" in self.weight_map),
+            next(
+                (
+                    k[: -len("embed_tokens.weight")]
+                    for k in sorted(self.weight_map)
+                    if k.startswith("model.") and k.endswith(".embed_tokens.weight") and "visual" not in k
+                ),
+                None,
+            ),
+        )
         if self.prefix is None:
             raise CheckpointError(f"{self.src}: no model.language_model.embed_tokens.weight (nor "
-                                  "model.embed_tokens.weight) in model.safetensors.index.json: not a Qwen3.5-9B")
+                                  "model.embed_tokens.weight) in safetensors checkpoint: not a Qwen3.5-9B")
         self.has_mtp = all(n in self.weight_map for n in expected(self.prefix, mtp=True) if n.startswith(MTP))
 
     # ---- reading ----
@@ -182,6 +196,8 @@ class Checkpoint:
 
     def tensor(self, name):
         """A tensor as float32 (from BF16, F16 or F32)."""
+        import numpy as np
+
         shard = self.weight_map[name]
         base, h = self.header(shard)
         e = h[name]

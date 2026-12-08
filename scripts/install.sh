@@ -39,7 +39,7 @@ fail() { echo -e "  ${C_RED}[FAIL]${C_RESET} $*" >&2; exit 1; }
 trap 'echo -e "\n  ${C_RED}[FAIL]${C_RESET} Installer aborted on line ${LINENO}. Run bash scripts/doctor.sh for diagnostics." >&2' ERR
 
 echo "======================================================================"
-echo " Garlic LLM Host Control Plane — Automated Installer (v1.0.1)"
+echo " Garlic LLM Host Control Plane — Automated Installer (v1.1.1)"
 echo " Repository : ${REPO_ROOT}"
 echo " Config Dir : ${CONFIG_DIR}"
 echo " Memory Dir : ${DEFAULT_LLM_HOME}"
@@ -350,8 +350,13 @@ echo "======================================================================"
 notify_user "Garlic LLM Control Plane — STOPPED" "\${SUMMARY_TEXT}" 6
 EOF
 
-chmod +x "${HOME}/.local/bin/garlic-ps4-start" "${HOME}/.local/bin/garlic-ps4-stop"
-ok "Installed ~/.local/bin/garlic-ps4-start and ~/.local/bin/garlic-ps4-stop"
+chmod +x "${HOME}/.local/bin/garlic-ps4-start" "${HOME}/.local/bin/garlic-ps4-stop" "${REPO_ROOT}/scripts/sync_ps4_models.py"
+cat > "${HOME}/.local/bin/garlic-ps4-sync" <<EOF
+#!/usr/bin/env bash
+exec "${VENV_DIR}/bin/python" "${REPO_ROOT}/scripts/sync_ps4_models.py" "\$@"
+EOF
+chmod +x "${HOME}/.local/bin/garlic-ps4-sync"
+ok "Installed ~/.local/bin/garlic-ps4-start, garlic-ps4-stop, and garlic-ps4-sync"
 
 # ------------------------------------------------------------------------------
 # STEP 8/9: Configure systemd --user Service & Desktop Icons
