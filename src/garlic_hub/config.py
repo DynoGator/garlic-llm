@@ -297,9 +297,9 @@ class ConfigManager:
         ratio = min(0.96, max(0.5, float(prof.get("context_safety_ratio", 0.88))))
         budget_units = int(ctx_len * ratio)
 
-        min_words = int(defaults.get("min_tool_word_cap", 280))
-        max_words = int(defaults.get("max_tool_word_cap", 800))
-        word_ratio = float(defaults.get("tool_word_ratio", 0.032))
+        min_words = int(defaults.get("min_tool_word_cap", 200))
+        max_words = int(defaults.get("max_tool_word_cap", 520))
+        word_ratio = float(defaults.get("tool_word_ratio", 0.02442))
         computed_words = int(ctx_len * word_ratio)
         tool_word_cap = int(prof.get("tool_word_cap", max(min_words, min(max_words, computed_words))))
 

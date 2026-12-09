@@ -5,15 +5,19 @@ configurable reasoning-tag streaming parser, and JSON prompt-fallback tool parse
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 import uuid
 from pathlib import Path
 from typing import Any
 
+DEFAULT_TOOL_MAX_WORDS = 400
+CHARS_PER_WORD_CAP = 6.5  # ~400 words -> ~2,600 chars
+
 
 def estimate_units(obj: Any) -> int:
-    """Fast character-based context unit estimator (~3.6 chars per unit + framing overhead)."""
+    """Fast character-based context unit estimator (~3 chars per token + framing overhead)."""
     if obj is None:
         return 0
     if isinstance(obj, str):
@@ -22,22 +26,91 @@ def estimate_units(obj: Any) -> int:
     return max(1, len(raw) // 3)
 
 
+def _is_tool_message(msg: dict[str, Any]) -> bool:
+    role = msg.get("role")
+    if role == "tool":
+        return True
+    if role == "user" and str(msg.get("content") or "").startswith("[Tool Output for "):
+        return True
+    return False
+
+
+def summarize_tool_output_one_line(msg: dict[str, Any]) -> str:
+    """Compact an older tool output message into a single-line summary for pre-flight context safety."""
+    raw = str(msg.get("content") or "")
+    role = msg.get("role")
+    is_fallback_user = role == "user" and raw.startswith("[Tool Output for ")
+
+    if is_fallback_user:
+        head, _, body = raw.partition("\n")
+        tool_name = head.removeprefix("[Tool Output for ").split("]", 1)[0].strip() or "tool"
+    else:
+        tool_name = str(msg.get("name") or "tool").strip() or "tool"
+        body = raw
+
+    if "\n" not in raw and "[Compacted " in raw:
+        return raw
+
+    m_saved = re.search(r"saved to:\s*([^\]]+)\]", raw, re.IGNORECASE)
+    saved_note = f" | full: {m_saved.group(1).strip()}" if m_saved else ""
+
+    stripped_body = re.sub(
+        r"\[(?:Output capped|Full (?:raw )?output saved to:|Tool result shortened)[^\]]*\]",
+        "",
+        body,
+        flags=re.IGNORECASE,
+    )
+    flat_preview = " ".join(stripped_body.split())[:96]
+    if len(" ".join(stripped_body.split())) > 96:
+        flat_preview = flat_preview.rstrip() + "..."
+    if not flat_preview:
+        flat_preview = "(empty)"
+
+    summary = f"[Compacted {tool_name} ({len(raw)} chars): {flat_preview}{saved_note}]"
+    if is_fallback_user:
+        return f"[Tool Output for {tool_name}]: {summary}"
+    return summary
+
+
 def trim_conversation_to_budget(
     messages: list[dict[str, Any]],
     tools: list[dict[str, Any]] | None,
     max_output_units: int,
     budget_units: int,
+    context_length: int | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     """
-    Trim oldest middle turns (keeping tool_call + tool_result blocks atomic)
-    so total input + reserved output fits safely inside the active model's budget.
+    Pre-flight context-window safety trimmer:
+      1. If estimated prompt tokens exceed 80% of the active model's context window (or target input budget),
+         compact older tool outputs in-memory to 1-line summaries FIRST (leaving session .json untouched).
+      2. If still over budget, drop oldest middle turn blocks atomically (tool_calls + tool results together).
+      3. If the newest tool block alone still exceeds budget, shorten it non-destructively.
     """
+    copied_all = [dict(m) for m in messages]
     tool_overhead = estimate_units(tools) if tools else 0
-    target_input = max(512, budget_units - min(max_output_units, budget_units // 3) - tool_overhead)
+    budget_input = max(512, budget_units - min(max_output_units, budget_units // 3) - tool_overhead)
+
+    if context_length and context_length > 0:
+        eighty_pct_prompt_limit = max(256, int(context_length * 0.80) - tool_overhead)
+        target_input = min(budget_input, eighty_pct_prompt_limit)
+    else:
+        target_input = budget_input
+
+    # Pass 1: Compact older tool outputs in-memory to 1-line summaries when over 80% / target_input
+    if estimate_units(copied_all) + tool_overhead > target_input:
+        trailing_tool_start = len(copied_all)
+        while trailing_tool_start > 0 and _is_tool_message(copied_all[trailing_tool_start - 1]):
+            trailing_tool_start -= 1
+
+        older_tool_indices = [
+            i for i in range(0, trailing_tool_start) if _is_tool_message(copied_all[i])
+        ]
+        for idx_t in older_tool_indices:
+            copied_all[idx_t]["content"] = summarize_tool_output_one_line(copied_all[idx_t])
 
     sys_msgs: list[dict[str, Any]] = []
     rest: list[dict[str, Any]] = []
-    for m in messages:
+    for m in copied_all:
         if m.get("role") == "system" and not rest:
             sys_msgs.append(m)
         else:
@@ -91,10 +164,10 @@ def _shrink_newest_tool_block(
     """
     copied = [dict(m) for m in messages]
     last = len(copied) - 1
-    if last < 0 or copied[last].get("role") != "tool":
+    if last < 0 or not _is_tool_message(copied[last]):
         return copied
     first = last
-    while first - 1 >= 0 and copied[first - 1].get("role") == "tool":
+    while first - 1 >= 0 and _is_tool_message(copied[first - 1]):
         first -= 1
 
     def total() -> int:
@@ -116,33 +189,86 @@ def _shrink_newest_tool_block(
     return copied
 
 
+_EXISTING_SAVED_FOOTER_RE = re.compile(
+    r"\n\n\[(?:Output capped at [^\]]*?Full output saved to:|Full output saved to:)\s*([^\]]+)\]\s*$",
+    re.IGNORECASE,
+)
+
+
 def cap_tool_output(
     text: str,
-    word_cap: int,
-    overflow_dir: Path,
-    prefix: str = "tool_out",
+    max_words: int | None = None,
+    label: str | Path | None = None,
+    prefix: str | None = None,
+    *,
+    word_cap: int | None = None,
+    overflow_dir: Path | None = None,
+    max_chars: int | None = None,
 ) -> str:
     """
-    Cap tool responses to `word_cap` words so no tool result ever overflows the PS4 model's
-    active context window. Saves the complete untruncated output to disk when trimmed.
+    Central tool-response budget guard (`cap_tool_output(text, max_words, label)`):
+      - Enforces BOTH `max_words` (default 400) and `max_chars` (~6.5 chars/word -> ~2,600 chars default)
+        so space-free minified JSON/code can never blow out PS4 context.
+      - Always saves the full raw output to `<llm_home>/tmp/<label>_<timestamp>.txt` and includes that path.
     """
-    cleaned = (text or "").strip()
-    if not cleaned:
-        return "(no output)"
+    effective_words = max(
+        25,
+        int(max_words if max_words is not None else (word_cap if word_cap is not None else DEFAULT_TOOL_MAX_WORDS)),
+    )
+    effective_chars = max(
+        200,
+        int(max_chars if max_chars is not None else round(effective_words * CHARS_PER_WORD_CAP)),
+    )
 
-    words = cleaned.split()
-    if len(words) <= word_cap:
-        return cleaned
+    if isinstance(label, Path):
+        resolved_dir = label
+        resolved_label = str(prefix or "tool_out")
+    else:
+        resolved_label = str(label or prefix or "tool_out")
+        if overflow_dir is not None:
+            resolved_dir = overflow_dir
+        else:
+            llm_home = Path(
+                os.environ.get("GARLIC_LLM_HOME")
+                or os.environ.get("LLM_HOME")
+                or (Path.home() / "Desktop" / "memory")
+            ).expanduser().resolve()
+            resolved_dir = llm_home / "tmp"
 
-    overflow_dir.mkdir(parents=True, exist_ok=True)
-    stamp = time.strftime("%Y%m%d_%H%M%S")
-    out_file = overflow_dir / f"{prefix}_{stamp}_{uuid.uuid4().hex[:6]}.txt"
-    out_file.write_text(cleaned, encoding="utf-8")
+    raw_input = (text or "").strip()
 
-    preview = " ".join(words[:word_cap])
+    # Idempotency guard: if already processed by cap_tool_output and fits current limits, avoid double-wrapping
+    existing_match = _EXISTING_SAVED_FOOTER_RE.search(raw_input)
+    if existing_match:
+        body_without_footer = raw_input[: existing_match.start()].strip()
+        if len(body_without_footer.split()) <= effective_words and len(body_without_footer) <= effective_chars:
+            return raw_input
+        raw_input = body_without_footer
+
+    safe_label = re.sub(r"[^A-Za-z0-9_.\-]+", "_", resolved_label).strip("_") or "tool"
+    resolved_dir.mkdir(parents=True, exist_ok=True)
+    now = time.time()
+    stamp = f"{time.strftime('%Y%m%d_%H%M%S', time.localtime(now))}_{int((now % 1) * 1_000_000):06d}_{uuid.uuid4().hex[:4]}"
+    out_file = resolved_dir / f"{safe_label}_{stamp}.txt"
+    out_file.write_text(raw_input if raw_input else "(no output)", encoding="utf-8")
+
+    if not raw_input:
+        return f"(no output)\n\n[Full output saved to: {out_file}]"
+
+    words = raw_input.split()
+    exceeds_words = len(words) > effective_words
+    exceeds_chars = len(raw_input) > effective_chars
+
+    if not exceeds_words and not exceeds_chars:
+        return f"{raw_input}\n\n[Full output saved to: {out_file}]"
+
+    preview = " ".join(words[:effective_words]) if exceeds_words else raw_input
+    if len(preview) > effective_chars:
+        preview = preview[:effective_chars].rstrip()
+
     return (
         f"{preview}\n\n"
-        f"[Output capped at {word_cap}/{len(words)} words for active model context safety. "
+        f"[Output capped at {effective_words}/{len(words)} words ({effective_chars} chars max) for active model context safety. "
         f"Full output saved to: {out_file}]"
     )
 

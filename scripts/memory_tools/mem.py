@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Lean local RAG & persistent memory CLI using SQLite FTS5 (stdlib only)."""
+from __future__ import annotations
+
 import argparse
 import hashlib
 import os
@@ -7,6 +9,7 @@ import re
 import sqlite3
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 BASE_DIR = Path(
     os.environ.get("GARLIC_LLM_HOME")
@@ -17,7 +20,12 @@ DB_PATH = BASE_DIR / "rag.db"
 DIRS = ("current_events", "research_breakthroughs", "technical_docs", "sessions")
 CHUNK_WORDS = 200
 OVERLAP_WORDS = 40
-MAX_SEARCH_WORDS = 450
+MAX_SEARCH_WORDS = 400
+
+THREAD_ID_QUERY_RE = re.compile(
+    r"\b\d{4}-(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)-\d{2}(?:-\d{2}:\d{2}_[A-Za-z0-9_]+)?\b",
+    re.IGNORECASE,
+)
 
 
 def connect() -> sqlite3.Connection:
@@ -67,6 +75,187 @@ def extract_tags(text: str) -> str:
     return ", ".join(m.strip() for m in matches if m.strip())
 
 
+def _norm_stem(raw: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", (raw or "").lower()).strip("-")
+
+
+def build_stem_candidates(query: str) -> set[str]:
+    raw_tokens = [t.lower().strip(".,:;!?\"'()[]{}") for t in re.findall(r"[A-Za-z0-9_\-\.:]+", query or "")]
+    candidates: set[str] = set()
+    norm_list: list[str] = []
+    for tok in raw_tokens:
+        if len(tok) >= 2:
+            candidates.add(tok)
+        nt = _norm_stem(tok)
+        if len(nt) >= 2:
+            candidates.add(nt)
+            norm_list.append(nt)
+    for span in (2, 3, 4):
+        for i in range(0, max(0, len(norm_list) - span + 1)):
+            joined = "-".join(norm_list[i : i + span])
+            if len(joined) >= 3:
+                candidates.add(joined)
+    return candidates
+
+
+def source_matches_query_stem(source: str, stem_candidates: set[str]) -> bool:
+    stem_low = Path(source).stem.lower()
+    norm_s = _norm_stem(stem_low)
+    if len(stem_low) >= 2 and stem_low in stem_candidates:
+        return True
+    if len(norm_s) >= 2 and norm_s in stem_candidates:
+        return True
+    return False
+
+
+def compute_ranked_score(
+    raw_bm25: float,
+    source: str,
+    category: str,
+    content: str,
+    matched_all: bool,
+    stem_matched: bool,
+    prioritize_docs: bool,
+) -> float:
+    """
+    Compute weighted search rank (more negative = stronger match, matching SQLite FTS5 bm25()).
+    """
+    score = float(raw_bm25)
+    if matched_all:
+        score -= 1.5
+
+    if prioritize_docs:
+        if source.startswith("technical_docs/github_repos/"):
+            score = score * 2.2 - 14.0
+        elif category == "technical_docs":
+            score = score * 1.8 - 9.0
+        elif category in ("research_breakthroughs", "current_events"):
+            score = score * 1.1 - 3.5
+        elif category == "sessions":
+            score = score * 0.35 + 8.0
+
+    if stem_matched and (not prioritize_docs or category != "sessions"):
+        score -= 1050.0 if source.startswith("technical_docs/github_repos/") else 1000.0
+        if (content or "").lstrip().startswith("# "):
+            score -= 2.0
+
+    return score
+
+
+def build_fts_query(raw: str, use_or: bool = False) -> str:
+    tokens = re.findall(r"[A-Za-z0-9_\-\.]+", raw or "")
+    if not tokens:
+        return ""
+    sep = " OR " if use_or else " "
+    return sep.join(f'"{t}"' for t in tokens)
+
+
+def search_ranked_chunks(
+    conn: sqlite3.Connection,
+    query: str,
+    limit: int = 3,
+    category: str = "",
+    include_sessions: bool = False,
+) -> list[dict[str, Any]]:
+    q_and = build_fts_query(query, use_or=False)
+    if not q_and:
+        return []
+    q_or = build_fts_query(query, use_or=True)
+    fts_token_count = len(re.findall(r"[A-Za-z0-9_\-\.]+", query or ""))
+
+    cat = (category or "").strip().lower()
+    is_thread_query = bool(THREAD_ID_QUERY_RE.search(query or ""))
+    explicit_sessions = cat == "sessions"
+    prioritize_docs = not (is_thread_query or explicit_sessions)
+
+    where_extra = ""
+    extra_params: tuple[Any, ...] = ()
+    if cat:
+        where_extra = " AND category = ?"
+        extra_params = (cat,)
+    elif not include_sessions and not is_thread_query:
+        where_extra = " AND category != 'sessions'"
+
+    pool_limit = max(60, limit * 20)
+    sql = f"""
+        SELECT rowid, source, category, tags, updated_at, content, bm25(chunks) AS rank
+        FROM chunks
+        WHERE chunks MATCH ?{where_extra}
+        ORDER BY rank
+        LIMIT ?
+    """
+
+    candidates: dict[int, dict[str, Any]] = {}
+    for row in conn.execute(sql, (q_and, *extra_params, pool_limit)).fetchall():
+        candidates[int(row[0])] = {
+            "rowid": int(row[0]),
+            "source": row[1],
+            "category": row[2],
+            "tags": row[3],
+            "updated_at": row[4],
+            "content": row[5],
+            "raw_bm25": float(row[6]),
+            "matched_all": True,
+        }
+
+    if fts_token_count > 1 and q_or:
+        for row in conn.execute(sql, (q_or, *extra_params, pool_limit)).fetchall():
+            rid = int(row[0])
+            if rid not in candidates:
+                candidates[rid] = {
+                    "rowid": rid,
+                    "source": row[1],
+                    "category": row[2],
+                    "tags": row[3],
+                    "updated_at": row[4],
+                    "content": row[5],
+                    "raw_bm25": float(row[6]),
+                    "matched_all": False,
+                }
+
+    stem_candidates = build_stem_candidates(query)
+    if stem_candidates:
+        meta_sql = "SELECT source, category FROM meta WHERE 1=1" + where_extra
+        for src, _src_cat in conn.execute(meta_sql, extra_params).fetchall():
+            if not source_matches_query_stem(src, stem_candidates):
+                continue
+            # Ensure lead overview chunk(s) of stem-matched documents are always in the candidate pool
+            lead_rows = conn.execute(
+                "SELECT rowid, source, category, tags, updated_at, content FROM chunks WHERE source = ? ORDER BY rowid ASC LIMIT ?",
+                (src, max(4, limit)),
+            ).fetchall()
+            for idx_lead, lrow in enumerate(lead_rows):
+                rid = int(lrow[0])
+                if rid not in candidates:
+                    candidates[rid] = {
+                        "rowid": rid,
+                        "source": lrow[1],
+                        "category": lrow[2],
+                        "tags": lrow[3],
+                        "updated_at": lrow[4],
+                        "content": lrow[5],
+                        "raw_bm25": -4.0 + (idx_lead * 0.25),
+                        "matched_all": False,
+                    }
+
+    scored: list[dict[str, Any]] = []
+    for item in candidates.values():
+        stem_hit = source_matches_query_stem(item["source"], stem_candidates)
+        eff = compute_ranked_score(
+            raw_bm25=item["raw_bm25"],
+            source=item["source"],
+            category=item["category"],
+            content=item["content"],
+            matched_all=item["matched_all"],
+            stem_matched=stem_hit,
+            prioritize_docs=prioritize_docs,
+        )
+        scored.append({**item, "score": round(eff, 3)})
+
+    scored.sort(key=lambda x: (x["score"], x["rowid"]))
+    return scored[: max(1, int(limit))]
+
+
 def cmd_ingest(args: argparse.Namespace) -> None:
     init_db(quiet=True)
     now = datetime.now().isoformat(timespec="seconds")
@@ -96,10 +285,9 @@ def cmd_ingest(args: argparse.Namespace) -> None:
                 cur.execute("DELETE FROM chunks WHERE source = ?", (rel,))
                 file_tags = extract_tags(raw)[:120]
                 for piece in chunk_text(raw):
-                    tags = file_tags
                     cur.execute(
                         "INSERT INTO chunks (source, category, tags, updated_at, content) VALUES (?, ?, ?, ?, ?)",
-                        (rel, category, tags, now, piece),
+                        (rel, category, file_tags, now, piece),
                     )
                     total_new_chunks += 1
 
@@ -109,7 +297,6 @@ def cmd_ingest(args: argparse.Namespace) -> None:
                 )
                 updated_files += 1
 
-        # Prune deleted files
         existing = {r[0] for r in cur.execute("SELECT source FROM meta").fetchall()}
         for stale in existing - seen_sources:
             cur.execute("DELETE FROM chunks WHERE source = ?", (stale,))
@@ -135,48 +322,35 @@ def cmd_add(args: argparse.Namespace) -> None:
     print(f"Saved note to {target.relative_to(BASE_DIR)} and indexed.")
 
 
-def build_fts_query(raw: str, use_or: bool = False) -> str:
-    tokens = re.findall(r"[A-Za-z0-9_\-\.]+", raw)
-    if not tokens:
-        return ""
-    sep = " OR " if use_or else " "
-    return sep.join(f'"{t}"' for t in tokens)
-
-
 def cmd_search(args: argparse.Namespace) -> None:
     init_db(quiet=True)
-    q_and = build_fts_query(args.query, use_or=False)
-    if not q_and:
+    if not build_fts_query(args.query, use_or=False):
         print("Empty search query.")
         return
 
-    sql = """
-        SELECT source, category, tags, content, bm25(chunks) AS rank
-        FROM chunks
-        WHERE chunks MATCH ?
-        ORDER BY rank
-        LIMIT ?
-    """
     with connect() as conn:
-        rows = conn.execute(sql, (q_and, args.limit)).fetchall()
-        if not rows:
-            q_or = build_fts_query(args.query, use_or=True)
-            rows = conn.execute(sql, (q_or, args.limit)).fetchall()
+        rows = search_ranked_chunks(
+            conn=conn,
+            query=args.query,
+            limit=args.limit,
+            category=getattr(args, "category", "") or "",
+            include_sessions=bool(getattr(args, "include_sessions", False)),
+        )
 
     if not rows:
         print("No matching chunks found.")
         return
 
     remaining = MAX_SEARCH_WORDS
-    for idx, (source, category, tags, content, rank) in enumerate(rows, 1):
+    for idx, hit in enumerate(rows, 1):
         if remaining <= 0:
             break
-        words = content.split()
+        words = str(hit["content"]).split()
         snippet_words = words[:remaining]
         remaining -= len(snippet_words)
         suffix = " ..." if len(words) > len(snippet_words) else ""
-        tag_str = f" | tags: {tags}" if tags else ""
-        print(f"[{idx}] {source} ({category}{tag_str}) [score={rank:.2f}]")
+        tag_str = f" | tags: {hit['tags']}" if hit["tags"] else ""
+        print(f"[{idx}] {hit['source']} ({hit['category']}{tag_str}) [score={hit['score']:.2f}]")
         print(" ".join(snippet_words) + suffix)
         print()
 
@@ -206,6 +380,17 @@ def main() -> None:
     p_search = sub.add_parser("search")
     p_search.add_argument("query")
     p_search.add_argument("--limit", type=int, default=3)
+    p_search.add_argument(
+        "--category",
+        default="",
+        choices=["", "technical_docs", "research_breakthroughs", "current_events", "sessions"],
+        help="Filter search to a specific memory category",
+    )
+    p_search.add_argument(
+        "--include-sessions",
+        action="store_true",
+        help="Include saved chat session transcripts in search results",
+    )
 
     args = p.parse_args()
     {

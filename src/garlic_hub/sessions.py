@@ -74,8 +74,32 @@ def build_strict_thread_id(
     return candidate
 
 
+_REASONING_DETAILS_RE = re.compile(r"<details>\s*<summary>\s*Reasoning\s*</summary>[\s\S]*?</details>", re.IGNORECASE)
+_INLINE_THINK_RE = re.compile(r"<(?:think|thought)\b[^>]*>[\s\S]*?</(?:think|thought)\s*>", re.IGNORECASE)
+_CAPPED_BLOCK_RE = re.compile(
+    r"\[(?:Output capped|Full (?:raw )?output saved to:|Tool result shortened|Output truncated at max_tokens)[^\]]*\]",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_markdown_content(raw_text: str) -> str:
+    """Strip reasoning blocks and tool-capping/truncation notices from RAG Markdown transcripts."""
+    if not raw_text:
+        return ""
+    cleaned = _REASONING_DETAILS_RE.sub("", raw_text)
+    cleaned = _INLINE_THINK_RE.sub("", cleaned)
+    cleaned = _CAPPED_BLOCK_RE.sub("", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
+
+
 def render_session_markdown(doc: dict[str, Any]) -> str:
-    tid = doc["id"]
+    """
+    Render a clean RAG-safe Markdown transcript containing ONLY user messages and final
+    assistant answers (no ## TOOL dumps, reasoning traces, tool_calls, or [Output capped ...] noise).
+    Full tool calls/outputs remain preserved in <thread_id>.json for UI reload.
+    """
+    tid = str(doc.get("id") or "UNKNOWN_SESSION")
     title = doc.get("title") or tid
     slug_words = [w.lower() for w in tid.split("_")[1:4]]
     models_used = doc.get("models_used") or ([doc["model"]] if doc.get("model") else [])
@@ -91,21 +115,49 @@ def render_session_markdown(doc: dict[str, Any]) -> str:
         "",
     ]
     for msg in doc.get("messages") or []:
-        role = str(msg.get("role", "user")).upper()
-        model_tag = f" ({msg['model']})" if msg.get("model") else ""
-        lines.append(f"## {role}{model_tag}")
-        if msg.get("reasoning_content"):
-            lines.append("<details><summary>Reasoning</summary>\n")
-            lines.append(str(msg["reasoning_content"]).strip())
-            lines.append("\n</details>\n")
-        if msg.get("content"):
-            lines.append(str(msg["content"]).strip())
-        if msg.get("tool_calls"):
-            for tc in msg["tool_calls"]:
-                fn = tc.get("function") or {}
-                lines.append(f"- Tool `{fn.get('name', 'tool')}`: `{fn.get('arguments', '{}')}`")
+        role_low = str(msg.get("role") or "").strip().lower()
+        if role_low not in ("user", "assistant"):
+            continue
+
+        raw_content = str(msg.get("content") or "")
+        if role_low == "user" and raw_content.lstrip().startswith("[Tool Output for "):
+            continue
+        if role_low == "assistant":
+            # Exclude intermediate tool-invocation turns and raw fallback tool dumps from RAG .md
+            if msg.get("tool_calls"):
+                continue
+            if raw_content.lstrip().startswith("Findings collected from the tool results in this turn:"):
+                continue
+
+        clean_body = _sanitize_markdown_content(raw_content)
+        if not clean_body:
+            continue
+
+        model_tag = f" ({msg['model']})" if (role_low == "assistant" and msg.get("model")) else ""
+        lines.append(f"## {role_low.upper()}{model_tag}")
+        lines.append(clean_body)
         lines.append("")
     return "\n".join(lines).strip() + "\n"
+
+
+def rebuild_session_markdowns(sessions_dir: Path | str) -> int:
+    """Regenerate all <thread_id>.md transcripts from their authoritative <thread_id>.json files."""
+    target_dir = Path(sessions_dir).expanduser().resolve()
+    if not target_dir.is_dir():
+        return 0
+    rebuilt = 0
+    for jf in sorted(target_dir.glob("*.json")):
+        try:
+            doc = json.loads(jf.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(doc, dict):
+            continue
+        doc.setdefault("id", jf.stem)
+        md_path = target_dir / f"{jf.stem}.md"
+        md_path.write_text(render_session_markdown(doc), encoding="utf-8")
+        rebuilt += 1
+    return rebuilt
 
 
 class SessionManager:
@@ -299,6 +351,12 @@ class SessionManager:
         if existed:
             self._trigger_async_index()
         return existed
+
+    def rebuild_markdown_transcripts(self) -> int:
+        count = rebuild_session_markdowns(self.sessions_dir)
+        if count > 0:
+            self._trigger_async_index()
+        return count
 
     def import_legacy_threads(self, legacy_dir: Path) -> int:
         """Non-destructively migrate any legacy thr_*.json conversations into strict session IDs."""

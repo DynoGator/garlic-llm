@@ -20,6 +20,72 @@ from .config import ConfigManager
 from .telemetry import TelemetryManager
 
 MEMORY_CATEGORIES = ("current_events", "research_breakthroughs", "technical_docs", "sessions")
+THREAD_ID_QUERY_RE = re.compile(
+    r"\b\d{4}-(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)-\d{2}(?:-\d{2}:\d{2}_[A-Za-z0-9_]+)?\b",
+    re.IGNORECASE,
+)
+
+
+def _norm_stem(raw: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", (raw or "").lower()).strip("-")
+
+
+def _build_stem_candidates(query: str) -> set[str]:
+    raw_tokens = [t.lower().strip(".,:;!?\"'()[]{}") for t in re.findall(r"[A-Za-z0-9_\-\.:]+", query or "")]
+    candidates: set[str] = set()
+    norm_list: list[str] = []
+    for tok in raw_tokens:
+        if len(tok) >= 2:
+            candidates.add(tok)
+        nt = _norm_stem(tok)
+        if len(nt) >= 2:
+            candidates.add(nt)
+            norm_list.append(nt)
+    for span in (2, 3, 4):
+        for i in range(0, max(0, len(norm_list) - span + 1)):
+            joined = "-".join(norm_list[i : i + span])
+            if len(joined) >= 3:
+                candidates.add(joined)
+    return candidates
+
+
+def _source_matches_stem(source: str, stem_candidates: set[str]) -> bool:
+    stem_low = Path(source).stem.lower()
+    norm_s = _norm_stem(stem_low)
+    return (len(stem_low) >= 2 and stem_low in stem_candidates) or (
+        len(norm_s) >= 2 and norm_s in stem_candidates
+    )
+
+
+def _compute_ranked_score(
+    raw_bm25: float,
+    source: str,
+    category: str,
+    content: str,
+    matched_all: bool,
+    stem_matched: bool,
+    prioritize_docs: bool,
+) -> float:
+    score = float(raw_bm25)
+    if matched_all:
+        score -= 1.5
+
+    if prioritize_docs:
+        if source.startswith("technical_docs/github_repos/"):
+            score = score * 2.2 - 14.0
+        elif category == "technical_docs":
+            score = score * 1.8 - 9.0
+        elif category in ("research_breakthroughs", "current_events"):
+            score = score * 1.1 - 3.5
+        elif category == "sessions":
+            score = score * 0.35 + 8.0
+
+    if stem_matched and (not prioritize_docs or category != "sessions"):
+        score -= 1050.0 if source.startswith("technical_docs/github_repos/") else 1000.0
+        if (content or "").lstrip().startswith("# "):
+            score -= 2.0
+
+    return score
 
 
 class MemoryRAGService:
@@ -165,7 +231,13 @@ class MemoryRAGService:
             "core_md_words": len(core_md.read_text(encoding="utf-8").split()) if core_md.is_file() else 0,
         }
 
-    def search(self, query: str, limit: int = 4, category: str = "") -> list[dict[str, Any]]:
+    def search(
+        self,
+        query: str,
+        limit: int = 4,
+        category: str = "",
+        include_sessions: bool = False,
+    ) -> list[dict[str, Any]]:
         self.ensure_initialized()
         tokens = re.findall(r"[A-Za-z0-9_\-\.]+", query or "")
         if not tokens:
@@ -174,46 +246,131 @@ class MemoryRAGService:
         q_and = " ".join(f'"{t}"' for t in tokens)
         q_or = " OR ".join(f'"{t}"' for t in tokens)
 
-        cat_clause = " AND category = ?" if category else ""
+        cat = (category or "").strip().lower()
+        is_thread_query = bool(THREAD_ID_QUERY_RE.search(query or ""))
+        explicit_sessions = cat == "sessions"
+        prioritize_docs = not (is_thread_query or explicit_sessions)
+
+        where_extra = ""
+        extra_params: tuple[Any, ...] = ()
+        if cat:
+            where_extra = " AND category = ?"
+            extra_params = (cat,)
+        elif not include_sessions and not is_thread_query:
+            where_extra = " AND category != 'sessions'"
+
+        pool_limit = max(60, limit * 20)
         sql = f"""
-            SELECT source, category, tags, updated_at, content, bm25(chunks) AS rank
+            SELECT rowid, source, category, tags, updated_at, content, bm25(chunks) AS rank
             FROM chunks
-            WHERE chunks MATCH ?{cat_clause}
+            WHERE chunks MATCH ?{where_extra}
             ORDER BY rank
             LIMIT ?
         """
 
+        candidates: dict[int, dict[str, Any]] = {}
+        stem_candidates = _build_stem_candidates(query)
+
         with self._db_lock:
             conn = sqlite3.connect(self.db_path)
             try:
-                params_and: tuple[Any, ...] = (q_and, category, limit) if category else (q_and, limit)
-                rows = conn.execute(sql, params_and).fetchall()
-                if not rows and len(tokens) > 1:
-                    params_or: tuple[Any, ...] = (q_or, category, limit) if category else (q_or, limit)
-                    rows = conn.execute(sql, params_or).fetchall()
+                for r in conn.execute(sql, (q_and, *extra_params, pool_limit)).fetchall():
+                    candidates[int(r[0])] = {
+                        "rowid": int(r[0]),
+                        "source": r[1],
+                        "category": r[2],
+                        "tags": r[3],
+                        "updated_at": r[4],
+                        "content": r[5],
+                        "raw_bm25": float(r[6]),
+                        "matched_all": True,
+                    }
+                if len(tokens) > 1:
+                    for r in conn.execute(sql, (q_or, *extra_params, pool_limit)).fetchall():
+                        rid = int(r[0])
+                        if rid not in candidates:
+                            candidates[rid] = {
+                                "rowid": rid,
+                                "source": r[1],
+                                "category": r[2],
+                                "tags": r[3],
+                                "updated_at": r[4],
+                                "content": r[5],
+                                "raw_bm25": float(r[6]),
+                                "matched_all": False,
+                            }
+                if stem_candidates:
+                    meta_sql = "SELECT source, category FROM meta WHERE 1=1" + where_extra
+                    for src, _src_cat in conn.execute(meta_sql, extra_params).fetchall():
+                        if not _source_matches_stem(src, stem_candidates):
+                            continue
+                        lead_rows = conn.execute(
+                            "SELECT rowid, source, category, tags, updated_at, content FROM chunks WHERE source = ? ORDER BY rowid ASC LIMIT ?",
+                            (src, max(4, limit)),
+                        ).fetchall()
+                        for idx_lead, lrow in enumerate(lead_rows):
+                            rid = int(lrow[0])
+                            if rid not in candidates:
+                                candidates[rid] = {
+                                    "rowid": rid,
+                                    "source": lrow[1],
+                                    "category": lrow[2],
+                                    "tags": lrow[3],
+                                    "updated_at": lrow[4],
+                                    "content": lrow[5],
+                                    "raw_bm25": -4.0 + (idx_lead * 0.25),
+                                    "matched_all": False,
+                                }
             finally:
                 conn.close()
 
-        return [
-            {
-                "source": r[0],
-                "category": r[1],
-                "tags": r[2],
-                "updated_at": r[3],
-                "content": r[4],
-                "score": round(float(r[5]), 3),
-            }
-            for r in rows
-        ]
+        scored: list[dict[str, Any]] = []
+        for item in candidates.values():
+            stem_hit = _source_matches_stem(item["source"], stem_candidates)
+            eff = _compute_ranked_score(
+                raw_bm25=item["raw_bm25"],
+                source=item["source"],
+                category=item["category"],
+                content=item["content"],
+                matched_all=item["matched_all"],
+                stem_matched=stem_hit,
+                prioritize_docs=prioritize_docs,
+            )
+            scored.append(
+                {
+                    "rowid": item["rowid"],
+                    "source": item["source"],
+                    "category": item["category"],
+                    "tags": item["tags"],
+                    "updated_at": item["updated_at"],
+                    "content": item["content"],
+                    "score": round(eff, 3),
+                }
+            )
+        scored.sort(key=lambda x: (x["score"], x["rowid"]))
+        return [{k: v for k, v in h.items() if k != "rowid"} for h in scored[: max(1, int(limit))]]
 
-    def search_formatted(self, query: str, word_cap: int = 450, limit: int = 4) -> str:
+    def search_formatted(
+        self,
+        query: str,
+        word_cap: int = 400,
+        limit: int = 4,
+        category: str = "",
+        include_sessions: bool = False,
+        apply_cap: bool = True,
+    ) -> str:
         t0 = time.perf_counter()
+        cmd_str = f"mem.py search {query!r} --limit {limit}"
+        if category:
+            cmd_str += f" --category {category}"
+        if include_sessions:
+            cmd_str += " --include-sessions"
         job = self.telemetry.start_job(
             kind="rag",
             title=f"RAG FTS5 Search: {query[:48]}",
-            command=f"mem.py search {query!r} --limit {limit}",
+            command=cmd_str,
         )
-        hits = self.search(query=query, limit=limit)
+        hits = self.search(query=query, limit=limit, category=category, include_sessions=include_sessions)
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
         self.telemetry.finish_job(
             job.job_id,
@@ -230,7 +387,10 @@ class MemoryRAGService:
             lines.append(f"[{idx}] {h['source']} ({h['category']}{tag_info}) [bm25={h['score']}]")
             lines.append(h["content"])
             lines.append("")
-        return cap_tool_output("\n".join(lines), word_cap=word_cap, overflow_dir=self.base_dir / "tmp", prefix="rag")
+        raw_out = "\n".join(lines).strip()
+        if not apply_cap:
+            return raw_out
+        return cap_tool_output(raw_out, word_cap=word_cap, overflow_dir=self.base_dir / "tmp", prefix="rag_search")
 
     def add_note(self, text: str, category: str = "technical_docs", tags: str = "") -> dict[str, Any]:
         cat = category.strip().lower()

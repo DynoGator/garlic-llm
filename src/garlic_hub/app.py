@@ -33,6 +33,7 @@ from .budget import (
     ReasoningStreamParser,
     ToolCallStreamFilter,
     build_json_fallback_tool_prompt,
+    cap_tool_output,
     extract_json_tool_calls,
     extract_qwen_xml_tool_calls,
     trim_conversation_to_budget,
@@ -469,8 +470,14 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
         q: str = Query(default=""),
         limit: int = Query(default=6),
         category: str = Query(default=""),
+        include_sessions: bool = Query(default=True),
     ) -> dict[str, Any]:
-        hits = memory.search(query=q, limit=max(1, min(25, limit)), category=category)
+        hits = memory.search(
+            query=q,
+            limit=max(1, min(25, limit)),
+            category=category,
+            include_sessions=include_sessions,
+        )
         return {"query": q, "count": len(hits), "results": hits}
 
     @app.post("/api/memory/add")
@@ -784,12 +791,16 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
         )
         operational_rules = (
             "## Operational Tool Rules\n"
-            "1. When asked about DynoGator GitHub repos, read `~/Desktop/memory/technical_docs/github_profile_index.md` "
-            "or use `rag_search` FIRST—only run `sync_github` if the user asks to refresh or a repo is missing.\n"
+            "1. All DynoGator GitHub repos are already synced locally at `~/Desktop/memory/technical_docs/github_repos/<repo>.md` "
+            "(with index at `~/Desktop/memory/technical_docs/github_profile_index.md`). "
+            "For ANY question about a DynoGator project, ALWAYS call `rag_search` or `read_file` on "
+            "`~/Desktop/memory/technical_docs/github_repos/<repo>.md` FIRST—do NOT run `find /`, `ls ~/`, or raw GitHub API "
+            "tree fetches unless explicitly asked to inspect live un-synced commits, and only run `sync_github` if the user asks "
+            "to refresh or a repo is missing.\n"
             "2. Emit at most **1–3 tool calls per turn** with concise arguments to stay well inside local output token limits.\n"
             "3. Never manually re-save synced GitHub repo summaries with `rag_add_note` unless the user asks to store a custom note."
         )
-        if "github_profile_index.md" not in core_text:
+        if "github_repos/<repo>.md" not in core_text:
             core_text = f"{core_text}\n\n{operational_rules}"
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
         hub_port = int(cfg.data["server"].get("port", 8787))
@@ -910,7 +921,7 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
             use_json_fallback = effective_tool_mode == "json_fallback"
             temperature = float(req_temp if req_temp is not None else profile.get("temperature", 0.6))
             max_out = int(req_max_tokens if req_max_tokens is not None else profile.get("max_output", 2048))
-            word_cap = int(profile.get("tool_word_cap", 450))
+            word_cap = int(profile.get("tool_word_cap", 400))
             reasoning_mode = str(profile.get("reasoning_tag", "auto"))
 
             # Build working API message list (expanding any [Ref Session: ...] on the latest user turn)
@@ -958,6 +969,7 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
                         tools=active_tools,
                         max_output_units=max_out,
                         budget_units=int(profile["max_context_budget"]),
+                        context_length=int(profile["context_length"]),
                     )
                     yield _sse_pack(
                         {
@@ -1251,6 +1263,13 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
                             }
                         )
                         tool_result = await tools.execute(name=fn_name, raw_arguments=fn_args, word_cap=word_cap)
+                        per_tool_cap = min(word_cap, 350) if fn_name == "web_interact" else word_cap
+                        tool_result = cap_tool_output(
+                            tool_result,
+                            per_tool_cap,
+                            fn_name or "tool",
+                            overflow_dir=cfg.llm_home / "tmp",
+                        )
                         yield _sse_pack(
                             {
                                 "type": "tool_end",

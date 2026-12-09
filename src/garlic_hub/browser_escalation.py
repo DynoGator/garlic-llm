@@ -321,12 +321,13 @@ class BrowserEscalationService:
                     parts.append(f"Screenshot: {screenshot_path} ({screenshot_url})")
                 parts.append("\nExtracted Text:\n" + (clean_body or "(no readable text extracted)"))
 
+                raw_payload = "\n".join(parts)
                 effective_word_cap = max(50, min(int(word_cap), 350))
                 summary = cap_tool_output(
-                    "\n".join(parts),
-                    word_cap=effective_word_cap,
+                    raw_payload,
+                    effective_word_cap,
+                    "web_interact",
                     overflow_dir=self.cfg.llm_home / "tmp",
-                    prefix="web_interact",
                 )
                 self.telemetry.finish_job(
                     job.job_id,
@@ -341,6 +342,7 @@ class BrowserEscalationService:
                     "headings": headings,
                     "screenshot_url": screenshot_url,
                     "screenshot_path": screenshot_path,
+                    "raw_text": raw_payload,
                     "summary": summary,
                     "job_id": job.job_id,
                 }
