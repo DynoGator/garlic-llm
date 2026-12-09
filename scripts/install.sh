@@ -39,7 +39,7 @@ fail() { echo -e "  ${C_RED}[FAIL]${C_RESET} $*" >&2; exit 1; }
 trap 'echo -e "\n  ${C_RED}[FAIL]${C_RESET} Installer aborted on line ${LINENO}. Run bash scripts/doctor.sh for diagnostics." >&2' ERR
 
 echo "======================================================================"
-echo " Garlic LLM Host Control Plane — Automated Installer (v1.1.2)"
+echo " Garlic LLM Host Control Plane — Automated Installer (v1.1.3)"
 echo " Repository : ${REPO_ROOT}"
 echo " Config Dir : ${CONFIG_DIR}"
 echo " Memory Dir : ${DEFAULT_LLM_HOME}"

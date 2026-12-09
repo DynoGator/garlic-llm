@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import time
 from collections.abc import AsyncIterator
@@ -47,6 +48,50 @@ from .tools import ALLOWED_TOOL_NAMES, OPENAI_TOOLS_SCHEMA, ToolDispatcher
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 REF_SESSION_RE = re.compile(r"\[Ref Session:\s*([A-Za-z0-9_:\-]+)\]")
+log = logging.getLogger(__name__)
+
+# Two tool batches are enough to gather evidence. The next model call must answer.
+MAX_TOOL_ROUNDS = 2
+FINDINGS_FALLBACK_PREFIX = "Findings collected from the tool results in this turn:"
+ANSWER_ROUND_INSTRUCTION = (
+    "Tool use is closed for this turn. Write the findings report now from the tool results already "
+    "in the conversation. Be specific. Do not emit tool calls, XML tags, or further diagnostic commands."
+)
+
+
+def _assistant_prose_is_thin(text: str) -> bool:
+    body = (text or "").replace(TRUNCATED_TOOL_CALL_NOTICE, "").strip()
+    return body == ""
+
+
+def findings_from_tool_results(messages: list[dict[str, Any]], error: str | None = None) -> str:
+    """Specific report used when tool results exist and the model never wrote one."""
+    lines = [FINDINGS_FALLBACK_PREFIX]
+    if error:
+        lines.append(f"The model did not finish a report ({error}).")
+    count = 0
+    for msg in messages:
+        role = msg.get("role")
+        content = str(msg.get("content") or "")
+        name = ""
+        body = ""
+        if role == "tool":
+            name = str(msg.get("name") or "tool")
+            body = content.strip() or "(no output)"
+        elif role == "user" and content.startswith("[Tool Output for "):
+            head, _, rest = content.partition("\n")
+            name = head.removeprefix("[Tool Output for ").split("]", 1)[0].strip() or "tool"
+            body = (rest or "").strip() or "(no output)"
+        else:
+            continue
+        count += 1
+        clip = body[:700]
+        if len(body) > 700:
+            clip = clip.rstrip() + "\n…(trimmed)"
+        lines.append(f"\n### {count}. {name}\n{clip}")
+    if count == 0:
+        lines.append("(no tool output was captured)")
+    return "\n".join(lines)
 
 
 def _sse_pack(payload: dict[str, Any]) -> str:
@@ -559,7 +604,12 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
     # ------------------------------------------------------------------
     # Model-Agnostic PS4 Chat Streaming + Tool Loop + Per-Turn Autosave
     # ------------------------------------------------------------------
-    def _build_dynamic_system_prompt(active_model: str, profile: dict[str, Any], json_fallback: bool) -> str:
+    def _build_dynamic_system_prompt(
+        active_model: str,
+        profile: dict[str, Any],
+        json_fallback: bool,
+        close_tools: bool = False,
+    ) -> str:
         core_path = cfg.llm_home / "CORE.md"
         core_text = (
             core_path.read_text(encoding="utf-8", errors="ignore").strip()
@@ -576,13 +626,24 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
         if "github_profile_index.md" not in core_text:
             core_text = f"{core_text}\n\n{operational_rules}"
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+        hub_port = int(cfg.data["server"].get("port", 8787))
         header = (
             f"{core_text}\n\n"
             f"[Runtime Context] Host Time: {now_str} | Active PS4 Model: {active_model} "
-            f"| Context Window: {profile['context_length']} (Budget: {profile['max_context_budget']})."
+            f"| Context Window: {profile['context_length']} (Budget: {profile['max_context_budget']}).\n"
+            f"[Live Endpoints] Control plane http://127.0.0.1:{hub_port} "
+            f"(health GET /api/health). It is the systemd user unit garlic-ps4-hub.service "
+            f"(`systemctl --user`), not a system unit, and it does not serve /v1/models. "
+            f"PS4 inference {cfg.ps4_root_url} "
+            f"(GET /health, GET /v1/models, POST /v1/chat/completions). "
+            f"Use only these endpoints. Do not probe other hosts or ports.\n"
+            f"After at most one diagnostic tool batch, stop calling tools and write the findings. "
+            f"A request to check or report is read-only: do not change files."
         )
         if json_fallback:
             header += "\n\n" + build_json_fallback_tool_prompt(OPENAI_TOOLS_SCHEMA)
+        if close_tools:
+            header += "\n\n" + ANSWER_ROUND_INSTRUCTION
         return header
 
     def _expand_session_references(raw_text: str) -> str:
@@ -701,17 +762,25 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
 
             max_rounds = 6
             req_timeout = float(cfg.data["ps4"].get("request_timeout_sec", 180.0))
+            tool_rounds = 0
+            stream_error: str | None = None
 
             async with ps4.inference_lock:
                 for _round_idx in range(max_rounds):
-                    sys_prompt = _build_dynamic_system_prompt(active_model, profile, json_fallback=use_json_fallback)
+                    close_tools = tool_rounds >= MAX_TOOL_ROUNDS and effective_tool_mode != "none"
+                    sys_prompt = _build_dynamic_system_prompt(
+                        active_model,
+                        profile,
+                        json_fallback=use_json_fallback,
+                        close_tools=close_tools,
+                    )
                     full_api_msgs = [{"role": "system", "content": sys_prompt}] + [
                         m for m in working_msgs if m.get("role") != "system"
                     ]
                     active_tools = (
-                        OPENAI_TOOLS_SCHEMA
-                        if (effective_tool_mode in ("auto", "native") and not use_json_fallback)
-                        else None
+                        None
+                        if close_tools or not (effective_tool_mode in ("auto", "native") and not use_json_fallback)
+                        else OPENAI_TOOLS_SCHEMA
                     )
 
                     trimmed_msgs, est_used = trim_conversation_to_budget(
@@ -774,21 +843,17 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
                             elif resp.status_code == 503:
                                 err_body = (await resp.aread()).decode("utf-8", errors="replace")[:400]
                                 retry_hdr = resp.headers.get("retry-after", "5")
-                                yield _sse_pack(
-                                    {
-                                        "type": "error",
-                                        "message": f"PS4 busy or switching models (HTTP 503, Retry-After {retry_hdr}s): {err_body}",
-                                    }
+                                stream_error = (
+                                    f"PS4 busy or switching models (HTTP 503, Retry-After {retry_hdr}s): {err_body}"
                                 )
+                                log.warning("PS4 chat round %s failed: %s", _round_idx, stream_error)
+                                yield _sse_pack({"type": "error", "message": stream_error})
                                 break
                             elif resp.status_code >= 400:
                                 err_body = (await resp.aread()).decode("utf-8", errors="replace")[:400]
-                                yield _sse_pack(
-                                    {
-                                        "type": "error",
-                                        "message": f"PS4 HTTP {resp.status_code}: {err_body}",
-                                    }
-                                )
+                                stream_error = f"PS4 HTTP {resp.status_code}: {err_body}"
+                                log.warning("PS4 chat round %s failed: %s", _round_idx, stream_error)
+                                yield _sse_pack({"type": "error", "message": stream_error})
                                 break
                             else:
                                 async for raw_line in resp.aiter_lines():
@@ -875,7 +940,9 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
                                                 slot["function"]["arguments"] += fn_delta["arguments"]
 
                     except Exception as exc:
-                        yield _sse_pack({"type": "error", "message": f"PS4 stream connection error: {exc}"})
+                        stream_error = f"PS4 stream connection error: {exc}"
+                        log.warning("PS4 chat round %s failed: %s", _round_idx, stream_error)
+                        yield _sse_pack({"type": "error", "message": stream_error})
                         break
 
                     if retry_in_fallback:
@@ -968,6 +1035,10 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
                                 ordered_tool_calls = fb_calls
                                 assistant_text = cleaned_text
 
+                    if close_tools:
+                        # Answer round: keep any prose, drop tool calls so the turn cannot keep probing.
+                        ordered_tool_calls = []
+
                     assistant_record: dict[str, Any] = {
                         "role": "assistant",
                         "content": assistant_text,
@@ -980,8 +1051,10 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
 
                     persisted_messages.append(assistant_record)
 
-                    if not ordered_tool_calls:
+                    if close_tools or not ordered_tool_calls:
                         break
+
+                    tool_rounds += 1
 
                     # Append assistant turn to working_msgs and execute tools
                     if use_json_fallback:
@@ -1034,6 +1107,33 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
                             )
                         else:
                             working_msgs.append(tool_msg_persist)
+
+            report_missing = any(
+                m.get("role") == "tool"
+                or (
+                    m.get("role") == "user"
+                    and str(m.get("content") or "").startswith("[Tool Output for ")
+                )
+                for m in persisted_messages
+            )
+            last_message = persisted_messages[-1] if persisted_messages else None
+            transcript_has_report = (
+                last_message is not None
+                and last_message.get("role") == "assistant"
+                and not _assistant_prose_is_thin(str(last_message.get("content") or ""))
+            )
+            if report_missing and not transcript_has_report:
+                report = findings_from_tool_results(persisted_messages, stream_error)
+                log.warning(
+                    "chat turn ended without a model report after tool use: %s",
+                    stream_error or "empty answer",
+                )
+                yield _sse_pack({"type": "content_delta", "text": report})
+                if last_message is not None and last_message.get("role") == "assistant":
+                    last_message["content"] = report
+                    last_message.pop("tool_calls", None)
+                else:
+                    persisted_messages.append({"role": "assistant", "content": report, "model": active_model})
 
             # Automatic Per-Turn Session Autosave (.json + .md + async FTS5 index)
             saved_doc = sessions.save_session(

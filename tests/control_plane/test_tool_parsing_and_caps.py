@@ -18,15 +18,16 @@ import httpx
 import pytest
 import uvicorn
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, Response, StreamingResponse
 
 from garlic_hub.agy_bridge import AgyBridge
-from garlic_hub.app import create_app
+from garlic_hub.app import FINDINGS_FALLBACK_PREFIX, MAX_TOOL_ROUNDS, create_app, findings_from_tool_results
 from garlic_hub.browser_escalation import BrowserEscalationService
 from garlic_hub.budget import (
     TRUNCATED_TOOL_CALL_NOTICE,
     ToolCallStreamFilter,
     extract_qwen_xml_tool_calls,
+    trim_conversation_to_budget,
 )
 from garlic_hub.config import ConfigManager
 from garlic_hub.memory_rag import MemoryRAGService
@@ -285,6 +286,9 @@ async def test_chat_stream_qwen_xml_truncation_partial_execution_and_no_ui_leak(
             assert "github_profile_index.md" in sys_msg
             assert "1–3 tool calls" in sys_msg or "1-3 tool calls" in sys_msg
             assert "rag_add_note" in sys_msg
+            assert "systemctl --user" in sys_msg
+            assert f"http://127.0.0.1:{ps4_port}" in sys_msg
+            assert "does not serve /v1/models" in sys_msg
 
             # Saved session also has zero leaked XML and preserves truncation notice
             saved_evt = next(e for e in evts if e["type"] == "session_saved")
@@ -693,3 +697,229 @@ async def test_native_openai_tool_calls_and_models_toml_max_tokens_override(
     finally:
         uv_srv.should_exit = True
         await srv_task
+
+
+def test_trim_shrinks_newest_tool_block_without_mutating_the_transcript() -> None:
+    original = "word " * 8000
+    messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "do a systems check and report"},
+        {
+            "role": "assistant",
+            "content": "Checking.",
+            "tool_calls": [{"id": "call_1", "function": {"name": "run_shell", "arguments": "{}"}}],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "name": "run_shell", "content": original},
+    ]
+    trimmed, _used = trim_conversation_to_budget(
+        messages=messages,
+        tools=None,
+        max_output_units=200,
+        budget_units=2000,
+    )
+    tool_msgs = [m for m in trimmed if m.get("role") == "tool"]
+    assert tool_msgs
+    assert "shortened to fit the model context budget" in tool_msgs[-1]["content"]
+    assert len(tool_msgs[-1]["content"]) < len(original)
+    assert messages[-1]["content"] == original
+
+
+def test_findings_fallback_quotes_each_tool_result() -> None:
+    text = findings_from_tool_results(
+        [
+            {"role": "user", "content": "do a systems check and report"},
+            {"role": "assistant", "content": "Checking.", "tool_calls": [{"id": "call_1"}]},
+            {"role": "tool", "name": "run_shell", "content": "Docs: 54 | Chunks: 313"},
+        ],
+        error="PS4 HTTP 400: context_length_exceeded",
+    )
+    assert text.startswith(FINDINGS_FALLBACK_PREFIX)
+    assert "### 1. run_shell" in text
+    assert "Docs: 54 | Chunks: 313" in text
+    assert "PS4 HTTP 400" in text
+    long = findings_from_tool_results(
+        [{"role": "tool", "name": "run_shell", "content": "x" * 900}],
+    )
+    assert "…(trimmed)" in long
+    assert len(long) < 900
+
+
+_RAG_TOOL_XML = (
+    "<tool_call>\n<function=rag_search>\n"
+    "<parameter=query>systems_check_marker</parameter>\n"
+    "<parameter=limit>1</parameter>\n"
+    "</function>\n</tool_call>"
+)
+
+
+def _report_loop_mock(state: dict[str, Any], *, answer_status: int = 200, answer_pieces: list[str]) -> FastAPI:
+    mock = FastAPI()
+
+    @mock.get("/health")
+    async def health() -> dict[str, Any]:
+        return {"status": "ok", "busy": False, "waiting": 0}
+
+    @mock.get("/v1/models")
+    async def models() -> dict[str, Any]:
+        return {
+            "object": "list",
+            "data": [
+                {
+                    "id": state["model_id"],
+                    "object": "model",
+                    "owned_by": "garlic-llm",
+                    "context_length": state["context_length"],
+                }
+            ],
+        }
+
+    @mock.post("/v1/chat/completions")
+    async def completions(request: Request) -> Response:
+        body = await request.json()
+        state["requests"].append(body)
+        if not body.get("tools"):
+            if answer_status >= 400:
+                return Response(status_code=answer_status, content='{"error":"context_length_exceeded"}')
+            pieces = answer_pieces
+        else:
+            pieces = ["Still probing.\n", _RAG_TOOL_XML]
+
+        async def _stream():
+            for idx, piece in enumerate(pieces):
+                pkt = {
+                    "id": "chatcmpl-report",
+                    "model": state["model_id"],
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {"content": piece},
+                            "finish_reason": "stop" if idx == len(pieces) - 1 else None,
+                        }
+                    ],
+                }
+                yield f"data: {json.dumps(pkt)}\n\n"
+            yield "data: [DONE]\n\n"
+
+        return StreamingResponse(_stream(), media_type="text/event-stream")
+
+    return mock
+
+
+async def _post_report_chat(
+    mock: FastAPI,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    user_text: str,
+) -> tuple[dict[str, Any], list[dict[str, Any]], str]:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    ps4_port = sock.getsockname()[1]
+    sock.close()
+    uv_srv = uvicorn.Server(uvicorn.Config(mock, host="127.0.0.1", port=ps4_port, log_level="error"))
+    srv_task = asyncio.create_task(uv_srv.serve())
+    while not uv_srv.started:
+        await asyncio.sleep(0.05)
+    try:
+        monkeypatch.setenv("GARLIC_LLM_HOME", str(tmp_path / "memory"))
+        monkeypatch.setenv("GARLIC_PS4_HOST", "127.0.0.1")
+        monkeypatch.setenv("GARLIC_PS4_PORT", str(ps4_port))
+        app = create_app(config_dir=tmp_path / "cfg")
+        app.state.memory.add_note("systems_check_marker is on disk", category="technical_docs", tags="check")
+        await app.state.ps4.probe(force=True)
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            resp = await client.post(
+                "/api/chat/stream",
+                json={"messages": [{"role": "user", "content": user_text}]},
+            )
+        assert resp.status_code == 200
+        evts = [
+            json.loads(ln[5:].strip())
+            for ln in resp.text.splitlines()
+            if ln.startswith("data:") and ln[5:].strip()
+        ]
+        streamed = "".join(e.get("text", "") for e in evts if e["type"] == "content_delta")
+        return app.state.sessions.get_session(
+            next(e["session"]["id"] for e in evts if e["type"] == "session_saved")
+        ), evts, streamed
+    finally:
+        uv_srv.should_exit = True
+        await srv_task
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_forces_a_findings_report_after_tool_rounds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state: dict[str, Any] = {"model_id": "Bonsai-2.5-27B-Mock", "context_length": 32768, "requests": []}
+    report = "Findings: systems_check_marker is present in local memory. Hub health was not probed further."
+    mock = _report_loop_mock(state, answer_pieces=[report])
+    saved, evts, streamed = await _post_report_chat(
+        mock,
+        tmp_path,
+        monkeypatch,
+        user_text="do a systems check and report the findings",
+    )
+    assert len(state["requests"]) == MAX_TOOL_ROUNDS + 1
+    assert all(req.get("tools") for req in state["requests"][:MAX_TOOL_ROUNDS])
+    answer_req = state["requests"][-1]
+    assert "tools" not in answer_req
+    assert "Tool use is closed" in answer_req["messages"][0]["content"]
+    assert "systemctl --user" in state["requests"][0]["messages"][0]["content"]
+    assert [e["name"] for e in evts if e["type"] == "tool_start"] == ["rag_search"] * MAX_TOOL_ROUNDS
+    assert report in streamed
+    assert FINDINGS_FALLBACK_PREFIX not in streamed
+    assert "<tool_call" not in streamed
+    assert "<function=" not in streamed
+    assert saved is not None
+    last = saved["messages"][-1]
+    assert last["role"] == "assistant"
+    assert report in last["content"]
+    assert "<tool_call" not in (last.get("content") or "")
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_tool_only_answer_round_still_saves_a_findings_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state: dict[str, Any] = {"model_id": "Bonsai-2.5-27B-Mock", "context_length": 32768, "requests": []}
+    mock = _report_loop_mock(state, answer_status=400, answer_pieces=[])
+    saved, evts, streamed = await _post_report_chat(
+        mock,
+        tmp_path,
+        monkeypatch,
+        user_text="do a systems check and report the findings",
+    )
+    assert len(state["requests"]) == MAX_TOOL_ROUNDS + 1
+    assert "tools" not in state["requests"][-1]
+    assert len([e for e in evts if e["type"] == "tool_start"]) == MAX_TOOL_ROUNDS
+    assert FINDINGS_FALLBACK_PREFIX in streamed
+    assert "systems_check_marker is on disk" in streamed
+    assert "PS4 HTTP 400" in streamed
+    assert "<tool_call" not in streamed
+    assert saved is not None
+    assert saved["messages"][-1]["role"] == "assistant"
+    assert FINDINGS_FALLBACK_PREFIX in saved["messages"][-1]["content"]
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_strips_tool_xml_on_the_closed_answer_round(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state: dict[str, Any] = {"model_id": "Bonsai-2.5-27B-Mock", "context_length": 32768, "requests": []}
+    mock = _report_loop_mock(state, answer_pieces=[_RAG_TOOL_XML])
+    saved, evts, streamed = await _post_report_chat(
+        mock,
+        tmp_path,
+        monkeypatch,
+        user_text="do a systems check and report the findings",
+    )
+    assert len(state["requests"]) == MAX_TOOL_ROUNDS + 1
+    assert len([e for e in evts if e["type"] == "tool_start"]) == MAX_TOOL_ROUNDS
+    assert FINDINGS_FALLBACK_PREFIX in streamed
+    assert "<tool_call" not in streamed
+    assert "<function=" not in streamed
+    assert saved is not None
+    assert "<tool_call" not in saved["messages"][-1]["content"]
+    assert "systems_check_marker is on disk" in saved["messages"][-1]["content"]

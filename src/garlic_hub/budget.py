@@ -68,7 +68,52 @@ def trim_conversation_to_budget(
         blocks.pop(0)
 
     final_msgs = sys_msgs + [m for b in blocks for m in b]
-    return final_msgs, estimate_units(final_msgs) + tool_overhead
+    used = estimate_units(final_msgs) + tool_overhead
+    if used > target_input:
+        # The newest tool block is atomic, so dropping it would erase the results the
+        # model needs in order to answer. Copy and shorten those tool texts instead.
+        final_msgs = _shrink_newest_tool_block(final_msgs, target_input, tool_overhead)
+        used = estimate_units(final_msgs) + tool_overhead
+    return final_msgs, used
+
+
+_TOOL_RESULT_KEEP_CHARS = 480
+
+
+def _shrink_newest_tool_block(
+    messages: list[dict[str, Any]],
+    target_input: int,
+    tool_overhead: int,
+) -> list[dict[str, Any]]:
+    """Copy the message list and clip the newest run of tool results until the estimate fits.
+
+    Callers share these dicts with the persisted transcript. This function never mutates them.
+    """
+    copied = [dict(m) for m in messages]
+    last = len(copied) - 1
+    if last < 0 or copied[last].get("role") != "tool":
+        return copied
+    first = last
+    while first - 1 >= 0 and copied[first - 1].get("role") == "tool":
+        first -= 1
+
+    def total() -> int:
+        return estimate_units(copied) + tool_overhead
+
+    for _ in range(24):
+        if total() <= target_input:
+            break
+        idx = max(range(first, last + 1), key=lambda i: len(str(copied[i].get("content") or "")))
+        content = str(copied[idx].get("content") or "")
+        if len(content) <= _TOOL_RESULT_KEEP_CHARS:
+            break
+        new_len = max(_TOOL_RESULT_KEEP_CHARS, len(content) // 2)
+        copied[idx]["content"] = (
+            content[:new_len].rstrip()
+            + "\n\n[Tool result shortened to fit the model context budget. "
+            "The full result is in the session transcript.]"
+        )
+    return copied
 
 
 def cap_tool_output(
