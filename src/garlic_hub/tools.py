@@ -17,6 +17,7 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 import httpx
 from bs4 import BeautifulSoup
 
+from . import __version__
 from .agy_bridge import AgyBridge
 from .browser_escalation import BrowserEscalationService
 from .budget import cap_tool_output
@@ -538,7 +539,7 @@ class ToolDispatcher:
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
             "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         )
-        api_ua = "GarlicLLM-ControlPlane/1.0.3 (https://github.com/DynoGator/garlic-llm)"
+        api_ua = f"GarlicLLM-ControlPlane/{__version__} (https://github.com/DynoGator/garlic-llm)"
         browser_headers = {
             "User-Agent": browser_ua,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",

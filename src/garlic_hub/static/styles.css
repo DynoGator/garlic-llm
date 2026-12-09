@@ -693,7 +693,8 @@ body.compact-density .pane-scroll {
 }
 
 #chat-input {
-  flex: 1;
+  flex: 1 1 auto;
+  min-width: 0;
   min-height: 54px;
   max-height: 180px;
   resize: vertical;
@@ -1162,11 +1163,44 @@ body.popout-telemetry #telemetry-hud {
     left: 6px;
     bottom: 6px;
     width: auto;
-    height: 220px;
+    height: 168px;
+  }
+
+  /* Keep the composer and tab content above the docked HUD. */
+  #workspace-main {
+    padding-bottom: 180px;
+  }
+
+  body:has(#telemetry-hud.minimized) #workspace-main {
+    padding-bottom: 50px;
+  }
+
+  body:has(#telemetry-hud.hidden) #workspace-main {
+    padding-bottom: 0;
+  }
+
+  #chat-composer {
+    position: relative;
+    z-index: 1600;
+    background: #000000;
   }
 
   .grid-2,
   .grid-3 {
     grid-template-columns: 1fr;
+  }
+
+  .composer-row {
+    flex-wrap: wrap;
+  }
+
+  #chat-input {
+    flex: 1 1 100%;
+    min-height: 72px;
+  }
+
+  #btn-send-chat,
+  #btn-stop-chat {
+    flex: 1 1 8rem;
   }
 }

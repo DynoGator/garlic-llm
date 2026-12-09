@@ -1022,6 +1022,7 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
     let accContent = "";
     let accReasoning = "";
     let finalModel = modelTag;
+    let sawActivity = false;
 
     try {
       const resp = await fetch("/api/chat/stream", {
@@ -1060,6 +1061,10 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
             evt = JSON.parse(ln.slice(5).trim());
           } catch (_e) {
             continue;
+          }
+
+          if (evt.type === "session_saved" || evt.type === "tool_start" || evt.type === "content_delta" || evt.type === "reasoning_delta") {
+            sawActivity = true;
           }
 
           if (evt.type === "ps4_status" && evt.ps4) {
@@ -1140,9 +1145,34 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
         enqueueTtsPassage(accContent, { messageId: msgId, startIndex: 0 });
       }
     } catch (err) {
-      if (err.name !== "AbortError") {
+      const restoreDraft = () => {
+        const last = state.messages[state.messages.length - 1];
+        if (last && last.role === "user" && last.content === clean) {
+          state.messages.pop();
+          const inp = $("#chat-input");
+          if (inp && !inp.value) inp.value = clean;
+        }
+      };
+      if (err.name === "AbortError") {
+        if (sawActivity && (accContent.trim() || accReasoning.trim())) {
+          state.messages.push({
+            role: "assistant",
+            content: accContent.trim(),
+            reasoning_content: accReasoning.trim() || undefined,
+            model: finalModel,
+          });
+          toast("Transmission aborted. Partial reply kept.");
+        } else if (!sawActivity) {
+          restoreDraft();
+          toast("Transmission aborted. Draft restored.");
+        } else {
+          toast("Transmission aborted.");
+        }
+      } else {
         toast(`Stream error: ${err.message}`);
+        if (!sawActivity) restoreDraft();
       }
+      renderChatMessages();
     } finally {
       state.chatAbortController = null;
       $("#btn-send-chat").style.display = "inline-flex";
@@ -1620,6 +1650,11 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
       const inp = $("#chat-input");
       if (!inp) return;
       const val = inp.value;
+      if (!val.trim()) return;
+      if (state.chatAbortController) {
+        toast("A reply is still streaming. Abort it before sending another.");
+        return;
+      }
       inp.value = "";
       sendChatMessage(val);
     });

@@ -383,9 +383,11 @@ Type=simple
 WorkingDirectory=${REPO_ROOT}
 Environment=PYTHONUNBUFFERED=1
 Environment="PATH=${HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin"
-ExecStart=${VENV_DIR}/bin/uvicorn garlic_hub.app:app --host 0.0.0.0 --port 8787 --log-level info
+ExecStart=${VENV_DIR}/bin/uvicorn garlic_hub.app:app --host 0.0.0.0 --port 8787 --log-level info --timeout-graceful-shutdown 3
 Restart=on-failure
 RestartSec=2
+TimeoutStopSec=10
+KillMode=mixed
 StandardOutput=append:${CONFIG_DIR}/garlic-hub.log
 StandardError=append:${CONFIG_DIR}/garlic-hub.log
 

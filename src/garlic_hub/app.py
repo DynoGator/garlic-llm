@@ -118,6 +118,29 @@ def _sse_pack(payload: dict[str, Any]) -> str:
     return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
+async def next_upstream_line(line_iter: Any, request: Request, poll_s: float = 0.25) -> str | None:
+    """Next line from the model stream, or None when the browser has disconnected.
+
+    The in-flight read is left running across disconnect polls so a slow first token
+    is not cancelled. A disconnect cancels that read so the inference lock can drop.
+    """
+    pending: asyncio.Task[str] = asyncio.ensure_future(line_iter.__anext__())
+    try:
+        while True:
+            if await request.is_disconnected():
+                return None
+            done, _pending = await asyncio.wait({pending}, timeout=poll_s)
+            if pending in done:
+                return pending.result()
+    finally:
+        if not pending.done():
+            pending.cancel()
+            try:
+                await pending
+            except (asyncio.CancelledError, StopAsyncIteration, Exception):
+                pass
+
+
 def create_app(config_dir: Path | None = None) -> FastAPI:
     cfg = ConfigManager(config_dir=config_dir)
     ui_prefs = cfg.load_ui_prefs()
@@ -966,9 +989,14 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
             req_timeout = float(cfg.data["ps4"].get("request_timeout_sec", 180.0))
             tool_rounds = 0
             stream_error: str | None = None
+            client_left = False
 
             async with ps4.inference_lock:
                 for _round_idx in range(max_rounds):
+                    if await request.is_disconnected():
+                        client_left = True
+                        stream_error = "client_disconnected"
+                        break
                     close_tools = tool_rounds >= MAX_TOOL_ROUNDS and effective_tool_mode != "none"
                     sys_prompt = _build_dynamic_system_prompt(
                         active_model,
@@ -1069,7 +1097,16 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
                                 yield _sse_pack({"type": "error", "message": stream_error})
                                 break
                             else:
-                                async for raw_line in resp.aiter_lines():
+                                line_iter = resp.aiter_lines().__aiter__()
+                                while True:
+                                    try:
+                                        raw_line = await next_upstream_line(line_iter, request)
+                                    except StopAsyncIteration:
+                                        break
+                                    if raw_line is None:
+                                        client_left = True
+                                        stream_error = "client_disconnected"
+                                        break
                                     line = raw_line.strip()
                                     if not line.startswith("data:"):
                                         continue
@@ -1156,6 +1193,9 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
                         stream_error = f"PS4 stream connection error: {exc}"
                         log.warning("PS4 chat round %s failed: %s", _round_idx, stream_error)
                         yield _sse_pack({"type": "error", "message": stream_error})
+                        break
+
+                    if client_left:
                         break
 
                     if retry_in_fallback:
@@ -1281,6 +1321,11 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
                             }
                         )
 
+                    if await request.is_disconnected():
+                        client_left = True
+                        stream_error = "client_disconnected"
+                        break
+
                     for tc in ordered_tool_calls:
                         fn = tc.get("function") or {}
                         fn_name = str(fn.get("name") or "")
@@ -1342,7 +1387,7 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
                 and last_message.get("role") == "assistant"
                 and not _assistant_prose_is_thin(str(last_message.get("content") or ""))
             )
-            if report_missing and not transcript_has_report:
+            if report_missing and not transcript_has_report and not client_left:
                 report = findings_from_tool_results(persisted_messages, stream_error)
                 log.warning(
                     "chat turn ended without a model report after tool use: %s",

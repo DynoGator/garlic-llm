@@ -69,13 +69,23 @@ class PS4Adapter:
         return self._http_client
 
     async def aclose(self) -> None:
+        """Stop background work and close HTTP without waiting out a live PS4 generation."""
+        tasks = [t for t in (self._poll_task, self._switch_task) if t is not None and not t.done()]
         self.stop_background_monitor()
         if self._switch_task and not self._switch_task.done():
             self._switch_task.cancel()
         self._switch_task = None
-        if self._http_client and not self._http_client.is_closed:
-            await self._http_client.aclose()
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.wait(tasks, timeout=1.0)
+        client = self._http_client
         self._http_client = None
+        if client and not client.is_closed:
+            try:
+                await asyncio.wait_for(client.aclose(), timeout=2.0)
+            except Exception:
+                return
 
     def start_background_monitor(self) -> None:
         if self._poll_task is None or self._poll_task.done():
