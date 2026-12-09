@@ -262,15 +262,23 @@ def cap_tool_output(
     if not exceeds_words and not exceeds_chars:
         return f"{raw_input}\n\n[Full output saved to: {out_file}]"
 
-    preview = " ".join(words[:effective_words]) if exceeds_words else raw_input
-    if len(preview) > effective_chars:
-        preview = preview[:effective_chars].rstrip()
-
-    return (
-        f"{preview}\n\n"
-        f"[Output capped at {effective_words}/{len(words)} words ({effective_chars} chars max) for active model context safety. "
-        f"Full output saved to: {out_file}]"
-    )
+    # Name the ceiling that actually bound. A char-only cut must not print an
+    # inverted word fraction such as "520/250 words".
+    if exceeds_words:
+        preview = " ".join(words[:effective_words])
+        if len(preview) > effective_chars:
+            preview = preview[:effective_chars].rstrip()
+        notice = (
+            f"[Output capped at {effective_words}/{len(words)} words "
+            f"for active model context safety. Full output saved to: {out_file}]"
+        )
+    else:
+        preview = raw_input[:effective_chars].rstrip()
+        notice = (
+            f"[Output capped at {effective_chars}/{len(raw_input)} chars "
+            f"for active model context safety. Full output saved to: {out_file}]"
+        )
+    return f"{preview}\n\n{notice}"
 
 
 class ReasoningStreamParser:

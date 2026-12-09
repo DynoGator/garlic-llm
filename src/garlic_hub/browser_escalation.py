@@ -10,6 +10,7 @@ Supports:
 from __future__ import annotations
 
 import asyncio
+import base64
 import os
 import re
 import shutil
@@ -18,6 +19,7 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, quote_plus, urlparse
 
 from bs4 import BeautifulSoup
 
@@ -75,9 +77,27 @@ def _clean_html_to_structured(html: str, max_chars: int = 32000) -> tuple[str, l
 
 def _has_challenge_gate(title: str, html_lower: str) -> bool:
     t_low = (title or "").lower()
-    if "just a moment" in t_low or "attention required" in t_low:
+    if "just a moment" in t_low or "attention required" in t_low or "captcha" in t_low:
         return True
     return any(marker in html_lower for marker in CHALLENGE_MARKERS)
+
+
+def _decode_bing_redirect(raw_url: str) -> str:
+    if not raw_url:
+        return ""
+    try:
+        parsed = urlparse(raw_url)
+        if "bing.com" in (parsed.netloc or "").lower() and parsed.path.startswith("/ck/a"):
+            u_val = (parse_qs(parsed.query).get("u") or [""])[0]
+            if u_val.startswith("a1"):
+                payload = u_val[2:]
+                padded = payload + ("=" * ((4 - len(payload) % 4) % 4))
+                decoded = base64.urlsafe_b64decode(padded).decode("utf-8", errors="ignore").strip()
+                if decoded.startswith(("http://", "https://")):
+                    return decoded
+    except Exception:
+        pass
+    return raw_url
 
 
 class BrowserEscalationService:
@@ -349,6 +369,116 @@ class BrowserEscalationService:
             except Exception as exc:
                 self.telemetry.finish_job(job.job_id, status="FAILED", exit_code=-1, summary_line=f"[ERROR] {exc}")
                 return {"ok": False, "url": url, "error": str(exc), "job_id": job.job_id}
+
+    async def web_search_fallback(self, query: str, limit: int = 5) -> dict[str, Any]:
+        """
+        Tier 2 Playwright Chromium search fallback when Tier 1 HTTP endpoints return 0 results or HTTP 202/429.
+        Uses an ephemeral headless browser context (never contends with persistent login profile locks) and
+        strictly halts on any CAPTCHA / anti-bot gate without attempting to bypass it.
+        """
+        q = (query or "").strip()
+        if not q:
+            return {"ok": False, "error": "empty query", "results": []}
+
+        caps = detect_platform()
+        if not (caps.has_playwright_pkg and caps.has_chromium_binary):
+            return {"ok": False, "error": "Playwright Chromium unavailable", "results": []}
+
+        lim = max(1, min(10, int(limit)))
+        headless = bool(self.cfg.data["browser"].get("headless_for_tools", True))
+        ua = (
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        )
+        targets = [
+            (
+                "tier2:playwright_bing",
+                f"https://www.bing.com/search?q={quote_plus(q)}&setlang=en-US",
+                "bing",
+            ),
+            (
+                "tier2:playwright_brave",
+                f"https://search.brave.com/search?q={quote_plus(q)}&source=web",
+                "brave",
+            ),
+        ]
+
+        try:
+            from playwright.async_api import async_playwright
+
+            async with async_playwright() as p:
+                browser = await p.chromium.launch(
+                    headless=headless,
+                    args=["--disable-blink-features=AutomationControlled"],
+                )
+                try:
+                    context = await browser.new_context(
+                        user_agent=ua,
+                        viewport={"width": 1366, "height": 820},
+                        locale="en-US",
+                    )
+                    for backend_id, target_url, kind in targets:
+                        page = await context.new_page()
+                        try:
+                            await page.goto(target_url, wait_until="domcontentloaded", timeout=12000)
+                            await page.wait_for_timeout(900)
+                            title_now = await page.title()
+                            html_now = await page.content()
+                            if _has_challenge_gate(title_now, html_now.lower()):
+                                continue
+
+                            soup = BeautifulSoup(html_now, "html.parser")
+                            extracted: list[dict[str, str]] = []
+                            seen_urls: set[str] = set()
+
+                            if kind == "bing":
+                                for li in soup.select("li.b_algo"):
+                                    a_tag = li.select_one("h2 a")
+                                    if not a_tag:
+                                        continue
+                                    t_txt = a_tag.get_text(" ", strip=True)
+                                    u_txt = _decode_bing_redirect(str(a_tag.get("href") or "").strip())
+                                    if not t_txt or not u_txt.startswith(("http://", "https://")):
+                                        continue
+                                    if u_txt in seen_urls:
+                                        continue
+                                    seen_urls.add(u_txt)
+                                    p_tag = li.select_one(".b_caption p, p")
+                                    s_txt = p_tag.get_text(" ", strip=True) if p_tag else ""
+                                    extracted.append({"title": t_txt, "url": u_txt, "snippet": s_txt})
+                                    if len(extracted) >= lim:
+                                        break
+                            else:
+                                for div in soup.select("div.snippet[data-type='web'], div.snippet"):
+                                    a_tag = div.select_one("a[href^='http']")
+                                    if not a_tag:
+                                        continue
+                                    u_txt = str(a_tag.get("href") or "").strip()
+                                    if not u_txt or "brave.com" in u_txt or u_txt in seen_urls:
+                                        continue
+                                    t_node = div.select_one(".title, .snippet-title") or a_tag
+                                    t_txt = t_node.get_text(" ", strip=True)
+                                    if not t_txt:
+                                        continue
+                                    seen_urls.add(u_txt)
+                                    d_node = div.select_one(".snippet-description, .generic-snippet")
+                                    s_txt = d_node.get_text(" ", strip=True) if d_node else ""
+                                    extracted.append({"title": t_txt, "url": u_txt, "snippet": s_txt})
+                                    if len(extracted) >= lim:
+                                        break
+
+                            if extracted:
+                                return {"ok": True, "backend": backend_id, "results": extracted}
+                        except Exception:
+                            continue
+                        finally:
+                            await page.close()
+                finally:
+                    await browser.close()
+        except Exception as exc:
+            return {"ok": False, "error": str(exc), "results": []}
+
+        return {"ok": False, "error": "No non-challenged Playwright search results found", "results": []}
 
     async def delegate_llm(
         self,

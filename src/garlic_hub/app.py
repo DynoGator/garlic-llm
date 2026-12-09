@@ -13,7 +13,6 @@ import re
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
@@ -58,6 +57,26 @@ ANSWER_ROUND_INSTRUCTION = (
     "Tool use is closed for this turn. Write the findings report now from the tool results already "
     "in the conversation. Be specific. Do not emit tool calls, XML tags, or further diagnostic commands."
 )
+
+
+def _append_unprefixed_instruction(messages: list[dict[str, Any]], instruction: str) -> list[dict[str, Any]]:
+    """Attach a one-turn instruction to the latest non-system message.
+
+    The PS4 KV cache reuses a request only when the leading tokens match exactly.
+    Round-specific text stays off the system message and the tool schema.
+    """
+    if not instruction:
+        return messages
+    copied = [dict(m) for m in messages]
+    for idx in range(len(copied) - 1, -1, -1):
+        if copied[idx].get("role") == "system":
+            continue
+        content = copied[idx].get("content")
+        if isinstance(content, str):
+            copied[idx]["content"] = f"{content}\n\n{instruction}" if content else instruction
+            return copied
+    copied.append({"role": "user", "content": instruction})
+    return copied
 
 
 def _assistant_prose_is_thin(text: str) -> bool:
@@ -781,8 +800,13 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
         active_model: str,
         profile: dict[str, Any],
         json_fallback: bool,
-        close_tools: bool = False,
     ) -> str:
+        """Stable prefix: no clock, counters, or per-turn instructions.
+
+        PS4 prefix KV reuse (`chat/api_run.inc`) requires this text and the tool
+        schema to be byte-identical across turns. Volatile notes belong on the
+        latest user message, never in this string.
+        """
         core_path = cfg.llm_home / "CORE.md"
         core_text = (
             core_path.read_text(encoding="utf-8", errors="ignore").strip()
@@ -802,11 +826,10 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
         )
         if "github_repos/<repo>.md" not in core_text:
             core_text = f"{core_text}\n\n{operational_rules}"
-        now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
         hub_port = int(cfg.data["server"].get("port", 8787))
         header = (
             f"{core_text}\n\n"
-            f"[Runtime Context] Host Time: {now_str} | Active PS4 Model: {active_model} "
+            f"[Runtime Context] Active PS4 Model: {active_model} "
             f"| Context Window: {profile['context_length']} (Budget: {profile['max_context_budget']}).\n"
             f"[Live Endpoints] Control plane http://127.0.0.1:{hub_port} "
             f"(health GET /api/health). It is the systemd user unit garlic-ps4-hub.service "
@@ -823,8 +846,6 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
         )
         if json_fallback:
             header += "\n\n" + build_json_fallback_tool_prompt(OPENAI_TOOLS_SCHEMA)
-        if close_tools:
-            header += "\n\n" + ANSWER_ROUND_INSTRUCTION
         return header
 
     def _expand_session_references(raw_text: str) -> str:
@@ -953,15 +974,17 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
                         active_model,
                         profile,
                         json_fallback=use_json_fallback,
-                        close_tools=close_tools,
                     )
-                    full_api_msgs = [{"role": "system", "content": sys_prompt}] + [
-                        m for m in working_msgs if m.get("role") != "system"
-                    ]
+                    conv_msgs = [m for m in working_msgs if m.get("role") != "system"]
+                    if close_tools:
+                        conv_msgs = _append_unprefixed_instruction(conv_msgs, ANSWER_ROUND_INSTRUCTION)
+                    full_api_msgs = [{"role": "system", "content": sys_prompt}] + conv_msgs
+                    # Keep the tool schema on every round, including the answer round.
+                    # Dropping it changes the PS4 token prefix and misses KV cache.
                     active_tools = (
-                        None
-                        if close_tools or not (effective_tool_mode in ("auto", "native") and not use_json_fallback)
-                        else OPENAI_TOOLS_SCHEMA
+                        OPENAI_TOOLS_SCHEMA
+                        if effective_tool_mode in ("auto", "native") and not use_json_fallback
+                        else None
                     )
 
                     trimmed_msgs, est_used = trim_conversation_to_budget(
@@ -989,6 +1012,8 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
                         "temperature": temperature,
                         "top_p": float(profile.get("top_p", 0.95)),
                         "max_tokens": max_out,
+                        # Ignored by garlic-llm's C parser. Prefix reuse is exact token match.
+                        "cache_prompt": True,
                     }
                     if active_tools:
                         payload["tools"] = active_tools
@@ -1018,8 +1043,14 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
                             json=payload,
                             timeout=httpx.Timeout(req_timeout, connect=5.0),
                         ) as resp:
-                            if resp.status_code in (400, 422, 501) and active_tools and effective_tool_mode == "auto":
-                                # Model or template rejected native OpenAI tools; seamlessly fall back to JSON tool mode
+                            if (
+                                resp.status_code in (400, 422, 501)
+                                and active_tools
+                                and effective_tool_mode == "auto"
+                                and not close_tools
+                            ):
+                                # Model or template rejected native OpenAI tools; seamlessly fall back to JSON tool mode.
+                                # The answer round still sends the same tool schema (prefix cache) but is not a rejection probe.
                                 use_json_fallback = True
                                 retry_in_fallback = True
                             elif resp.status_code == 503:

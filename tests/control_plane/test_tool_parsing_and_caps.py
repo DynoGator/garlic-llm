@@ -777,7 +777,10 @@ def _report_loop_mock(state: dict[str, Any], *, answer_status: int = 200, answer
     async def completions(request: Request) -> Response:
         body = await request.json()
         state["requests"].append(body)
-        if not body.get("tools"):
+        # Answer round keeps the tool schema (prefix cache) and carries the
+        # close instruction on a later message, not by deleting `tools`.
+        closed = "Tool use is closed" in json.dumps(body.get("messages") or [])
+        if closed:
             if answer_status >= 400:
                 return Response(status_code=answer_status, content='{"error":"context_length_exceeded"}')
             pieces = answer_pieces
@@ -864,8 +867,10 @@ async def test_chat_stream_forces_a_findings_report_after_tool_rounds(
     assert len(state["requests"]) == MAX_TOOL_ROUNDS + 1
     assert all(req.get("tools") for req in state["requests"][:MAX_TOOL_ROUNDS])
     answer_req = state["requests"][-1]
-    assert "tools" not in answer_req
-    assert "Tool use is closed" in answer_req["messages"][0]["content"]
+    assert json.dumps(answer_req.get("tools")) == json.dumps(state["requests"][0].get("tools"))
+    assert answer_req["messages"][0]["content"] == state["requests"][0]["messages"][0]["content"]
+    assert "Tool use is closed" not in answer_req["messages"][0]["content"]
+    assert "Tool use is closed" in json.dumps(answer_req["messages"][1:])
     assert "systemctl --user" in state["requests"][0]["messages"][0]["content"]
     assert [e["name"] for e in evts if e["type"] == "tool_start"] == ["rag_search"] * MAX_TOOL_ROUNDS
     assert report in streamed
@@ -892,7 +897,8 @@ async def test_chat_stream_tool_only_answer_round_still_saves_a_findings_report(
         user_text="do a systems check and report the findings",
     )
     assert len(state["requests"]) == MAX_TOOL_ROUNDS + 1
-    assert "tools" not in state["requests"][-1]
+    assert json.dumps(state["requests"][-1].get("tools")) == json.dumps(state["requests"][0].get("tools"))
+    assert "Tool use is closed" not in state["requests"][-1]["messages"][0]["content"]
     assert len([e for e in evts if e["type"] == "tool_start"]) == MAX_TOOL_ROUNDS
     assert FINDINGS_FALLBACK_PREFIX in streamed
     assert "systems_check_marker is on disk" in streamed

@@ -143,5 +143,8 @@ async def test_live_agy_cli_bridge_execution(tmp_path: Path, monkeypatch: pytest
         workspace=str(tmp_path),
         output_format="json",
     )
+    summary = str(res.get("summary") or "")
+    if not res.get("ok") and "RESOURCE_EXHAUSTED" in summary:
+        pytest.skip("agy upstream quota exhausted (RESOURCE_EXHAUSTED); the bridge returned the provider error")
     assert res["ok"] is True
-    assert "AGY_BRIDGE_OK" in res["summary"]
+    assert "AGY_BRIDGE_OK" in summary

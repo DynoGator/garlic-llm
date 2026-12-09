@@ -5,12 +5,14 @@ Every tool routes through TelemetryManager and dynamic per-model context word ca
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import re
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import httpx
 from bs4 import BeautifulSoup
@@ -124,7 +126,7 @@ OPENAI_TOOLS_SCHEMA: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_search",
-            "description": "Key-free live web search via DuckDuckGo HTML.",
+            "description": "Zero-key cascading live web search across Tier 1 HTTP search engines/APIs with Tier 2 Playwright browser fallback.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -247,6 +249,25 @@ def _unwrap_ddg_url(raw_href: str) -> str:
     except Exception:
         pass
     return candidate
+
+
+def _unwrap_bing_url(raw_href: str) -> str:
+    """Decode Bing redirect wrappers (https://www.bing.com/ck/a?...&u=a1<base64url>) into direct URLs."""
+    if not raw_href:
+        return ""
+    try:
+        parsed = urlparse(raw_href)
+        if "bing.com" in (parsed.netloc or "").lower() and parsed.path.startswith("/ck/a"):
+            u_val = (parse_qs(parsed.query).get("u") or [""])[0]
+            if u_val.startswith("a1"):
+                payload = u_val[2:]
+                padded = payload + ("=" * ((4 - len(payload) % 4) % 4))
+                decoded = base64.urlsafe_b64decode(padded).decode("utf-8", errors="ignore").strip()
+                if decoded.startswith(("http://", "https://")):
+                    return decoded
+    except Exception:
+        pass
+    return raw_href
 
 
 def compact_github_api_json(url: str, content_type: str, raw_text: str) -> str | None:
@@ -492,46 +513,293 @@ class ToolDispatcher:
         return f"Unknown tool: {name}"
 
     async def _web_search(self, query: str, limit: int = 5) -> str:
+        """
+        Zero-API-key cascading multi-backend search router:
+          - Tier 1 (Fast HTTP, ~6s per backend):
+              1. tier1:bing_rss (lightweight XML feed with unwrapped direct links)
+              2. tier1:bing_html (organic li.b_algo HTML parser with u=a1 URL unwrapping)
+              3. tier1:ddg_lite (DuckDuckGo Lite/HTML when HTTP 200; skips HTTP 202 empty interstitials)
+              4. tier1:wikipedia_api (Wikimedia official JSON search API with compliant User-Agent)
+              5. tier1:ddg_instant_stackexchange (DDG Instant Answer JSON + StackOverflow public REST API)
+          - Tier 2 (Playwright Browser Fallback):
+              Automatic escalation to headless Chromium (`browser.web_search_fallback`) if all Tier 1 backends fail.
+        """
         q = query.strip()
         if not q:
             return "(empty search query)"
-        lim = max(1, min(10, limit))
+        lim = max(1, min(10, int(limit)))
         job = self.telemetry.start_job(
             kind="web_search",
-            title=f"DuckDuckGo Search: {q[:48]}",
-            command=f"POST https://html.duckduckgo.com/html/ q={q!r}",
+            title=f"Cascading Web Search: {q[:44]}",
+            command=f"web_search(cascade) q={q!r} limit={lim}",
         )
-        headers = {
-            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36",
-            "Referer": "https://html.duckduckgo.com/",
+
+        browser_ua = (
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        )
+        api_ua = "GarlicLLM-ControlPlane/1.0.3 (https://github.com/DynoGator/garlic-llm)"
+        browser_headers = {
+            "User-Agent": browser_ua,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
         }
-        try:
-            async with httpx.AsyncClient(timeout=15.0, follow_redirects=True, headers=headers) as client:
-                resp = await client.post("https://html.duckduckgo.com/html/", data={"q": q})
-                resp.raise_for_status()
+
+        def _format_hits(backend_name: str, hits: list[dict[str, str]]) -> str:
+            lines = [f"[Web Search Backend: {backend_name}]"]
+            for idx, item in enumerate(hits[:lim], 1):
+                t_str = item.get("title", "").strip() or "(untitled)"
+                u_str = item.get("url", "").strip()
+                s_str = item.get("snippet", "").strip()
+                entry = f"[{idx}] {t_str}\n    URL: {u_str}"
+                if s_str:
+                    entry += f"\n    {s_str}"
+                lines.append(entry)
+            return "\n\n".join(lines)
+
+        async def _try_bing_rss(client: httpx.AsyncClient) -> list[dict[str, str]]:
+            resp = await client.get(
+                "https://www.bing.com/search",
+                params={"q": q, "format": "rss", "setlang": "en-US"},
+                headers=browser_headers,
+            )
+            if resp.status_code != 200 or "<item>" not in resp.text:
+                return []
+            root = ET.fromstring(resp.text)
+            out: list[dict[str, str]] = []
+            seen: set[str] = set()
+            for item in root.findall("./channel/item"):
+                title = (item.findtext("title") or "").strip()
+                link = _unwrap_bing_url((item.findtext("link") or "").strip())
+                desc_raw = (item.findtext("description") or "").strip()
+                if not title or not link.startswith(("http://", "https://")) or link in seen:
+                    continue
+                seen.add(link)
+                desc = BeautifulSoup(desc_raw, "html.parser").get_text(" ", strip=True) if "<" in desc_raw else desc_raw
+                out.append({"title": title, "url": link, "snippet": desc})
+                if len(out) >= lim:
+                    break
+            return out
+
+        async def _try_bing_html(client: httpx.AsyncClient) -> list[dict[str, str]]:
+            resp = await client.get(
+                "https://www.bing.com/search",
+                params={"q": q, "setlang": "en-US", "mkt": "en-US"},
+                headers=browser_headers,
+            )
+            if resp.status_code != 200:
+                return []
+            low = resp.text.lower()
+            if "cf-turnstile" in low or "g-recaptcha" in low or "hcaptcha" in low:
+                return []
+            soup = BeautifulSoup(resp.text, "html.parser")
+            out: list[dict[str, str]] = []
+            seen: set[str] = set()
+            for li in soup.select("li.b_algo"):
+                a_tag = li.select_one("h2 a")
+                if not a_tag:
+                    continue
+                title = a_tag.get_text(" ", strip=True)
+                href = _unwrap_bing_url(str(a_tag.get("href", "")).strip())
+                if not title or not href.startswith(("http://", "https://")) or href in seen:
+                    continue
+                seen.add(href)
+                p_tag = li.select_one(".b_caption p, p")
+                snippet = p_tag.get_text(" ", strip=True) if p_tag else ""
+                out.append({"title": title, "url": href, "snippet": snippet})
+                if len(out) >= lim:
+                    break
+            return out
+
+        async def _try_ddg_http(client: httpx.AsyncClient) -> list[dict[str, str]]:
+            for endpoint, sel_item, sel_link, sel_snip in (
+                ("https://lite.duckduckgo.com/lite/", None, "a.result-link", "td.result-snippet"),
+                ("https://html.duckduckgo.com/html/", ".result", ".result__a", ".result__snippet"),
+            ):
+                resp = await client.post(
+                    endpoint,
+                    data={"q": q},
+                    headers={**browser_headers, "Referer": endpoint},
+                )
+                # Reject HTTP 202 anomaly/challenge blank pages immediately
+                if resp.status_code != 200:
+                    continue
                 soup = BeautifulSoup(resp.text, "html.parser")
-                items: list[str] = []
-                for idx, res in enumerate(soup.select(".result"), 1):
-                    a_tag = res.select_one(".result__a")
-                    snip_tag = res.select_one(".result__snippet")
-                    if not a_tag:
+                out: list[dict[str, str]] = []
+                if sel_item is None:
+                    links = soup.select(sel_link)
+                    snips = soup.select(sel_snip)
+                    for idx_l, a_tag in enumerate(links):
+                        title = a_tag.get_text(" ", strip=True)
+                        href = _unwrap_ddg_url(str(a_tag.get("href", "")).strip())
+                        if not title or not href:
+                            continue
+                        snip = snips[idx_l].get_text(" ", strip=True) if idx_l < len(snips) else ""
+                        out.append({"title": title, "url": href, "snippet": snip})
+                        if len(out) >= lim:
+                            break
+                else:
+                    for res in soup.select(sel_item):
+                        a_tag = res.select_one(sel_link)
+                        if not a_tag:
+                            continue
+                        title = a_tag.get_text(" ", strip=True)
+                        href = _unwrap_ddg_url(str(a_tag.get("href", "")).strip())
+                        snip_tag = res.select_one(sel_snip)
+                        snip = snip_tag.get_text(" ", strip=True) if snip_tag else ""
+                        if title and href:
+                            out.append({"title": title, "url": href, "snippet": snip})
+                        if len(out) >= lim:
+                            break
+                if out:
+                    return out
+            return []
+
+        async def _try_wikipedia_api(client: httpx.AsyncClient) -> list[dict[str, str]]:
+            resp = await client.get(
+                "https://en.wikipedia.org/w/api.php",
+                params={
+                    "action": "query",
+                    "list": "search",
+                    "srsearch": q,
+                    "srlimit": str(lim),
+                    "format": "json",
+                },
+                headers={"User-Agent": api_ua, "Accept": "application/json"},
+            )
+            if resp.status_code != 200:
+                return []
+            data = resp.json()
+            raw_hits = ((data.get("query") or {}).get("search")) or []
+            out: list[dict[str, str]] = []
+            for h in raw_hits:
+                title = str(h.get("title") or "").strip()
+                if not title:
+                    continue
+                slug = quote(title.replace(" ", "_"), safe="()_-:.,")
+                url = f"https://en.wikipedia.org/wiki/{slug}"
+                snip_html = str(h.get("snippet") or "")
+                snip = BeautifulSoup(snip_html, "html.parser").get_text(" ", strip=True)
+                out.append({"title": title, "url": url, "snippet": snip})
+                if len(out) >= lim:
+                    break
+            return out
+
+        async def _try_public_json_apis(client: httpx.AsyncClient) -> list[dict[str, str]]:
+            out: list[dict[str, str]] = []
+            seen: set[str] = set()
+            try:
+                r_ddg = await client.get(
+                    "https://api.duckduckgo.com/",
+                    params={"q": q, "format": "json", "no_html": "1", "skip_disambig": "1"},
+                    headers={"User-Agent": api_ua, "Accept": "application/json"},
+                )
+                if r_ddg.status_code == 200:
+                    d = r_ddg.json()
+                    abs_url = str(d.get("AbstractURL") or "").strip()
+                    abs_txt = str(d.get("AbstractText") or d.get("Abstract") or "").strip()
+                    heading = str(d.get("Heading") or q).strip()
+                    if abs_url and abs_txt:
+                        seen.add(abs_url)
+                        out.append({"title": heading, "url": abs_url, "snippet": abs_txt})
+                    for topic in d.get("RelatedTopics") or []:
+                        if len(out) >= lim:
+                            break
+                        if isinstance(topic, dict) and topic.get("FirstURL") and topic.get("Text"):
+                            f_url = str(topic["FirstURL"]).strip()
+                            if f_url not in seen:
+                                seen.add(f_url)
+                                t_txt = str(topic["Text"]).strip()
+                                out.append({"title": t_txt[:72], "url": f_url, "snippet": t_txt})
+            except Exception:
+                pass
+
+            if len(out) < lim:
+                try:
+                    r_se = await client.get(
+                        "https://api.stackexchange.com/2.3/search/advanced",
+                        params={
+                            "order": "desc",
+                            "sort": "relevance",
+                            "q": q,
+                            "site": "stackoverflow",
+                            "pagesize": str(lim),
+                        },
+                        headers={"User-Agent": api_ua, "Accept": "application/json"},
+                    )
+                    if r_se.status_code == 200:
+                        for it in (r_se.json().get("items") or []):
+                            link = str(it.get("link") or "").strip()
+                            title = BeautifulSoup(str(it.get("title") or ""), "html.parser").get_text(" ", strip=True)
+                            tags = ", ".join(it.get("tags") or [])
+                            if link and title and link not in seen:
+                                seen.add(link)
+                                out.append(
+                                    {
+                                        "title": f"{title} [StackOverflow]",
+                                        "url": link,
+                                        "snippet": f"Score: {it.get('score', 0)} | Answers: {it.get('answer_count', 0)} | Tags: {tags}",
+                                    }
+                                )
+                            if len(out) >= lim:
+                                break
+                except Exception:
+                    pass
+            return out[:lim]
+
+        tier1_backends = [
+            ("tier1:bing_rss", _try_bing_rss),
+            ("tier1:bing_html", _try_bing_html),
+            ("tier1:ddg_http", _try_ddg_http),
+            ("tier1:wikipedia_api", _try_wikipedia_api),
+            ("tier1:public_json_apis", _try_public_json_apis),
+        ]
+
+        errors: list[str] = []
+        try:
+            async with httpx.AsyncClient(timeout=6.0, follow_redirects=True) as client:
+                for backend_name, fn in tier1_backends:
+                    self.telemetry.append_log(job.job_id, f"[TRY] {backend_name} for {q!r}")
+                    try:
+                        hits = await fn(client)
+                    except Exception as exc:
+                        errors.append(f"{backend_name}: {exc}")
+                        self.telemetry.append_log(job.job_id, f"[ERR] {backend_name}: {exc}")
                         continue
-                    title = a_tag.get_text(" ", strip=True)
-                    raw_href = str(a_tag.get("href", "")).strip()
-                    href = _unwrap_ddg_url(raw_href)
-                    snippet = snip_tag.get_text(" ", strip=True) if snip_tag else ""
-                    items.append(f"[{idx}] {title}\n    URL: {href}\n    {snippet}")
-                    if len(items) >= lim:
-                        break
+                    if hits:
+                        self.telemetry.append_log(job.job_id, f"[HIT] {backend_name} returned {len(hits)} result(s).")
+                        self.telemetry.finish_job(
+                            job.job_id,
+                            status="DONE",
+                            exit_code=0,
+                            summary_line=f"Returned {len(hits)} web search result(s) via {backend_name}.",
+                        )
+                        return _format_hits(backend_name, hits)
+                    self.telemetry.append_log(job.job_id, f"[MISS] {backend_name} returned 0 results.")
+
+            # Tier 2: Automatic Playwright Chromium fallback
+            self.telemetry.append_log(job.job_id, f"[ESCALATE] All Tier 1 HTTP backends empty; trying Tier 2 Playwright for {q!r}")
+            pw_res = await self.browser.web_search_fallback(query=q, limit=lim)
+            if pw_res.get("ok") and pw_res.get("results"):
+                pw_backend = str(pw_res.get("backend") or "tier2:playwright")
+                pw_hits = list(pw_res["results"])
+                self.telemetry.append_log(job.job_id, f"[HIT] {pw_backend} returned {len(pw_hits)} result(s).")
                 self.telemetry.finish_job(
                     job.job_id,
                     status="DONE",
                     exit_code=0,
-                    summary_line=f"Returned {len(items)} web search result(s).",
+                    summary_line=f"Returned {len(pw_hits)} web search result(s) via {pw_backend}.",
                 )
-                if not items:
-                    return f"No DuckDuckGo HTML results found for '{q}'."
-                return "\n\n".join(items)
+                return _format_hits(pw_backend, pw_hits)
+
+            err_note = f" ({'; '.join(errors[:3])})" if errors else ""
+            self.telemetry.finish_job(
+                job.job_id,
+                status="FAILED",
+                exit_code=1,
+                summary_line=f"0 results across Tier 1 HTTP and Tier 2 Playwright{err_note}.",
+            )
+            return f"No web search results found for '{q}' across Tier 1 HTTP or Tier 2 browser backends{err_note}."
         except Exception as exc:
             self.telemetry.finish_job(job.job_id, status="FAILED", exit_code=-1, summary_line=str(exc))
             return f"web_search failed: {exc}"

@@ -24,6 +24,9 @@ THREAD_ID_QUERY_RE = re.compile(
     r"\b\d{4}-(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)-\d{2}(?:-\d{2}:\d{2}_[A-Za-z0-9_]+)?\b",
     re.IGNORECASE,
 )
+PORTFOLIO_INDEX_SOURCE = "technical_docs/github_profile_index.md"
+PORTFOLIO_QUERY_RE = re.compile(r"\b(?:repositor(?:y|ies)|repos|portfolio)\b", re.IGNORECASE)
+PORTFOLIO_INDEX_BOOST = 480.0
 
 
 def _norm_stem(raw: str) -> str:
@@ -57,6 +60,37 @@ def _source_matches_stem(source: str, stem_candidates: set[str]) -> bool:
     )
 
 
+def _query_requests_portfolio_index(query: str) -> bool:
+    return bool(PORTFOLIO_QUERY_RE.search(query or ""))
+
+
+def _select_search_hits(scored: list[dict[str, Any]], limit: int, same_doc: bool) -> list[dict[str, Any]]:
+    """Keep one chunk per source unless fewer than `limit` files matched or same_doc is set."""
+    limit = max(1, int(limit))
+    if not scored:
+        return []
+    if same_doc:
+        return scored[:limit]
+    chosen: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    overflow: list[dict[str, Any]] = []
+    for item in scored:
+        src = str(item.get("source") or "")
+        if src not in seen:
+            seen.add(src)
+            chosen.append(item)
+        else:
+            overflow.append(item)
+    if len(chosen) >= limit:
+        return chosen[:limit]
+    out = list(chosen)
+    for item in overflow:
+        if len(out) >= limit:
+            break
+        out.append(item)
+    return out
+
+
 def _compute_ranked_score(
     raw_bm25: float,
     source: str,
@@ -65,6 +99,7 @@ def _compute_ranked_score(
     matched_all: bool,
     stem_matched: bool,
     prioritize_docs: bool,
+    portfolio_query: bool = False,
 ) -> float:
     score = float(raw_bm25)
     if matched_all:
@@ -84,6 +119,9 @@ def _compute_ranked_score(
         score -= 1050.0 if source.startswith("technical_docs/github_repos/") else 1000.0
         if (content or "").lstrip().startswith("# "):
             score -= 2.0
+
+    if portfolio_query and source.replace("\\", "/").endswith(PORTFOLIO_INDEX_SOURCE):
+        score -= PORTFOLIO_INDEX_BOOST
 
     return score
 
@@ -237,6 +275,7 @@ class MemoryRAGService:
         limit: int = 4,
         category: str = "",
         include_sessions: bool = False,
+        same_doc: bool = False,
     ) -> list[dict[str, Any]]:
         self.ensure_initialized()
         tokens = re.findall(r"[A-Za-z0-9_\-\.]+", query or "")
@@ -270,6 +309,7 @@ class MemoryRAGService:
 
         candidates: dict[int, dict[str, Any]] = {}
         stem_candidates = _build_stem_candidates(query)
+        portfolio_query = _query_requests_portfolio_index(query)
 
         with self._db_lock:
             conn = sqlite3.connect(self.db_path)
@@ -321,6 +361,24 @@ class MemoryRAGService:
                                     "raw_bm25": -4.0 + (idx_lead * 0.25),
                                     "matched_all": False,
                                 }
+                if portfolio_query:
+                    lead_rows = conn.execute(
+                        "SELECT rowid, source, category, tags, updated_at, content FROM chunks WHERE source = ? ORDER BY rowid ASC LIMIT ?",
+                        (PORTFOLIO_INDEX_SOURCE, max(2, limit)),
+                    ).fetchall()
+                    for idx_lead, lrow in enumerate(lead_rows):
+                        rid = int(lrow[0])
+                        if rid not in candidates:
+                            candidates[rid] = {
+                                "rowid": rid,
+                                "source": lrow[1],
+                                "category": lrow[2],
+                                "tags": lrow[3],
+                                "updated_at": lrow[4],
+                                "content": lrow[5],
+                                "raw_bm25": -4.0 + (idx_lead * 0.25),
+                                "matched_all": False,
+                            }
             finally:
                 conn.close()
 
@@ -335,6 +393,7 @@ class MemoryRAGService:
                 matched_all=item["matched_all"],
                 stem_matched=stem_hit,
                 prioritize_docs=prioritize_docs,
+                portfolio_query=portfolio_query,
             )
             scored.append(
                 {
@@ -348,7 +407,8 @@ class MemoryRAGService:
                 }
             )
         scored.sort(key=lambda x: (x["score"], x["rowid"]))
-        return [{k: v for k, v in h.items() if k != "rowid"} for h in scored[: max(1, int(limit))]]
+        picked = _select_search_hits(scored, limit, same_doc)
+        return [{k: v for k, v in h.items() if k != "rowid"} for h in picked]
 
     def search_formatted(
         self,

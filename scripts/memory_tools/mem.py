@@ -26,6 +26,11 @@ THREAD_ID_QUERY_RE = re.compile(
     r"\b\d{4}-(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)-\d{2}(?:-\d{2}:\d{2}_[A-Za-z0-9_]+)?\b",
     re.IGNORECASE,
 )
+PORTFOLIO_INDEX_SOURCE = "technical_docs/github_profile_index.md"
+PORTFOLIO_QUERY_RE = re.compile(r"\b(?:repositor(?:y|ies)|repos|portfolio)\b", re.IGNORECASE)
+# Flat bonus so the portfolio index outranks ordinary repo chunks on a
+# "GitHub repositories" question, while a filename stem match (-1000) still wins.
+PORTFOLIO_INDEX_BOOST = 480.0
 
 
 def connect() -> sqlite3.Connection:
@@ -108,6 +113,37 @@ def source_matches_query_stem(source: str, stem_candidates: set[str]) -> bool:
     return False
 
 
+def query_requests_portfolio_index(query: str) -> bool:
+    return bool(PORTFOLIO_QUERY_RE.search(query or ""))
+
+
+def select_search_hits(scored: list[dict[str, Any]], limit: int, same_doc: bool) -> list[dict[str, Any]]:
+    """Keep one chunk per source unless fewer than `limit` files matched or `--same-doc`."""
+    limit = max(1, int(limit))
+    if not scored:
+        return []
+    if same_doc:
+        return scored[:limit]
+    chosen: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    overflow: list[dict[str, Any]] = []
+    for item in scored:
+        src = str(item.get("source") or "")
+        if src not in seen:
+            seen.add(src)
+            chosen.append(item)
+        else:
+            overflow.append(item)
+    if len(chosen) >= limit:
+        return chosen[:limit]
+    out = list(chosen)
+    for item in overflow:
+        if len(out) >= limit:
+            break
+        out.append(item)
+    return out
+
+
 def compute_ranked_score(
     raw_bm25: float,
     source: str,
@@ -116,6 +152,7 @@ def compute_ranked_score(
     matched_all: bool,
     stem_matched: bool,
     prioritize_docs: bool,
+    portfolio_query: bool = False,
 ) -> float:
     """
     Compute weighted search rank (more negative = stronger match, matching SQLite FTS5 bm25()).
@@ -139,6 +176,9 @@ def compute_ranked_score(
         if (content or "").lstrip().startswith("# "):
             score -= 2.0
 
+    if portfolio_query and source.replace("\\", "/").endswith(PORTFOLIO_INDEX_SOURCE):
+        score -= PORTFOLIO_INDEX_BOOST
+
     return score
 
 
@@ -156,6 +196,7 @@ def search_ranked_chunks(
     limit: int = 3,
     category: str = "",
     include_sessions: bool = False,
+    same_doc: bool = False,
 ) -> list[dict[str, Any]]:
     q_and = build_fts_query(query, use_or=False)
     if not q_and:
@@ -238,6 +279,26 @@ def search_ranked_chunks(
                         "matched_all": False,
                     }
 
+    portfolio_query = query_requests_portfolio_index(query)
+    if portfolio_query:
+        lead_rows = conn.execute(
+            "SELECT rowid, source, category, tags, updated_at, content FROM chunks WHERE source = ? ORDER BY rowid ASC LIMIT ?",
+            (PORTFOLIO_INDEX_SOURCE, max(2, limit)),
+        ).fetchall()
+        for idx_lead, lrow in enumerate(lead_rows):
+            rid = int(lrow[0])
+            if rid not in candidates:
+                candidates[rid] = {
+                    "rowid": rid,
+                    "source": lrow[1],
+                    "category": lrow[2],
+                    "tags": lrow[3],
+                    "updated_at": lrow[4],
+                    "content": lrow[5],
+                    "raw_bm25": -4.0 + (idx_lead * 0.25),
+                    "matched_all": False,
+                }
+
     scored: list[dict[str, Any]] = []
     for item in candidates.values():
         stem_hit = source_matches_query_stem(item["source"], stem_candidates)
@@ -249,11 +310,12 @@ def search_ranked_chunks(
             matched_all=item["matched_all"],
             stem_matched=stem_hit,
             prioritize_docs=prioritize_docs,
+            portfolio_query=portfolio_query,
         )
         scored.append({**item, "score": round(eff, 3)})
 
     scored.sort(key=lambda x: (x["score"], x["rowid"]))
-    return scored[: max(1, int(limit))]
+    return select_search_hits(scored, limit, same_doc)
 
 
 def cmd_ingest(args: argparse.Namespace) -> None:
@@ -335,6 +397,7 @@ def cmd_search(args: argparse.Namespace) -> None:
             limit=args.limit,
             category=getattr(args, "category", "") or "",
             include_sessions=bool(getattr(args, "include_sessions", False)),
+            same_doc=bool(getattr(args, "same_doc", False)),
         )
 
     if not rows:
@@ -342,16 +405,17 @@ def cmd_search(args: argparse.Namespace) -> None:
         return
 
     remaining = MAX_SEARCH_WORDS
+    per_hit = max(24, remaining // max(1, len(rows)))
     for idx, hit in enumerate(rows, 1):
-        if remaining <= 0:
-            break
         words = str(hit["content"]).split()
-        snippet_words = words[:remaining]
-        remaining -= len(snippet_words)
+        take = min(len(words), per_hit, max(0, remaining))
+        snippet_words = words[:take]
+        remaining -= take
         suffix = " ..." if len(words) > len(snippet_words) else ""
         tag_str = f" | tags: {hit['tags']}" if hit["tags"] else ""
         print(f"[{idx}] {hit['source']} ({hit['category']}{tag_str}) [score={hit['score']:.2f}]")
-        print(" ".join(snippet_words) + suffix)
+        if snippet_words:
+            print(" ".join(snippet_words) + suffix)
         print()
 
 
@@ -390,6 +454,11 @@ def main() -> None:
         "--include-sessions",
         action="store_true",
         help="Include saved chat session transcripts in search results",
+    )
+    p_search.add_argument(
+        "--same-doc",
+        action="store_true",
+        help="Allow multiple chunks from the same source file",
     )
 
     args = p.parse_args()
