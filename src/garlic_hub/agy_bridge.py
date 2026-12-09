@@ -105,12 +105,14 @@ class AgyBridge:
                         if isinstance(part, dict) and isinstance(part.get("text"), str):
                             assistant_chunks.append(part["text"])
 
+        child_env = {k: v for k, v in os.environ.items() if not k.startswith("ANTIGRAVITY_")}
+
         rc, raw_out, job = await self.telemetry.run_tracked_subprocess(
             kind="delegate_agy",
             title=f"AGY ({chosen_mode}): {task.strip()[:48]}",
             argv=argv,
             cwd=ws_path,
-            env=os.environ.copy(),
+            env=child_env,
             timeout_sec=timeout_sec,
             on_stdout_line=_parse_ndjson_line,
         )

@@ -699,6 +699,146 @@ body.compact-density .pane-scroll {
   resize: vertical;
 }
 
+.compact-select {
+  padding: 2px 7px;
+  font-size: 0.84em;
+  max-width: 255px;
+  height: 25px;
+}
+
+/* Push-to-Talk Mic Recording States (AltGr / Pointer Hold) */
+.mic-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--crt-muted);
+  display: inline-block;
+}
+
+#btn-voice-input.recording {
+  border-color: var(--danger-red);
+  color: #ffffff;
+  background: rgba(255, 30, 45, 0.34);
+  box-shadow: 0 0 12px rgba(255, 30, 45, 0.65);
+  animation: ptt-pulse 0.9s infinite alternate;
+}
+
+#btn-voice-input.recording .mic-dot {
+  background: var(--danger-red);
+  box-shadow: 0 0 8px var(--danger-red);
+}
+
+#btn-voice-input.transcribing {
+  border-color: var(--warn-amber);
+  color: var(--warn-amber);
+  background: rgba(255, 176, 0, 0.16);
+}
+
+#btn-voice-input.transcribing .mic-dot {
+  background: var(--warn-amber);
+  box-shadow: 0 0 8px var(--warn-amber);
+}
+
+@keyframes ptt-pulse {
+  from {
+    box-shadow: 0 0 6px rgba(255, 30, 45, 0.45);
+  }
+  to {
+    box-shadow: 0 0 16px rgba(255, 30, 45, 0.88);
+  }
+}
+
+/* Crash-Proof 75%-Buffered Neural TTS Transport Bar */
+#tts-transport-bar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 12px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--accent-border);
+  font-size: 0.83em;
+  flex-wrap: wrap;
+}
+
+.tts-transport-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  font-weight: 600;
+}
+
+.tts-buffer-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex: 1;
+  min-width: 140px;
+  max-width: 320px;
+}
+
+.tts-buffer-track {
+  position: relative;
+  flex: 1;
+  height: 8px;
+  background: #051107;
+  border: 1px solid var(--accent-border);
+  border-radius: 2px;
+  overflow: hidden;
+}
+
+.tts-buffer-fill {
+  height: 100%;
+  width: 0%;
+  background: var(--crt-text);
+  transition: width 0.18s ease;
+}
+
+.tts-buffer-fill.buffering {
+  background: var(--warn-amber);
+}
+
+.tts-buffer-threshold {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 75%;
+  width: 2px;
+  background: var(--danger-red);
+  opacity: 0.9;
+}
+
+.tts-transport-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+/* Message Card Speak Action & Active Reading Highlight */
+.msg-card.tts-active-card {
+  border-color: var(--crt-text);
+  box-shadow: 0 0 14px rgba(51, 255, 51, 0.22);
+}
+
+.msg-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* Floating Highlight Selection TTS Context Toolbar */
+#tts-selection-popover {
+  position: fixed;
+  z-index: 3200;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 7px;
+  border: 1px solid var(--crt-text);
+  border-radius: 4px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.94), 0 0 10px rgba(51, 255, 51, 0.25);
+}
+
 /* ==========================================================================
    GRID LAYOUTS FOR WORKSPACE TABS 2 - 6
    ========================================================================== */

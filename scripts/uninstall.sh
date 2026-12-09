@@ -37,7 +37,7 @@ if command -v systemctl >/dev/null 2>&1 && [[ -S "${XDG_RUNTIME_DIR}/bus" ]]; th
 fi
 
 rm -f "${HOME}/Desktop/Garlic_PS4_Start.desktop" "${HOME}/Desktop/Garlic_PS4_Stop.desktop"
-rm -f "${HOME}/.local/bin/garlic-ps4-start" "${HOME}/.local/bin/garlic-ps4-stop"
+rm -f "${HOME}/.local/bin/garlic-ps4-start" "${HOME}/.local/bin/garlic-ps4-stop" "${HOME}/.local/bin/garlic-ps4-sync"
 echo "[OK] Removed desktop launchers and CLI wrappers"
 
 if [[ -d "${REPO_ROOT}/.venv" ]]; then

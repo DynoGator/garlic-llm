@@ -15,7 +15,20 @@ request_timeout_sec = 180.0
 host = "0.0.0.0"
 port = 8787
 afterglow_port = 8000
+voice_port = 8788
 log_level = "info"
+
+[voice]
+# Local NucBox Neural Voice Backend (Parakeet TDT 0.6B v3 INT8 STT + Kokoro ONNX Fast CPU TTS + Chatterbox Multilingual TTS)
+# Runs on 127.0.0.1:8788 so Afterglow PS4 GoldHEN jailbreak host remains untouched on :8000
+# and the PS4 Pro inference engine remains untouched on 192.168.8.50:8080.
+host = "127.0.0.1"
+port = 8788
+venv_dir = "~/nucbox-voice"
+default_voice = "piper:auto_bilingual"
+buffer_threshold_pct = 75
+max_chunk_retries = 2
+request_timeout_sec = 240.0
 
 [paths]
 llm_home = "~/Desktop/memory"

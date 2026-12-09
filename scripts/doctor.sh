@@ -44,6 +44,8 @@ print(json.dumps({
     "caps": caps.to_dict(),
     "ps4_url": cfg.ps4_root_url,
     "hub_port": cfg.data["server"]["port"],
+    "voice_url": cfg.voice_root_url,
+    "afterglow_port": cfg.data["server"].get("afterglow_port", 8000),
     "mem": st,
 }))
 PY
@@ -55,6 +57,8 @@ PY
   ARCH_STR="$(python3 -c 'import json,sys; c=json.loads(sys.argv[1])["caps"]; print("%s (%s, RAM=%sMB, accel=%s)" % (c["distro"], c["arch"], c["ram_total_mb"], c["accelerator"]))' "${PLAT_REPORT}")"
   PS4_URL="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["ps4_url"])' "${PLAT_REPORT}")"
   HUB_PORT="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["hub_port"])' "${PLAT_REPORT}")"
+  VOICE_URL="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["voice_url"])' "${PLAT_REPORT}")"
+  AFTERGLOW_PORT="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["afterglow_port"])' "${PLAT_REPORT}")"
   MEM_SUMMARY="$(python3 -c 'import json,sys; m=json.loads(sys.argv[1])["mem"]; print("%s docs, %s chunks (%s KB) at %s" % (m["docs"], m["chunks"], m["size_kb"], m["db_path"]))' "${PLAT_REPORT}")"
 
   ok "Host Platform: ${ARCH_STR}"
@@ -78,16 +82,20 @@ PY
 else
   PS4_URL="http://192.168.8.50:8080"
   HUB_PORT="8787"
+  VOICE_URL="http://127.0.0.1:8788"
+  AFTERGLOW_PORT="8000"
 fi
 
-# 3. Model-Agnostic PS4 Pro Endpoint Probe
+# 3. Model-Agnostic PS4 Pro Endpoint Probe (honors Garlic 1.22+ Dual-package loaded=true flag)
 if MODELS_JSON="$(curl -fsS --max-time 2 "${PS4_URL}/v1/models" 2>/dev/null)"; then
   MODEL_DESC="$(python3 -c '
 import json, sys
 d = json.loads(sys.stdin.read())
 items = d.get("data") or []
 if items:
-    m = items[0]
+    m = next((x for x in items if isinstance(x, dict) and x.get("loaded") is True), None)
+    if m is None:
+        m = next((x for x in items if isinstance(x, dict) and x.get("loaded") is not False), items[0])
     print("%s (context_length=%s)" % (m.get("id", "unknown"), m.get("context_length", "auto")))
 else:
     print("online (no model array reported)")
@@ -102,6 +110,27 @@ if curl -fsS --max-time 2 "http://127.0.0.1:${HUB_PORT}/api/health" >/dev/null 2
   ok "Control Plane HTTP Server: LISTENING on http://127.0.0.1:${HUB_PORT}"
 else
   warn "Control Plane HTTP Server is not currently running on :${HUB_PORT} (start with ~/.local/bin/garlic-ps4-start)"
+fi
+
+# 5. Local NucBox Neural Voice Backend (:8788) & Afterglow PS4 Exploit Host (:8000)
+if VOICE_JSON="$(curl -fsS --max-time 2 "${VOICE_URL}/health" 2>/dev/null)"; then
+  VOICE_DESC="$(python3 -c '
+import json, sys
+d = json.loads(sys.stdin.read())
+st = d.get("status", "unknown")
+eng = d.get("tts_engines") or {}
+active_tts = [k for k, v in eng.items() if v]
+print("status=%s | STT=%s | TTS=%s" % (st, d.get("stt_model", "parakeet"), ",".join(active_tts) or "none"))
+' <<< "${VOICE_JSON}" 2>/dev/null || echo "online")"
+  ok "NucBox Neural Voice Backend (${VOICE_URL}): ONLINE -> ${VOICE_DESC}"
+else
+  warn "NucBox Neural Voice Backend (${VOICE_URL}): OFFLINE/WARMING (check: systemctl --user status nucbox-voice.service)"
+fi
+
+if ss -tln 2>/dev/null | grep -q ":${AFTERGLOW_PORT} "; then
+  ok "Afterglow PS4 Exploit Host: LISTENING on :${AFTERGLOW_PORT} (untouched)"
+else
+  warn "Afterglow PS4 Exploit Host is not currently listening on :${AFTERGLOW_PORT}"
 fi
 
 # 5. Disk Space Check (>= 1 GB free recommended)

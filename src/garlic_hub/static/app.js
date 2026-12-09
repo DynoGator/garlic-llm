@@ -66,7 +66,13 @@
     compact_density: false,
     low_resource_mode: false,
     telemetry_enabled: true,
+    tts_voice: "piper:auto_bilingual",
+    tts_buffer_pct: 75,
+    ptt_auto_send: false,
   };
+
+  const TTS_STORAGE_KEY = "garlic_tts_queue_state";
+  const VOICE_STORAGE_KEY = "garlic_tts_voice";
 
   const state = {
     prefs: { ...DEFAULT_PREFS },
@@ -82,6 +88,38 @@
     openLogJobs: new Set(),
     elapsedTimer: null,
     savePrefsTimer: null,
+    voiceCatalog: [],
+    ptt: {
+      wantRecording: false,
+      starting: false,
+      recording: false,
+      transcribing: false,
+      mediaRecorder: null,
+      mediaStream: null,
+      chunks: [],
+      triggerSource: null,
+      pointerDownAt: 0,
+      mimeType: "",
+    },
+    tts: {
+      runId: 0,
+      status: "IDLE", // IDLE | BUFFERING | PLAYING | PAUSED | ERROR
+      messageId: null,
+      chunks: [],
+      currentIndex: 0,
+      startIndex: 0,
+      voice: "piper:auto_bilingual",
+      bufferRatio: 0.75,
+      bufferedPct: 0,
+      bufferedCount: 0,
+      forcePlayNow: false,
+      audioBlobs: new Map(),
+      activeAudio: null,
+      activeObjectUrl: null,
+      prefetchAbort: null,
+      selectionPayload: null,
+      wakeGate: null,
+    },
   };
 
   const $ = (sel) => document.querySelector(sel);
@@ -563,6 +601,10 @@
         switchTab("server");
         await refreshServerLogs();
         break;
+      case "restart-voice":
+        await controlService("restart-voice");
+        setTimeout(loadAvailableVoices, 2500);
+        break;
       case "restart-afterglow":
         await controlService("restart-afterglow");
         break;
@@ -870,24 +912,50 @@
     if (!state.messages.length) {
       const activeModel = state.ps4?.online ? state.ps4.active_model_id : "PS4 Pro Model (Auto-Discovered)";
       box.innerHTML = `
-        <div class="msg-card assistant">
+        <div class="msg-card assistant" data-msg-id="welcome">
           <div class="msg-header">
             <span>GARLIC::CONTROL_PLANE</span>
-            <span>MODEL-AGNOSTIC ENGINE READY</span>
+            <div class="msg-header-actions">
+              <span>MODEL-AGNOSTIC ENGINE READY</span>
+              <button type="button" class="crt-btn small" data-speak-welcome="1" title="Read welcome status aloud">Read</button>
+            </div>
           </div>
           <div class="msg-body">Connected to Host Control Plane. Active PS4 Pro target: <code>${escapeHtml(activeModel)}</code>.
-Swap models anytime on the PS4 Pro — session history, dynamic context budgets, RAG memory (<code>mem.py</code>), webpage interaction, subscription web LLM escalation, and Antigravity CLI (<code>/agy</code>) persist seamlessly.</div>
+Swap models anytime on the PS4 Pro — session history, dynamic context budgets, RAG memory (<code>mem.py</code>), webpage interaction, subscription web LLM escalation, local neural voice (<code>AltGr</code> PTT + 75% buffered TTS), and Antigravity CLI (<code>/agy</code>) persist seamlessly.</div>
         </div>
       `;
+      box.querySelector("[data-speak-welcome]")?.addEventListener("click", () => {
+        const txt = box.querySelector(".msg-body")?.textContent || "";
+        enqueueTtsPassage(txt, { messageId: "welcome", startIndex: 0 });
+      });
       return;
     }
 
+    const toolOutputsById = new Map();
     for (const m of state.messages) {
-      if (m.role === "tool") continue; // Rendered inline inside preceding assistant card or tool trace
+      if (m.role === "tool" && m.tool_call_id) {
+        toolOutputsById.set(String(m.tool_call_id), String(m.content || ""));
+      }
+    }
+
+    state.messages.forEach((m, idx) => {
+      if (m.role === "tool") return;
+      const msgId = `${state.activeThreadId || "unsaved"}::msg-${idx}`;
       const card = document.createElement("div");
-      card.className = `msg-card ${m.role === "user" ? "user" : "assistant"}`;
+      const isTtsActive = state.tts.status !== "IDLE" && state.tts.messageId === msgId;
+      card.className = `msg-card ${m.role === "user" ? "user" : "assistant"}${isTtsActive ? " tts-active-card" : ""}`;
+      card.dataset.msgId = msgId;
+      card.dataset.msgIdx = String(idx);
+
       const roleLabel = m.role === "user" ? "OPERATOR" : `PS4 :: ${m.model || "ASSISTANT"}`;
-      let inner = `<div class="msg-header"><span>${escapeHtml(roleLabel)}</span></div>`;
+      let inner = `
+        <div class="msg-header">
+          <span>${escapeHtml(roleLabel)}</span>
+          <div class="msg-header-actions">
+            <button type="button" class="crt-btn small" data-speak-idx="${idx}" title="Read this message aloud via Neural TTS">Read</button>
+          </div>
+        </div>
+      `;
 
       if (m.reasoning_content) {
         inner += `
@@ -900,18 +968,26 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
       if (Array.isArray(m.tool_calls) && m.tool_calls.length) {
         for (const tc of m.tool_calls) {
           const fn = tc.function || {};
+          const tcId = tc.id ? String(tc.id) : "";
+          const savedResult = tcId && toolOutputsById.has(tcId) ? `\n---\n${toolOutputsById.get(tcId)}` : "";
+          const summaryPrefix = savedResult ? "Completed Tool" : "Tool Call";
           inner += `
             <details class="tool-box">
-              <summary>Tool Call :: ${escapeHtml(fn.name || "tool")}</summary>
-              <div class="tool-content">${escapeHtml(fn.arguments || "{}")}</div>
+              <summary>${summaryPrefix} :: ${escapeHtml(fn.name || "tool")}</summary>
+              <div class="tool-content">${escapeHtml((fn.arguments || "{}") + savedResult)}</div>
             </details>
           `;
         }
       }
       inner += `<div class="msg-body">${renderFormattedText(m.content || "")}</div>`;
       card.innerHTML = inner;
+      card.querySelector("[data-speak-idx]")?.addEventListener("click", () => {
+        if (m.content) {
+          enqueueTtsPassage(m.content, { messageId: msgId, startIndex: 0 });
+        }
+      });
       box.appendChild(card);
-    }
+    });
     box.scrollTop = box.scrollHeight;
   }
 
@@ -1058,10 +1134,10 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
       renderChatMessages();
       await refreshSessions($("#session-search")?.value || "");
 
-      if ($("#chk-auto-tts")?.checked && accContent && "speechSynthesis" in window) {
-        window.speechSynthesis.cancel();
-        const utt = new SpeechSynthesisUtterance(accContent.slice(0, 600));
-        window.speechSynthesis.speak(utt);
+      if ($("#chk-auto-tts")?.checked && accContent) {
+        const lastIdx = Math.max(0, state.messages.length - 1);
+        const msgId = `${state.activeThreadId || "unsaved"}::msg-${lastIdx}`;
+        enqueueTtsPassage(accContent, { messageId: msgId, startIndex: 0 });
       }
     } catch (err) {
       if (err.name !== "AbortError") {
@@ -1378,8 +1454,16 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
       if ($("#srv-uptime")) {
         $("#srv-uptime").textContent = `PID ${st.pid} | Uptime ${st.uptime_sec}s | ${st.services.control_plane.systemd_state}`;
       }
+      if ($("#srv-voice-state")) {
+        const vs = st.services.voice || {};
+        $("#srv-voice-state").textContent = vs.listening
+          ? `VOICE ONLINE (:${vs.port || 8788})`
+          : `VOICE STOPPED (:${vs.port || 8788})`;
+      }
       if ($("#srv-afterglow-state")) {
-        $("#srv-afterglow-state").textContent = st.services.afterglow.listening ? "ONLINE (:8000)" : "STOPPED";
+        $("#srv-afterglow-state").textContent = st.services.afterglow.listening
+          ? "Afterglow (:8000): ONLINE"
+          : "Afterglow (:8000): STOPPED";
       }
       if ($("#srv-arch-label")) {
         $("#srv-arch-label").textContent = `${st.platform.arch} :: ${st.platform.accelerator}`;
@@ -1551,27 +1635,8 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
       state.chatAbortController?.abort();
     });
 
-    // Optional Browser Speech-to-Text Voice Input
-    $("#btn-voice-input")?.addEventListener("click", () => {
-      const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-      if (!SR) {
-        return toast("Browser SpeechRecognition API is unavailable in this browser.");
-      }
-      const rec = new SR();
-      rec.lang = "en-US";
-      rec.interimResults = false;
-      toast("Listening via microphone...");
-      rec.onresult = (ev) => {
-        const transcript = ev.results?.[0]?.[0]?.transcript || "";
-        const inp = $("#chat-input");
-        if (inp && transcript) {
-          inp.value = inp.value ? `${inp.value} ${transcript}` : transcript;
-          inp.focus();
-        }
-      };
-      rec.onerror = (ev) => toast(`Voice input: ${ev.error}`);
-      rec.start();
-    });
+    // Neural Voice Stack Controls (AltGr Push-to-Talk + 75% Buffered TTS Queue + Selection Reader)
+    bindNeuralVoiceControls();
 
     // Memory & RAG Tab Controls
     $("#btn-mem-ingest")?.addEventListener("click", runMemoryIngest);
@@ -1773,8 +1838,1040 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
     $("#btn-sync-ps4-ftp")?.addEventListener("click", syncStagedModelsToPs4Ftp);
     $("#btn-refresh-logs")?.addEventListener("click", refreshServerLogs);
     $("#srv-log-unit")?.addEventListener("change", refreshServerLogs);
+    $("#btn-srv-restart-voice")?.addEventListener("click", async () => {
+      await controlService("restart-voice");
+      setTimeout(loadAvailableVoices, 2500);
+    });
     $("#btn-srv-restart-afterglow")?.addEventListener("click", () => controlService("restart-afterglow"));
     $("#btn-srv-restart-hub")?.addEventListener("click", () => controlService("restart-hub"));
+  }
+
+  // =========================================================================
+  // 7B. LOCAL NEURAL VOICE STACK (AltGr Push-to-Talk + 75% Buffered TTS Queue)
+  // =========================================================================
+  const ABBREV_PROTECT_RE = /\b(Mr|Mrs|Ms|Dr|Prof|Sr|Sra|vs|etc|e\.g|i\.e|No|Fig|Eq|Vol|v\d+)\./gi;
+
+  function cleanTextForSpeech(rawText) {
+    let txt = String(rawText || "");
+    txt = txt.replace(/<think>[\s\S]*?<\/think>/gi, " ");
+    txt = txt.replace(/<thought>[\s\S]*?<\/thought>/gi, " ");
+    txt = txt.replace(/```[a-zA-Z0-9_-]*\n([\s\S]*?)```/g, (_m, code) => {
+      const trimmed = String(code || "").trim();
+      return trimmed.length > 260 ? " Code block omitted for speech. " : ` ${trimmed} `;
+    });
+    txt = txt.replace(/`([^`]+)`/g, "$1");
+    txt = txt.replace(/\[([^\]]+)\]\((https?:\/\/[^\)]+|file:\/\/[^\)]+)\)/g, "$1");
+    txt = txt.replace(/https?:\/\/\S+/g, " link ");
+    txt = txt.replace(/^#{1,6}\s+/gm, "");
+    txt = txt.replace(/[*_~]{1,3}/g, "");
+    txt = txt.replace(/[ \t]+/g, " ");
+    return txt.trim();
+  }
+
+  function splitIntoTtsChunks(rawText) {
+    const cleaned = cleanTextForSpeech(rawText);
+    if (!cleaned) return [];
+
+    const token = "\u0000DOT\u0000";
+    const protectedTxt = cleaned.replace(ABBREV_PROTECT_RE, (m) => m.slice(0, -1) + token);
+
+    const paragraphs = protectedTxt.split(/\n{2,}/);
+    const rawSentences = [];
+    for (const para of paragraphs) {
+      const lineJoined = para.replace(/\n+/g, " ").trim();
+      if (!lineJoined) continue;
+      // Split at sentence-ending punctuation followed by whitespace (supports EN & ES ¿¡)
+      const parts = lineJoined.split(/(?<=[.!?…]+)\s+(?=[¿¡"'(A-ZÁÉÍÓÚÜÑa-záéíóúüñ0-9])/);
+      for (const p of parts) {
+        const restored = p.replaceAll(token, ".").trim();
+        if (!restored) continue;
+        if (restored.length <= 260) {
+          rawSentences.push(restored);
+        } else {
+          // Break very long sentences cleanly at clause boundaries
+          const clauses = restored.split(/(?<=[,;:\u2014-])\s+/);
+          let curClause = "";
+          for (const cl of clauses) {
+            if (curClause && (curClause.length + 1 + cl.length) > 230) {
+              rawSentences.push(curClause.trim());
+              curClause = cl;
+            } else {
+              curClause = curClause ? `${curClause} ${cl}` : cl;
+            }
+          }
+          if (curClause.trim()) rawSentences.push(curClause.trim());
+        }
+      }
+    }
+
+    // Group into ~1-2 sentence chunks (~90-190 chars) for natural prosody & smooth prefetching
+    const chunks = [];
+    let acc = "";
+    let accCount = 0;
+    for (const sent of rawSentences) {
+      if (!acc) {
+        acc = sent;
+        accCount = 1;
+      } else if (accCount < 2 && (acc.length + 1 + sent.length) <= 195) {
+        acc = `${acc} ${sent}`;
+        accCount += 1;
+      } else {
+        chunks.push(acc);
+        acc = sent;
+        accCount = 1;
+      }
+    }
+    if (acc) chunks.push(acc);
+    return chunks;
+  }
+
+  async function loadAvailableVoices() {
+    const sel = $("#sel-tts-voice");
+    if (!sel) return;
+
+    let savedVoice = state.prefs.tts_voice || "piper:auto_bilingual";
+    try {
+      savedVoice = localStorage.getItem(VOICE_STORAGE_KEY) || savedVoice;
+    } catch (_e) {
+      // Ignore storage error
+    }
+
+    try {
+      const data = await apiJson("/v1/audio/voices");
+      const voices = Array.isArray(data.voices) ? data.voices : [];
+      if (!voices.length) return;
+      state.voiceCatalog = voices;
+
+      const fastVoices = voices.filter((v) => v.realtime);
+      const clonedVoices = voices.filter((v) => !v.realtime);
+      sel.innerHTML = "";
+
+      if (fastVoices.length) {
+        const grpFast = document.createElement("optgroup");
+        grpFast.label = "Fast Real-Time CPU Voices (EN / ES)";
+        for (const v of fastVoices) {
+          const opt = document.createElement("option");
+          opt.value = v.id;
+          opt.textContent = v.name;
+          grpFast.appendChild(opt);
+        }
+        sel.appendChild(grpFast);
+      }
+
+      if (clonedVoices.length) {
+        const grpClone = document.createElement("optgroup");
+        grpClone.label = "Chatterbox Neural Voice Clones (75% Pre-Buffer)";
+        for (const v of clonedVoices) {
+          const opt = document.createElement("option");
+          opt.value = v.id;
+          opt.textContent = v.name;
+          grpClone.appendChild(opt);
+        }
+        sel.appendChild(grpClone);
+      }
+
+      const validIds = new Set(voices.map((v) => v.id));
+      const chosen = validIds.has(savedVoice) ? savedVoice : (data.default_voice || voices[0].id);
+      sel.value = chosen;
+      state.tts.voice = chosen;
+    } catch (_err) {
+      // Keep fallback options if voice backend is warming up
+      state.tts.voice = savedVoice;
+    }
+  }
+
+  function saveTtsQueueSnapshot() {
+    try {
+      if (state.tts.status === "IDLE" || !state.tts.chunks.length) {
+        localStorage.removeItem(TTS_STORAGE_KEY);
+        return;
+      }
+      const payload = {
+        messageId: state.tts.messageId,
+        chunks: state.tts.chunks,
+        currentIndex: state.tts.currentIndex,
+        voice: state.tts.voice,
+        status: state.tts.status === "PLAYING" || state.tts.status === "BUFFERING" ? "PAUSED" : state.tts.status,
+        updatedAt: Date.now(),
+      };
+      localStorage.setItem(TTS_STORAGE_KEY, JSON.stringify(payload));
+    } catch (_e) {
+      // Ignore storage quota issues
+    }
+  }
+
+  function restoreSavedTtsQueueSnapshot() {
+    try {
+      const raw = localStorage.getItem(TTS_STORAGE_KEY);
+      if (!raw) return;
+      const saved = JSON.parse(raw);
+      if (
+        !saved ||
+        !Array.isArray(saved.chunks) ||
+        !saved.chunks.length ||
+        typeof saved.currentIndex !== "number" ||
+        saved.currentIndex >= saved.chunks.length
+      ) {
+        localStorage.removeItem(TTS_STORAGE_KEY);
+        return;
+      }
+      state.tts.messageId = saved.messageId || null;
+      state.tts.chunks = saved.chunks;
+      state.tts.currentIndex = Math.max(0, saved.currentIndex);
+      state.tts.startIndex = state.tts.currentIndex;
+      state.tts.voice = saved.voice || state.tts.voice;
+      state.tts.status = "PAUSED";
+      state.tts.bufferedPct = 0;
+      state.tts.bufferedCount = 0;
+      updateTtsTransportUi(`READY TO RESUME :: Sentence ${state.tts.currentIndex + 1}/${state.tts.chunks.length}`);
+    } catch (_e) {
+      // Ignore corrupt snapshot
+    }
+  }
+
+  function updateActiveMessageHighlight() {
+    for (const card of $$("#chat-messages .msg-card")) {
+      const active = state.tts.status !== "IDLE" && state.tts.messageId && card.dataset.msgId === state.tts.messageId;
+      card.classList.toggle("tts-active-card", Boolean(active));
+    }
+  }
+
+  function updateTtsTransportUi(customText = "") {
+    const bar = $("#tts-transport-bar");
+    if (!bar) return;
+
+    const st = state.tts.status;
+    if (st === "IDLE") {
+      bar.style.display = "none";
+      updateActiveMessageHighlight();
+      return;
+    }
+
+    bar.style.display = "flex";
+    const led = $("#tts-status-led");
+    const txt = $("#tts-status-text");
+    const fill = $("#tts-buffer-fill");
+    const badge = $("#tts-chunk-badge");
+    const playNowBtn = $("#btn-tts-play-now");
+    const pauseResumeBtn = $("#btn-tts-pause-resume");
+
+    if (led) {
+      led.classList.toggle("online", st === "PLAYING");
+      led.classList.toggle("warn", st === "BUFFERING" || st === "PAUSED");
+    }
+    if (fill) {
+      fill.style.width = `${Math.max(0, Math.min(100, state.tts.bufferedPct))}%`;
+      fill.classList.toggle("buffering", st === "BUFFERING");
+    }
+    if (badge) {
+      const idxDisp = Math.min(state.tts.chunks.length, state.tts.currentIndex + 1);
+      badge.textContent = `${idxDisp}/${state.tts.chunks.length} (${state.tts.bufferedPct}% buf)`;
+    }
+    if (playNowBtn) {
+      playNowBtn.style.display = st === "BUFFERING" && state.tts.bufferedCount > 0 ? "inline-flex" : "none";
+    }
+    if (pauseResumeBtn) {
+      pauseResumeBtn.textContent = st === "PAUSED" || st === "ERROR" ? "Resume" : "Pause";
+      pauseResumeBtn.classList.toggle("primary", st === "PAUSED" || st === "ERROR");
+    }
+    if (txt) {
+      if (customText) {
+        txt.textContent = customText;
+      } else if (st === "BUFFERING") {
+        txt.textContent = `BUFFERING NEURAL AUDIO: ${state.tts.bufferedPct}% / 75% (${state.tts.bufferedCount} ready)...`;
+      } else if (st === "PLAYING") {
+        txt.textContent = `SPEAKING :: Sentence ${state.tts.currentIndex + 1}/${state.tts.chunks.length}`;
+      } else if (st === "PAUSED") {
+        txt.textContent = `PAUSED :: Sentence ${state.tts.currentIndex + 1}/${state.tts.chunks.length} (Click Resume)`;
+      } else if (st === "ERROR") {
+        txt.textContent = `INTERRUPTED :: Sentence ${state.tts.currentIndex + 1}/${state.tts.chunks.length} (Click Resume)`;
+      }
+    }
+    updateActiveMessageHighlight();
+  }
+
+  function cleanupActiveAudioElement() {
+    if (state.tts.activeAudio) {
+      try {
+        state.tts.activeAudio.onended = null;
+        state.tts.activeAudio.onerror = null;
+        state.tts.activeAudio.pause();
+        state.tts.activeAudio.removeAttribute("src");
+      } catch (_e) {
+        // Ignore
+      }
+      state.tts.activeAudio = null;
+    }
+    if (state.tts.activeObjectUrl) {
+      try {
+        URL.revokeObjectURL(state.tts.activeObjectUrl);
+      } catch (_e) {
+        // Ignore
+      }
+      state.tts.activeObjectUrl = null;
+    }
+  }
+
+  function stopTtsQueue(clearSaved = true) {
+    state.tts.runId += 1;
+    if (state.tts.prefetchAbort) {
+      try {
+        state.tts.prefetchAbort.abort();
+      } catch (_e) {
+        // Ignore
+      }
+      state.tts.prefetchAbort = null;
+    }
+    cleanupActiveAudioElement();
+    state.tts.audioBlobs.clear();
+    state.tts.status = "IDLE";
+    state.tts.bufferedPct = 0;
+    state.tts.bufferedCount = 0;
+    state.tts.forcePlayNow = false;
+    if (state.tts.wakeGate) {
+      const fn = state.tts.wakeGate;
+      state.tts.wakeGate = null;
+      fn();
+    }
+    if (clearSaved) {
+      state.tts.chunks = [];
+      state.tts.currentIndex = 0;
+      state.tts.messageId = null;
+      try {
+        localStorage.removeItem(TTS_STORAGE_KEY);
+      } catch (_e) {
+        // Ignore
+      }
+    }
+    updateTtsTransportUi();
+  }
+
+  async function synthesizeChunkWithRetry(chunkText, voiceId, signal, onRetryStatus) {
+    const maxRetries = 2; // 3 total attempts (initial + 2 auto-retries)
+    let lastErr = null;
+
+    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      if (signal?.aborted) {
+        throw new DOMException("Aborted", "AbortError");
+      }
+      try {
+        const resp = await fetch("/v1/audio/speech", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          signal,
+          body: JSON.stringify({
+            input: chunkText,
+            voice: voiceId || "default",
+            language: "auto",
+          }),
+        });
+        if (!resp.ok) {
+          const errTxt = await resp.text();
+          throw new Error(`HTTP ${resp.status}: ${errTxt.slice(0, 160)}`);
+        }
+        const blob = await resp.blob();
+        if (!blob || blob.size < 44) {
+          throw new Error("Received empty WAV payload");
+        }
+        return blob;
+      } catch (err) {
+        if (err.name === "AbortError" || signal?.aborted) throw err;
+        lastErr = err;
+        if (attempt < maxRetries) {
+          onRetryStatus?.(attempt + 1, maxRetries, err);
+          await new Promise((r) => setTimeout(r, 550 * (attempt + 1)));
+        }
+      }
+    }
+    throw lastErr || new Error("TTS synthesis failed");
+  }
+
+  function playSingleBlob(blob, runId) {
+    return new Promise((resolve, reject) => {
+      if (state.tts.runId !== runId) return resolve("cancelled");
+      cleanupActiveAudioElement();
+      const url = URL.createObjectURL(blob);
+      const audio = new Audio(url);
+      state.tts.activeObjectUrl = url;
+      state.tts.activeAudio = audio;
+
+      audio.onended = () => {
+        cleanupActiveAudioElement();
+        resolve("ended");
+      };
+      audio.onerror = () => {
+        cleanupActiveAudioElement();
+        reject(new Error("Browser audio decode/playback error"));
+      };
+
+      const playPromise = audio.play();
+      if (playPromise && typeof playPromise.catch === "function") {
+        playPromise.catch((err) => {
+          cleanupActiveAudioElement();
+          reject(err);
+        });
+      }
+    });
+  }
+
+  async function enqueueTtsPassage(rawText, opts = {}) {
+    const prebuiltChunks = Array.isArray(opts.chunks) ? opts.chunks : splitIntoTtsChunks(rawText);
+    if (!prebuiltChunks.length) {
+      return toast("No speakable text found.");
+    }
+
+    const startIdx = Math.max(0, Math.min(prebuiltChunks.length - 1, Number(opts.startIndex || 0)));
+    const voiceId = opts.voice || $("#sel-tts-voice")?.value || state.tts.voice || "piper:auto_bilingual";
+    const msgId = opts.messageId ?? null;
+
+    // Stop any previous run cleanly without wiping our new state
+    stopTtsQueue(false);
+
+    const runId = state.tts.runId + 1;
+    state.tts.runId = runId;
+    state.tts.chunks = prebuiltChunks;
+    state.tts.currentIndex = startIdx;
+    state.tts.startIndex = startIdx;
+    state.tts.voice = voiceId;
+    state.tts.messageId = msgId;
+    state.tts.status = "BUFFERING";
+    state.tts.bufferedPct = 0;
+    state.tts.bufferedCount = 0;
+    state.tts.forcePlayNow = false;
+    state.tts.audioBlobs = new Map();
+
+    const abortCtrl = new AbortController();
+    state.tts.prefetchAbort = abortCtrl;
+
+    const remainingSlices = prebuiltChunks.slice(startIdx);
+    const totalCharsToRead = Math.max(1, remainingSlices.reduce((acc, c) => acc + c.length, 0));
+    const targetChars75 = Math.ceil(totalCharsToRead * state.tts.bufferRatio);
+    let bufferedChars = 0;
+    let prefetchDone = false;
+    let prefetchError = null;
+
+    const notifyWaiters = () => {
+      if (state.tts.wakeGate) {
+        const fn = state.tts.wakeGate;
+        state.tts.wakeGate = null;
+        fn();
+      }
+    };
+
+    const waitForWake = () =>
+      new Promise((resolve) => {
+        state.tts.wakeGate = resolve;
+      });
+
+    saveTtsQueueSnapshot();
+    updateTtsTransportUi();
+
+    // Background Sequential Prefetch Worker (loads >=75% before speech begins, then finishes remaining 25%)
+    const prefetchTask = (async () => {
+      for (let i = startIdx; i < prebuiltChunks.length; i += 1) {
+        if (state.tts.runId !== runId || abortCtrl.signal.aborted) return;
+        // If user skipped past chunk `i` before it synthesized, jump forward to currentIndex
+        if (i < state.tts.currentIndex) {
+          i = state.tts.currentIndex - 1;
+          continue;
+        }
+        if (state.tts.audioBlobs.has(i)) continue;
+
+        try {
+          const blob = await synthesizeChunkWithRetry(
+            prebuiltChunks[i],
+            voiceId,
+            abortCtrl.signal,
+            (retryNum, maxRet) => {
+              if (state.tts.runId === runId) {
+                updateTtsTransportUi(
+                  `RETRYING CHUNK ${i + 1}/${prebuiltChunks.length} (${retryNum}/${maxRet})...`
+                );
+              }
+            }
+          );
+          if (state.tts.runId !== runId || abortCtrl.signal.aborted) return;
+          state.tts.audioBlobs.set(i, blob);
+          bufferedChars += prebuiltChunks[i].length;
+          state.tts.bufferedCount = state.tts.audioBlobs.size;
+          state.tts.bufferedPct = Math.min(100, Math.round((bufferedChars / totalCharsToRead) * 100));
+          updateTtsTransportUi();
+          notifyWaiters();
+        } catch (err) {
+          if (err.name === "AbortError" || abortCtrl.signal.aborted || state.tts.runId !== runId) return;
+          prefetchError = err;
+          notifyWaiters();
+          return;
+        }
+      }
+      prefetchDone = true;
+      state.tts.bufferedPct = 100;
+      if (state.tts.runId === runId) updateTtsTransportUi();
+      notifyWaiters();
+    })();
+
+    // Wait until >= 75% of the text to be read is buffered (or 100% if finished, or Play Now clicked)
+    while (state.tts.runId === runId && !abortCtrl.signal.aborted) {
+      const hasFirstChunk = state.tts.audioBlobs.has(state.tts.currentIndex);
+      const reached75 = bufferedChars >= targetChars75 || prefetchDone;
+      if (hasFirstChunk && (reached75 || state.tts.forcePlayNow)) {
+        break;
+      }
+      if (prefetchError && !hasFirstChunk) {
+        state.tts.status = "ERROR";
+        saveTtsQueueSnapshot();
+        updateTtsTransportUi(`TTS ERROR at Sentence ${state.tts.currentIndex + 1} — Click Resume to Retry`);
+        toast(`TTS synthesis paused: ${prefetchError.message}`);
+        return;
+      }
+      await waitForWake();
+    }
+
+    // Seamless Sentence Playback Loop
+    while (state.tts.runId === runId && state.tts.currentIndex < prebuiltChunks.length) {
+      if (state.tts.status === "PAUSED") {
+        await waitForWake();
+        if (state.tts.runId !== runId) return;
+        continue;
+      }
+
+      const idx = state.tts.currentIndex;
+      while (state.tts.runId === runId && !state.tts.audioBlobs.has(idx)) {
+        if (prefetchError || prefetchDone) {
+          state.tts.status = "ERROR";
+          saveTtsQueueSnapshot();
+          updateTtsTransportUi(`TTS PAUSED at Sentence ${idx + 1} — Click Resume`);
+          if (prefetchError) toast(`TTS error: ${prefetchError.message}`);
+          return;
+        }
+        state.tts.status = "BUFFERING";
+        updateTtsTransportUi(`BUFFERING SENTENCE ${idx + 1}/${prebuiltChunks.length}...`);
+        await waitForWake();
+      }
+      if (state.tts.runId !== runId) return;
+      if (state.tts.status === "PAUSED") continue;
+
+      const blob = state.tts.audioBlobs.get(idx);
+      state.tts.status = "PLAYING";
+      saveTtsQueueSnapshot();
+      updateTtsTransportUi();
+
+      try {
+        const outcome = await playSingleBlob(blob, runId);
+        if (state.tts.runId !== runId || outcome === "cancelled") return;
+      } catch (err) {
+        if (state.tts.runId !== runId) return;
+        // If pause/skip happened mid-play, handle gracefully
+        if (state.tts.status === "PAUSED") continue;
+        state.tts.status = "ERROR";
+        saveTtsQueueSnapshot();
+        updateTtsTransportUi(`AUDIO INTERRUPTED at Sentence ${idx + 1} — Click Resume`);
+        toast(`Audio playback interrupted: ${err.message}`);
+        return;
+      }
+
+      // Free played blob behind current cursor to cap browser RAM usage
+      state.tts.audioBlobs.delete(idx);
+      state.tts.currentIndex = idx + 1;
+      saveTtsQueueSnapshot();
+    }
+
+    await prefetchTask.catch(() => {});
+    if (state.tts.runId === runId && state.tts.currentIndex >= prebuiltChunks.length) {
+      stopTtsQueue(true);
+    }
+  }
+
+  function pauseOrResumeTtsQueue() {
+    const st = state.tts.status;
+    if (st === "PLAYING") {
+      if (state.tts.activeAudio && !state.tts.activeAudio.paused) {
+        state.tts.activeAudio.pause();
+      }
+      state.tts.status = "PAUSED";
+      saveTtsQueueSnapshot();
+      updateTtsTransportUi();
+      return;
+    }
+
+    if (st === "BUFFERING") {
+      state.tts.status = "PAUSED";
+      saveTtsQueueSnapshot();
+      updateTtsTransportUi();
+      return;
+    }
+
+    if (st === "PAUSED" || st === "ERROR") {
+      // If activeAudio element is still loaded and merely paused mid-sentence, resume instantaneously
+      if (state.tts.activeAudio && state.tts.activeAudio.paused && state.tts.activeObjectUrl) {
+        state.tts.status = "PLAYING";
+        state.tts.activeAudio.play().catch(() => {
+          enqueueTtsPassage("", {
+            chunks: state.tts.chunks,
+            startIndex: state.tts.currentIndex,
+            voice: state.tts.voice,
+            messageId: state.tts.messageId,
+          });
+        });
+        updateTtsTransportUi();
+        return;
+      }
+      // Otherwise re-enter queue cleanly from exact saved sentence index
+      if (state.tts.chunks.length && state.tts.currentIndex < state.tts.chunks.length) {
+        enqueueTtsPassage("", {
+          chunks: state.tts.chunks,
+          startIndex: state.tts.currentIndex,
+          voice: $("#sel-tts-voice")?.value || state.tts.voice,
+          messageId: state.tts.messageId,
+        });
+      }
+    }
+  }
+
+  function skipTtsSentence() {
+    if (!state.tts.chunks.length) return;
+    const nextIdx = state.tts.currentIndex + 1;
+    if (nextIdx >= state.tts.chunks.length) {
+      stopTtsQueue(true);
+      return;
+    }
+    // If next chunk is already buffered in RAM, switch immediately without losing prefetched cache!
+    if (state.tts.audioBlobs.has(nextIdx) && state.tts.status === "PLAYING") {
+      state.tts.audioBlobs.delete(state.tts.currentIndex);
+      state.tts.currentIndex = nextIdx;
+      saveTtsQueueSnapshot();
+      if (state.tts.activeAudio) {
+        // Trigger onended path cleanly
+        const onEnded = state.tts.activeAudio.onended;
+        cleanupActiveAudioElement();
+        state.tts.currentIndex = nextIdx - 1; // Loop increments by 1 after playSingleBlob resolves
+        if (onEnded) onEnded();
+      }
+      return;
+    }
+    enqueueTtsPassage("", {
+      chunks: state.tts.chunks,
+      startIndex: nextIdx,
+      voice: $("#sel-tts-voice")?.value || state.tts.voice,
+      messageId: state.tts.messageId,
+    });
+  }
+
+  // --- Single-Key AltGr (e.code === "AltRight") & Pointer Hold Push-to-Talk ---
+  function updateMicUi() {
+    const btn = $("#btn-voice-input");
+    const lbl = $("#mic-btn-label");
+    if (!btn || !lbl) return;
+    btn.classList.toggle("recording", state.ptt.recording);
+    btn.classList.toggle("transcribing", state.ptt.transcribing);
+    if (state.ptt.recording) {
+      lbl.textContent = state.ptt.triggerSource === "toggle" ? "REC [Tap Stop]" : "REC [AltGr]";
+    } else if (state.ptt.transcribing) {
+      lbl.textContent = "Transcribing...";
+    } else {
+      lbl.textContent = "Mic [AltGr]";
+    }
+  }
+
+  function pickRecorderMimeType() {
+    if (typeof MediaRecorder === "undefined") return "";
+    const candidates = [
+      "audio/webm;codecs=opus",
+      "audio/webm",
+      "audio/ogg;codecs=opus",
+      "audio/mp4",
+    ];
+    for (const c of candidates) {
+      if (typeof MediaRecorder.isTypeSupported === "function" && MediaRecorder.isTypeSupported(c)) {
+        return c;
+      }
+    }
+    return "";
+  }
+
+  async function startPushToTalk(source = "AltGr") {
+    if (state.ptt.recording || state.ptt.starting || state.ptt.transcribing) return;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      toast("Microphone capture requires a secure context (http://127.0.0.1:8787 or HTTPS).");
+      return;
+    }
+
+    state.ptt.wantRecording = true;
+    state.ptt.starting = true;
+    state.ptt.triggerSource = source;
+
+    try {
+      let stream = state.ptt.mediaStream;
+      const streamAlive = stream && stream.getAudioTracks().some((t) => t.readyState === "live");
+      if (!streamAlive) {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        });
+        state.ptt.mediaStream = stream;
+      }
+
+      // If key/button was already released while getUserMedia prompt/init was resolving, abort cleanly
+      if (!state.ptt.wantRecording) {
+        state.ptt.starting = false;
+        updateMicUi();
+        return;
+      }
+
+      const mimeType = pickRecorderMimeType();
+      const rec = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+      state.ptt.chunks = [];
+      state.ptt.mimeType = rec.mimeType || mimeType || "audio/webm";
+      state.ptt.mediaRecorder = rec;
+      state.ptt.recording = true;
+      state.ptt.starting = false;
+      updateMicUi();
+
+      rec.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          state.ptt.chunks.push(ev.data);
+        }
+      };
+
+      rec.onstop = async () => {
+        state.ptt.recording = false;
+        state.ptt.wantRecording = false;
+        const chunks = state.ptt.chunks.slice();
+        state.ptt.chunks = [];
+        if (!chunks.length) {
+          updateMicUi();
+          return;
+        }
+        const blob = new Blob(chunks, { type: state.ptt.mimeType || "audio/webm" });
+        if (blob.size < 32) {
+          updateMicUi();
+          return;
+        }
+        await submitAudioForTranscription(blob);
+      };
+
+      rec.start(100);
+    } catch (err) {
+      state.ptt.starting = false;
+      state.ptt.recording = false;
+      state.ptt.wantRecording = false;
+      updateMicUi();
+      toast(`Microphone error: ${err.message}`);
+    }
+  }
+
+  function stopPushToTalk() {
+    state.ptt.wantRecording = false;
+    if (!state.ptt.recording || !state.ptt.mediaRecorder) return;
+    try {
+      if (state.ptt.mediaRecorder.state !== "inactive") {
+        state.ptt.mediaRecorder.stop();
+      }
+    } catch (_e) {
+      state.ptt.recording = false;
+      updateMicUi();
+    }
+  }
+
+  function insertTranscriptIntoComposer(transcript) {
+    const clean = String(transcript || "").trim();
+    const inp = $("#chat-input");
+    if (!inp || !clean) return;
+
+    const start = typeof inp.selectionStart === "number" ? inp.selectionStart : inp.value.length;
+    const end = typeof inp.selectionEnd === "number" ? inp.selectionEnd : inp.value.length;
+    const before = inp.value.slice(0, start);
+    const after = inp.value.slice(end);
+    const needLeadSpace = before.length > 0 && !/\s$/.test(before);
+    const needTrailSpace = after.length > 0 && !/^\s/.test(after);
+    const piece = `${needLeadSpace ? " " : ""}${clean}${needTrailSpace ? " " : ""}`;
+
+    inp.value = before + piece + after;
+    const newCursor = (before + piece).length;
+    inp.focus();
+    inp.setSelectionRange(newCursor, newCursor);
+
+    if ($("#chk-ptt-autosend")?.checked) {
+      $("#chat-composer")?.requestSubmit();
+    }
+  }
+
+  async function submitAudioForTranscription(blob) {
+    state.ptt.transcribing = true;
+    updateMicUi();
+    try {
+      const ext = (blob.type || "").includes("ogg")
+        ? "ogg"
+        : (blob.type || "").includes("mp4")
+        ? "m4a"
+        : (blob.type || "").includes("wav")
+        ? "wav"
+        : "webm";
+      const fd = new FormData();
+      fd.append("file", blob, `ptt_capture.${ext}`);
+
+      const resp = await fetch("/v1/audio/transcriptions", {
+        method: "POST",
+        body: fd,
+      });
+      if (!resp.ok) {
+        const errTxt = await resp.text();
+        throw new Error(`HTTP ${resp.status}: ${errTxt.slice(0, 160)}`);
+      }
+      const data = await resp.json();
+      const transcript = String(data.text || "").trim();
+      if (transcript) {
+        switchTab("chat");
+        insertTranscriptIntoComposer(transcript);
+        toast(`Transcribed (${(data.language || "auto").toUpperCase()}): "${transcript.slice(0, 64)}"`);
+      } else {
+        toast("No speech detected in audio clip.");
+        $("#chat-input")?.focus();
+      }
+    } catch (err) {
+      toast(`STT transcription failed: ${err.message}`);
+      $("#chat-input")?.focus();
+    } finally {
+      state.ptt.transcribing = false;
+      updateMicUi();
+    }
+  }
+
+  // --- Floating Text Selection Context Menu ("Read Selection" & "Read From Here -> End") ---
+  function hideSelectionPopover() {
+    const pop = $("#tts-selection-popover");
+    if (pop) pop.style.display = "none";
+    state.tts.selectionPayload = null;
+  }
+
+  function evaluateChatTextSelection() {
+    const pop = $("#tts-selection-popover");
+    if (!pop) return;
+
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+      hideSelectionPopover();
+      return;
+    }
+
+    const selectedText = sel.toString().trim();
+    if (selectedText.length < 2) {
+      hideSelectionPopover();
+      return;
+    }
+
+    const range = sel.getRangeAt(0);
+    const startEl = range.startContainer.nodeType === 1 ? range.startContainer : range.startContainer.parentElement;
+    const endEl = range.endContainer.nodeType === 1 ? range.endContainer : range.endContainer.parentElement;
+    const bodyEl = startEl?.closest("#chat-messages .msg-body");
+    if (!bodyEl || endEl?.closest("#chat-messages .msg-body") !== bodyEl) {
+      hideSelectionPopover();
+      return;
+    }
+
+    // Slice accurately from user's selection start to the end of the message body
+    const tailRange = document.createRange();
+    tailRange.selectNodeContents(bodyEl);
+    tailRange.setStart(range.startContainer, range.startOffset);
+    const fromHereText = tailRange.toString().trim() || selectedText;
+    const cardEl = bodyEl.closest(".msg-card");
+    const messageId = cardEl?.dataset.msgId || null;
+
+    state.tts.selectionPayload = { selectedText, fromHereText, messageId };
+
+    const rect = range.getBoundingClientRect();
+    pop.style.display = "inline-flex";
+    const popRect = pop.getBoundingClientRect();
+    const topCandidate = rect.top - (popRect.height || 34) - 8;
+    const topPos = topCandidate >= 8 ? topCandidate : Math.min(window.innerHeight - 44, rect.bottom + 8);
+    const leftPos = Math.max(8, Math.min(window.innerWidth - (popRect.width || 270) - 8, rect.left));
+    pop.style.top = `${Math.round(topPos)}px`;
+    pop.style.left = `${Math.round(leftPos)}px`;
+  }
+
+  function bindNeuralVoiceControls() {
+    // 1. Global Single-Key AltGr (e.code === "AltRight") Hold-to-Record / Release-to-Transcribe
+    window.addEventListener(
+      "keydown",
+      (e) => {
+        if (e.code === "AltRight") {
+          e.preventDefault();
+          e.stopPropagation();
+          if (e.repeat) return;
+          startPushToTalk("AltGr");
+        }
+      },
+      true
+    );
+
+    window.addEventListener(
+      "keyup",
+      (e) => {
+        if (e.code === "AltRight") {
+          e.preventDefault();
+          e.stopPropagation();
+          if ((state.ptt.recording || state.ptt.starting) && state.ptt.triggerSource === "AltGr") {
+            stopPushToTalk();
+          }
+        }
+      },
+      true
+    );
+
+    window.addEventListener("blur", () => {
+      if (state.ptt.recording && state.ptt.triggerSource === "AltGr") {
+        stopPushToTalk();
+      }
+    });
+
+    // 2. Mic Button Pointer Hold (with tap-toggle fallback on mobile/mouse)
+    const micBtn = $("#btn-voice-input");
+    micBtn?.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      if (state.ptt.recording && state.ptt.triggerSource === "toggle") {
+        stopPushToTalk();
+        return;
+      }
+      state.ptt.pointerDownAt = performance.now();
+      startPushToTalk("pointer");
+    });
+
+    window.addEventListener("pointerup", () => {
+      if (!state.ptt.recording || state.ptt.triggerSource !== "pointer") return;
+      const heldMs = performance.now() - state.ptt.pointerDownAt;
+      if (heldMs < 220) {
+        // Short click/tap enters toggle-record mode until clicked again
+        state.ptt.triggerSource = "toggle";
+        updateMicUi();
+      } else {
+        stopPushToTalk();
+      }
+    });
+
+    window.addEventListener("pointercancel", () => {
+      if (state.ptt.recording && state.ptt.triggerSource === "pointer") {
+        stopPushToTalk();
+      }
+    });
+
+    // 3. Voice Selector & Toggles Persistence
+    try {
+      const savedAutoTts = localStorage.getItem("garlic_auto_tts");
+      if (savedAutoTts !== null && $("#chk-auto-tts")) {
+        $("#chk-auto-tts").checked = savedAutoTts === "1";
+      }
+      const savedAutoSend = localStorage.getItem("garlic_ptt_autosend");
+      if (savedAutoSend !== null && $("#chk-ptt-autosend")) {
+        $("#chk-ptt-autosend").checked = savedAutoSend === "1";
+      }
+    } catch (_e) {
+      // Ignore
+    }
+
+    $("#chk-auto-tts")?.addEventListener("change", (e) => {
+      try {
+        localStorage.setItem("garlic_auto_tts", e.target.checked ? "1" : "0");
+      } catch (_err) {
+        // Ignore
+      }
+    });
+
+    $("#chk-ptt-autosend")?.addEventListener("change", (e) => {
+      const val = Boolean(e.target.checked);
+      try {
+        localStorage.setItem("garlic_ptt_autosend", val ? "1" : "0");
+      } catch (_err) {
+        // Ignore
+      }
+      persistUiPrefs({ ptt_auto_send: val });
+    });
+
+    $("#sel-tts-voice")?.addEventListener("change", (e) => {
+      const v = e.target.value;
+      state.tts.voice = v;
+      try {
+        localStorage.setItem(VOICE_STORAGE_KEY, v);
+      } catch (_err) {
+        // Ignore
+      }
+      persistUiPrefs({ tts_voice: v });
+      toast(`Active Neural Voice: ${e.target.selectedOptions?.[0]?.textContent || v}`);
+    });
+
+    // 4. TTS Transport Controls (Play Now, Pause/Resume, Skip Sentence, Stop)
+    $("#btn-tts-play-now")?.addEventListener("click", () => {
+      state.tts.forcePlayNow = true;
+      if (state.tts.wakeGate) {
+        const fn = state.tts.wakeGate;
+        state.tts.wakeGate = null;
+        fn();
+      }
+    });
+    $("#btn-tts-pause-resume")?.addEventListener("click", pauseOrResumeTtsQueue);
+    $("#btn-tts-skip")?.addEventListener("click", skipTtsSentence);
+    $("#btn-tts-stop")?.addEventListener("click", () => stopTtsQueue(true));
+
+    // 5. Floating Highlight Selection Context Toolbar ("Read Selection" / "Read From Here -> End")
+    $("#chat-messages")?.addEventListener("mouseup", () => setTimeout(evaluateChatTextSelection, 15));
+    $("#chat-messages")?.addEventListener("keyup", () => setTimeout(evaluateChatTextSelection, 15));
+    $("#chat-messages")?.addEventListener("touchend", () => setTimeout(evaluateChatTextSelection, 60));
+    $("#chat-messages")?.addEventListener("scroll", hideSelectionPopover);
+
+    document.addEventListener("mousedown", (e) => {
+      if (!e.target.closest("#tts-selection-popover")) {
+        const sel = window.getSelection();
+        if (!sel || sel.isCollapsed) hideSelectionPopover();
+      }
+    });
+
+    $("#btn-tts-read-selection")?.addEventListener("mousedown", (e) => {
+      // Prevent mousedown from collapsing text selection before click fires
+      e.preventDefault();
+    });
+    $("#btn-tts-read-from-here")?.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+    });
+
+    $("#btn-tts-read-selection")?.addEventListener("click", () => {
+      const payload = state.tts.selectionPayload;
+      if (!payload?.selectedText) return;
+      const { selectedText, messageId } = payload;
+      hideSelectionPopover();
+      enqueueTtsPassage(selectedText, { messageId, startIndex: 0 });
+    });
+
+    $("#btn-tts-read-from-here")?.addEventListener("click", () => {
+      const payload = state.tts.selectionPayload;
+      if (!payload?.fromHereText) return;
+      const { fromHereText, messageId } = payload;
+      hideSelectionPopover();
+      enqueueTtsPassage(fromHereText, { messageId, startIndex: 0 });
+    });
+
+    // Expose clean programmatic hook for E2E verification tests
+    window.__garlicVoice = {
+      splitIntoTtsChunks,
+      enqueueTtsPassage,
+      pauseOrResumeTtsQueue,
+      skipTtsSentence,
+      stopTtsQueue,
+      submitAudioForTranscription,
+      insertTranscriptIntoComposer,
+      evaluateChatTextSelection,
+      getState: () => ({
+        status: state.tts.status,
+        voice: state.tts.voice,
+        chunks: state.tts.chunks,
+        currentIndex: state.tts.currentIndex,
+        bufferedPct: state.tts.bufferedPct,
+        bufferedCount: state.tts.bufferedCount,
+        pttRecording: state.ptt.recording,
+        pttTranscribing: state.ptt.transcribing,
+      }),
+    };
   }
 
   // =========================================================================
@@ -1830,8 +2927,10 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
       renderTelemetryHud();
     }
 
+    await loadAvailableVoices();
     await refreshSessions();
     renderChatMessages();
+    restoreSavedTtsQueueSnapshot();
 
     // Lightweight fallback PS4 status poll every 12s (keeps status fresh even when Telemetry is OFF)
     setInterval(async () => {

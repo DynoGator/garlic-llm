@@ -117,6 +117,20 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
     agy = AgyBridge(cfg=cfg, telemetry=telemetry)
     tools = ToolDispatcher(cfg=cfg, telemetry=telemetry, memory=memory, browser=browser, agy=agy)
     lifecycle = LifecycleService(cfg=cfg, telemetry=telemetry, ps4=ps4, memory=memory)
+    voice_http: dict[str, httpx.AsyncClient | None] = {"client": None, "loop": None}
+
+    def _get_voice_client() -> httpx.AsyncClient:
+        cur_loop = asyncio.get_running_loop()
+        client = voice_http["client"]
+        if client is None or client.is_closed or voice_http["loop"] is not cur_loop:
+            timeout_s = float(cfg.data.get("voice", {}).get("request_timeout_sec", 240.0))
+            client = httpx.AsyncClient(
+                limits=httpx.Limits(max_connections=12, max_keepalive_connections=6, keepalive_expiry=30.0),
+                timeout=httpx.Timeout(timeout_s, connect=3.0),
+            )
+            voice_http["client"] = client
+            voice_http["loop"] = cur_loop
+        return client
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -139,6 +153,8 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
         finally:
             catalog.stop_background_watcher()
             await ps4.aclose()
+            if voice_http["client"] and not voice_http["client"].is_closed:
+                await voice_http["client"].aclose()
 
     app = FastAPI(
         title="Garlic LLM Control Plane",
@@ -602,6 +618,156 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
         return await lifecycle.control_service(action=action)
 
     # ------------------------------------------------------------------
+    # Local NucBox Neural Voice Backend Proxy (127.0.0.1:8788 — Parakeet STT + Kokoro/Chatterbox TTS)
+    # Zero PS4 Pro overhead; Afterglow remains untouched on :8000.
+    # ------------------------------------------------------------------
+    @app.get("/api/voice/health")
+    async def api_voice_health() -> dict[str, Any]:
+        target = f"{cfg.voice_root_url}/health"
+        try:
+            client = _get_voice_client()
+            resp = await client.get(target, timeout=httpx.Timeout(2.5, connect=1.2))
+            if resp.status_code == 200:
+                payload = resp.json() if resp.content else {}
+                return {"online": True, "url": cfg.voice_root_url, **payload}
+            return {"online": False, "url": cfg.voice_root_url, "error": f"HTTP {resp.status_code}"}
+        except Exception as exc:
+            return {"online": False, "url": cfg.voice_root_url, "error": str(exc)}
+
+    @app.get("/v1/audio/voices")
+    async def api_voice_list() -> Response:
+        target = f"{cfg.voice_root_url}/v1/audio/voices"
+        default_v = str(cfg.data.get("voice", {}).get("default_voice", "piper:auto_bilingual"))
+        try:
+            client = _get_voice_client()
+            resp = await client.get(target, timeout=httpx.Timeout(6.0, connect=1.5))
+            if resp.status_code == 200:
+                return Response(
+                    content=resp.content,
+                    status_code=200,
+                    media_type=resp.headers.get("content-type", "application/json"),
+                )
+            return Response(
+                content=json.dumps(
+                    {
+                        "online": False,
+                        "default_voice": default_v,
+                        "voices": [],
+                        "error": f"Voice backend returned HTTP {resp.status_code}",
+                    }
+                ),
+                status_code=200,
+                media_type="application/json",
+            )
+        except Exception as exc:
+            return Response(
+                content=json.dumps(
+                    {
+                        "online": False,
+                        "default_voice": default_v,
+                        "voices": [],
+                        "error": f"NucBox Neural Voice service unreachable at {cfg.voice_root_url} ({exc})",
+                    }
+                ),
+                status_code=200,
+                media_type="application/json",
+            )
+
+    @app.post("/v1/audio/transcriptions")
+    async def api_voice_transcriptions(request: Request) -> Response:
+        target = f"{cfg.voice_root_url}/v1/audio/transcriptions"
+        raw_body = await request.body()
+        if not raw_body:
+            raise HTTPException(status_code=400, detail="Empty audio upload payload")
+        ctype = request.headers.get("content-type", "application/octet-stream")
+        job = telemetry.start_job(
+            kind="voice_stt",
+            title=f"Neural STT (Parakeet INT8): {len(raw_body) // 1024} KB audio",
+            command=f"POST {target}",
+        )
+        try:
+            client = _get_voice_client()
+            resp = await client.post(
+                target,
+                content=raw_body,
+                headers={"Content-Type": ctype},
+            )
+            if resp.status_code == 200:
+                summary = "Transcribed audio"
+                try:
+                    txt_preview = str((resp.json() or {}).get("text") or "").strip()[:80]
+                    if txt_preview:
+                        summary = f"Transcript: {txt_preview!r}"
+                except Exception:
+                    pass
+                telemetry.finish_job(job.job_id, status="DONE", exit_code=0, summary_line=summary)
+            else:
+                telemetry.finish_job(job.job_id, status="FAILED", exit_code=resp.status_code, summary_line=resp.text[:140])
+            return Response(
+                content=resp.content,
+                status_code=resp.status_code,
+                media_type=resp.headers.get("content-type", "application/json"),
+            )
+        except Exception as exc:
+            telemetry.finish_job(job.job_id, status="FAILED", exit_code=-1, summary_line=str(exc))
+            raise HTTPException(
+                status_code=503,
+                detail=f"NucBox STT service unreachable at {cfg.voice_root_url} ({exc})",
+            ) from exc
+
+    @app.post("/v1/audio/speech")
+    async def api_voice_speech(request: Request) -> Response:
+        target = f"{cfg.voice_root_url}/v1/audio/speech"
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Expected JSON body for /v1/audio/speech") from exc
+        if not isinstance(body, dict) or not str(body.get("input") or "").strip():
+            raise HTTPException(status_code=400, detail="Non-empty 'input' field is required")
+
+        voice_id = str(body.get("voice") or cfg.data.get("voice", {}).get("default_voice", "default"))
+        snippet = str(body.get("input") or "").strip().replace("\n", " ")[:48]
+        job = telemetry.start_job(
+            kind="voice_tts",
+            title=f"Neural TTS ({voice_id}): {snippet}",
+            command=f"POST {target} voice={voice_id!r}",
+        )
+        try:
+            client = _get_voice_client()
+            resp = await client.post(target, json=body)
+            if resp.status_code == 200:
+                engine_hdr = resp.headers.get("x-voice-engine", voice_id)
+                telemetry.finish_job(
+                    job.job_id,
+                    status="DONE",
+                    exit_code=0,
+                    summary_line=f"Synthesized {len(resp.content) // 1024} KB WAV via {engine_hdr}",
+                )
+            else:
+                telemetry.finish_job(
+                    job.job_id,
+                    status="FAILED",
+                    exit_code=resp.status_code,
+                    summary_line=resp.text[:140],
+                )
+            fwd_headers: dict[str, str] = {}
+            for hk in ("x-voice-engine", "x-voice-id", "x-voice-language", "x-synthesis-ms"):
+                if hk in resp.headers:
+                    fwd_headers[hk] = resp.headers[hk]
+            return Response(
+                content=resp.content,
+                status_code=resp.status_code,
+                media_type=resp.headers.get("content-type", "audio/wav"),
+                headers=fwd_headers,
+            )
+        except Exception as exc:
+            telemetry.finish_job(job.job_id, status="FAILED", exit_code=-1, summary_line=str(exc))
+            raise HTTPException(
+                status_code=503,
+                detail=f"NucBox TTS service unreachable at {cfg.voice_root_url} ({exc})",
+            ) from exc
+
+    # ------------------------------------------------------------------
     # Model-Agnostic PS4 Chat Streaming + Tool Loop + Per-Turn Autosave
     # ------------------------------------------------------------------
     def _build_dynamic_system_prompt(
@@ -634,6 +800,10 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
             f"[Live Endpoints] Control plane http://127.0.0.1:{hub_port} "
             f"(health GET /api/health). It is the systemd user unit garlic-ps4-hub.service "
             f"(`systemctl --user`), not a system unit, and it does not serve /v1/models. "
+            f"Local neural voice backend {cfg.voice_root_url} (nucbox-voice.service: GET /health, "
+            f"GET /v1/audio/voices, POST /v1/audio/transcriptions, POST /v1/audio/speech). "
+            f"Afterglow PS4 exploit host http://0.0.0.0:{int(cfg.data['server'].get('afterglow_port', 8000))} "
+            f"(local-web-8000.service). "
             f"PS4 inference {cfg.ps4_root_url} "
             f"(GET /health, GET /v1/models, POST /v1/chat/completions). "
             f"Use only these endpoints. Do not probe other hosts or ports.\n"

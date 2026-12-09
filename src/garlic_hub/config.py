@@ -92,6 +92,9 @@ DEFAULT_UI_PREFS: dict[str, Any] = {
     "compact_density": False,
     "low_resource_mode": False,
     "telemetry_enabled": True,
+    "tts_voice": "piper:auto_bilingual",
+    "tts_buffer_pct": 75,
+    "ptt_auto_send": False,
 }
 
 
@@ -149,6 +152,12 @@ class ConfigManager:
             merged["paths"]["staging_dir"] = os.environ["GARLIC_STAGING_DIR"]
         if os.environ.get("GARLIC_HUB_PORT"):
             merged["server"]["port"] = int(os.environ["GARLIC_HUB_PORT"])
+        merged.setdefault("voice", {})
+        if os.environ.get("GARLIC_VOICE_HOST"):
+            merged["voice"]["host"] = os.environ["GARLIC_VOICE_HOST"]
+        if os.environ.get("GARLIC_VOICE_PORT"):
+            merged["voice"]["port"] = int(os.environ["GARLIC_VOICE_PORT"])
+            merged["server"]["voice_port"] = int(os.environ["GARLIC_VOICE_PORT"])
 
         self.data = merged
 
@@ -187,6 +196,21 @@ class ConfigManager:
     @property
     def ps4_v1_url(self) -> str:
         return f"{self.ps4_root_url}/v1"
+
+    @property
+    def voice_host(self) -> str:
+        return str(self.data.get("voice", {}).get("host", "127.0.0.1"))
+
+    @property
+    def voice_port(self) -> int:
+        return int(self.data.get("voice", {}).get("port", self.data["server"].get("voice_port", 8788)))
+
+    @property
+    def voice_root_url(self) -> str:
+        override = os.environ.get("GARLIC_VOICE_URL", "").strip()
+        if override:
+            return override.rstrip("/")
+        return f"http://{self.voice_host}:{self.voice_port}"
 
     @property
     def llm_home(self) -> Path:

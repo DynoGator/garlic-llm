@@ -39,7 +39,7 @@ fail() { echo -e "  ${C_RED}[FAIL]${C_RESET} $*" >&2; exit 1; }
 trap 'echo -e "\n  ${C_RED}[FAIL]${C_RESET} Installer aborted on line ${LINENO}. Run bash scripts/doctor.sh for diagnostics." >&2' ERR
 
 echo "======================================================================"
-echo " Garlic LLM Host Control Plane — Automated Installer (v1.1.3)"
+echo " Garlic LLM Host Control Plane — Automated Installer (v1.2.0)"
 echo " Repository : ${REPO_ROOT}"
 echo " Config Dir : ${CONFIG_DIR}"
 echo " Memory Dir : ${DEFAULT_LLM_HOME}"
@@ -222,6 +222,7 @@ fi
 
 # 3. Start systemd --user units (or background uvicorn fallback)
 HUB_PORT=\$("\${REPO_ROOT}/.venv/bin/python" -c "from garlic_hub.config import ConfigManager; print(ConfigManager().data['server']['port'])" 2>/dev/null || echo 8787)
+VOICE_PORT=\$("\${REPO_ROOT}/.venv/bin/python" -c "from garlic_hub.config import ConfigManager; print(ConfigManager().voice_port)" 2>/dev/null || echo 8788)
 PS4_HOST=\$("\${REPO_ROOT}/.venv/bin/python" -c "from garlic_hub.config import ConfigManager; print(ConfigManager().ps4_host)" 2>/dev/null || echo "192.168.8.50")
 PS4_PORT=\$("\${REPO_ROOT}/.venv/bin/python" -c "from garlic_hub.config import ConfigManager; print(ConfigManager().ps4_port)" 2>/dev/null || echo "8080")
 
@@ -229,6 +230,9 @@ if command -v systemctl >/dev/null 2>&1 && [[ -S "\${XDG_RUNTIME_DIR}/bus" ]]; t
   systemctl --user daemon-reload
   if systemctl --user list-unit-files local-web-8000.service >/dev/null 2>&1 && [[ -f "${HOME}/.config/systemd/user/local-web-8000.service" ]]; then
     systemctl --user start local-web-8000.service || true
+  fi
+  if systemctl --user list-unit-files nucbox-voice.service >/dev/null 2>&1 && [[ -f "${HOME}/.config/systemd/user/nucbox-voice.service" ]]; then
+    systemctl --user start nucbox-voice.service || true
   fi
   systemctl --user restart garlic-ps4-hub.service
 else
@@ -265,6 +269,7 @@ else:
 ' <<< "\${HEALTH_JSON}" 2>/dev/null || echo "PS4 target: \${PS4_HOST}:\${PS4_PORT}")
 
 SUMMARY_TEXT="• Control Plane UI: http://127.0.0.1:\${HUB_PORT}
+• Neural Voice Engine: http://127.0.0.1:\${VOICE_PORT}
 • \${PS4_SUMMARY}"
 
 echo "======================================================================"
@@ -322,22 +327,25 @@ log_msg "=== Stopping Garlic LLM Control Plane Stack ==="
 
 if command -v systemctl >/dev/null 2>&1 && [[ -S "\${XDG_RUNTIME_DIR}/bus" ]]; then
   systemctl --user stop garlic-ps4-hub.service 2>/dev/null || true
+  systemctl --user stop nucbox-voice.service 2>/dev/null || true
   systemctl --user stop local-web-8000.service 2>/dev/null || true
 fi
 
 pkill -f "uvicorn garlic_hub.app:app" 2>/dev/null || true
+pkill -f "uvicorn voice_server:app" 2>/dev/null || true
 pkill -f "garlic-llm-tools/nukbox-hub" 2>/dev/null || true
 pkill -f "uvicorn server:app.*8787" 2>/dev/null || true
 pkill -f "afterglow-web/serve.sh" 2>/dev/null || true
 
 for _ in \$(seq 1 16); do
-  if ! ss -tln 2>/dev/null | grep -qE ':(8000|8787)\b'; then
+  if ! ss -tln 2>/dev/null | grep -qE ':(8000|8787|8788)\b'; then
     break
   fi
   sleep 0.25
 done
 
 SUMMARY_TEXT="• Garlic Control Plane (:8787): STOPPED
+• NucBox Neural Voice (:8788): STOPPED
 • Afterglow Host (:8000): STOPPED"
 
 log_msg "[OK] Garlic LLM host services stopped cleanly."
@@ -374,6 +382,7 @@ After=network-online.target
 Type=simple
 WorkingDirectory=${REPO_ROOT}
 Environment=PYTHONUNBUFFERED=1
+Environment="PATH=${HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin"
 ExecStart=${VENV_DIR}/bin/uvicorn garlic_hub.app:app --host 0.0.0.0 --port 8787 --log-level info
 Restart=on-failure
 RestartSec=2

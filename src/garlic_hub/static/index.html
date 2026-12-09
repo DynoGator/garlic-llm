@@ -145,6 +145,9 @@
                 <span>Inspect Control Plane Logs</span>
               </button>
               <div class="dropdown-sep"></div>
+              <button type="button" class="dropdown-action" data-action="restart-voice" role="menuitem">
+                <span>Restart Neural Voice (:8788)</span>
+              </button>
               <button type="button" class="dropdown-action" data-action="restart-afterglow" role="menuitem">
                 <span>Restart Afterglow (:8000)</span>
               </button>
@@ -258,6 +261,27 @@
             </div>
           </div>
 
+          <!-- Crash-Proof 75%-Buffered Neural TTS Transport & Auto-Resume Bar (Top of Chat Pane, Never Covered by HUD) -->
+          <div id="tts-transport-bar" class="carbon-bar" style="display:none;" aria-live="polite">
+            <div class="tts-transport-left">
+              <span class="status-led" id="tts-status-led"></span>
+              <span id="tts-status-text">TTS IDLE</span>
+            </div>
+            <div class="tts-buffer-wrap" title="75% text pre-buffer ensures unbroken neural playback">
+              <div class="tts-buffer-track" id="tts-buffer-track">
+                <div class="tts-buffer-fill" id="tts-buffer-fill"></div>
+                <div class="tts-buffer-threshold" title="75% Pre-Playback Buffer Gate"></div>
+              </div>
+              <span class="muted-label" id="tts-chunk-badge">0/0</span>
+            </div>
+            <div class="tts-transport-actions">
+              <button type="button" class="crt-btn small primary" id="btn-tts-play-now" style="display:none;" title="Start speaking buffered audio immediately">Play Now</button>
+              <button type="button" class="crt-btn small" id="btn-tts-pause-resume" title="Pause or Resume at exact sentence index">Pause</button>
+              <button type="button" class="crt-btn small" id="btn-tts-skip" title="Skip to next sentence chunk">Skip &raquo;</button>
+              <button type="button" class="crt-btn small danger" id="btn-tts-stop" title="Stop TTS playback and clear queue">Stop</button>
+            </div>
+          </div>
+
           <div id="chat-messages"></div>
 
           <form id="chat-composer" autocomplete="off">
@@ -266,9 +290,17 @@
                 <label><input type="checkbox" id="chk-enable-tools" checked /> Agent Tools</label>
                 <label><input type="checkbox" id="chk-enable-thinking" checked /> Reasoning</label>
                 <label><input type="checkbox" id="chk-auto-tts" /> Read Aloud (TTS)</label>
-                <button type="button" class="crt-btn small" id="btn-voice-input" title="Browser Speech-to-Text Input">Mic</button>
+                <select id="sel-tts-voice" class="crt-select compact-select" aria-label="TTS Voice Selector" title="Select Neural Human Voice (Local NucBox :8788)">
+                  <option value="kokoro:af_heart">Heart (Fast Real-Time CPU)</option>
+                  <option value="default">Chatterbox Default (Neural Clone)</option>
+                </select>
+                <button type="button" class="crt-btn small" id="btn-voice-input" title="Hold AltGr (Right Alt) anywhere — or press &amp; hold this button — to dictate EN/ES via Parakeet INT8">
+                  <span class="mic-dot" id="mic-status-dot"></span>
+                  <span id="mic-btn-label">Mic [AltGr]</span>
+                </button>
+                <label title="Auto-transmit prompt immediately after speech transcription"><input type="checkbox" id="chk-ptt-autosend" /> Auto-Send</label>
               </div>
-              <span class="muted-label">Tip: <code>/agy &lt;task&gt;</code> delegates directly to Antigravity CLI | Click <code>Ref</code> on any session to cite it</span>
+              <span class="muted-label">Hold <code>AltGr</code> to talk (EN/ES) | Highlight message text to <code>Read Selection</code> | <code>/agy &lt;task&gt;</code></span>
             </div>
             <div class="composer-row">
               <textarea id="chat-input" class="crt-textarea" placeholder="Transmit instructions to active PS4 Pro model (Ctrl+Enter or Enter to send, Shift+Enter for newline)..."></textarea>
@@ -456,9 +488,11 @@
               <span class="muted-label" id="srv-uptime">uptime: --</span>
             </div>
             <div class="glass-panel panel-card">
-              <span class="muted-label">AFTERGLOW (:8000)</span>
-              <div class="stat-metric" id="srv-afterglow-state">--</div>
+              <span class="muted-label">NEURAL VOICE (:8788) &amp; AFTERGLOW (:8000)</span>
+              <div class="stat-metric" id="srv-voice-state">CHECKING...</div>
+              <span class="muted-label" id="srv-afterglow-state">Afterglow (:8000): --</span>
               <div class="inline-row">
+                <button type="button" class="crt-btn small primary" id="btn-srv-restart-voice">Restart Voice :8788</button>
                 <button type="button" class="crt-btn small" id="btn-srv-restart-afterglow">Restart :8000</button>
                 <button type="button" class="crt-btn small" id="btn-srv-restart-hub">Restart :8787</button>
               </div>
@@ -544,6 +578,7 @@
               <div class="inline-row">
                 <select id="srv-log-unit" class="crt-select">
                   <option value="garlic-ps4-hub.service">garlic-ps4-hub.service (:8787)</option>
+                  <option value="nucbox-voice.service">nucbox-voice.service (:8788)</option>
                   <option value="local-web-8000.service">local-web-8000.service (:8000)</option>
                 </select>
                 <button type="button" class="crt-btn small" id="btn-refresh-logs">Refresh Logs</button>
@@ -664,6 +699,12 @@
         </div>
         <div class="panel-card" id="modal-body"></div>
       </div>
+    </div>
+
+    <!-- Floating Selection TTS Context Menu ("Read Selection" / "Read From Here -> End") -->
+    <div id="tts-selection-popover" class="carbon-bar glass-panel" role="toolbar" aria-label="Read Selected Text" style="display:none;">
+      <button type="button" class="crt-btn small primary" id="btn-tts-read-selection">&#9654; Read Selection</button>
+      <button type="button" class="crt-btn small" id="btn-tts-read-from-here">&#9197; Read From Here &rarr; End</button>
     </div>
 
     <div id="toast-stack" aria-live="polite"></div>

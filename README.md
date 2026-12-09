@@ -27,7 +27,9 @@ flowchart LR
   end
 
   subgraph HOST["Host Control Plane (Debian 13 NucBox / Pi 5 / Termux)"]
-    UI["Carbon CRT Hacker PWA (:8787)<br/>6 Dropdown Menus &bull; 6 Workspace Tabs<br/>Floating /proc Telemetry HUD"]
+    UI["Carbon CRT Hacker PWA (:8787)<br/>6 Dropdown Menus &bull; 6 Workspace Tabs<br/>AltGr PTT &bull; 75% Buffered TTS &bull; Telemetry HUD"]
+    VOICE["NucBox Neural Voice (:8788)<br/>Parakeet TDT 0.6B v3 INT8 STT (EN/ES)<br/>Piper Real-Time ONNX + Kokoro + Chatterbox Clones"]
+    AFT["Afterglow PS4 Exploit Host (:8000)<br/>local-web-8000.service (Untouched)"]
     ADP["Model-Agnostic PS4 Adapter<br/>Live /v1/models Discovery &bull; Dynamic Context Budgets<br/>Native Tools + JSON Prompt Fallback &bull; &lt;think&gt;/&lt;thought&gt; Parser"]
     SES["Per-Turn Session Autosave<br/>YYYY-MON-DD-HH:MM_THREE_WORD_DESC<br/>(.json + .md + [Ref Session: ID])"]
     RAG["SQLite FTS5 Memory (rag.db)<br/>mem.py &bull; fetch_research.py (arXiv/HN)<br/>sync_github.py"]
@@ -36,6 +38,7 @@ flowchart LR
   end
 
   UI <-->|"SSE Chat + Live Telemetry"| ADP
+  UI <-->|"/v1/audio/* Proxy"| VOICE
   ADP <-->|"LAN HTTP Streaming"| GAPI
   ADP <--> SES
   SES -->|"Async FTS5 Index"| RAG
@@ -85,6 +88,27 @@ flowchart LR
 - **Subscription Web LLM Delegation (`delegate_llm`):** Escalates complex prompts to **Kimi**, **Google Gemini**, or **xAI Grok** using your own logged-in browser session stored outside git at `~/.config/garlic-hub/browser_profile/` (configure selectors in [`config/providers.json`](config/providers.json); sign in once via **Manage / Login Accounts**).
 - **Antigravity CLI Bridge (`delegate_agy` / `/agy <task>`):** Spawns headless `agy -p "<task>" --output-format stream-json --mode accept-edits|plan`, streaming live progress to the Telemetry HUD and returning a `<500`-word summary safe for local model context windows.
 
+### 6. Local NucBox Neural Voice Stack (`127.0.0.1:8788` — Zero PS4 Overhead)
+- **Dedicated Local Port Map (No Port `:8000` Collision):** Because `local-web-8000.service` (`0.0.0.0:8000`) serves the **Afterglow PS4 GoldHEN browser exploit** to the console, the NucBox Neural Voice Backend runs in its own isolated PEP 668 virtualenv (`~/nucbox-voice`, managed by `~/.config/systemd/user/nucbox-voice.service`) on **`127.0.0.1:8788`**, and is seamlessly reverse-proxied through `:8787` (`/v1/audio/voices`, `/v1/audio/transcriptions`, `/v1/audio/speech`, `/api/voice/health`):
+
+  | Service | Endpoint / Bind | `systemd --user` Unit | Purpose |
+  | :--- | :--- | :--- | :--- |
+  | **PS4 Pro Inference** | `192.168.8.50:8080` | *(PS4 Console App)* | Pure Vulkan GCN LLM inference (`/health`, `/v1/models`, `/v1/chat/completions`) |
+  | **PS4 GoldHEN FTP** | `192.168.8.50:2121` | *(PS4 GoldHEN)* | Non-destructive `/data/garlic/models/*` & `/data/pkg/*` deployment |
+  | **Afterglow Exploit Host** | `0.0.0.0:8000` | `local-web-8000.service` | Static PS4 browser GoldHEN exploit host (preserved untouched on `:8000`) |
+  | **Host Control Plane** | `0.0.0.0:8787` | `garlic-ps4-hub.service` | Carbon CRT Web UI, SSE router, SQLite FTS5 RAG, Playwright, AGY & Voice proxy |
+  | **NucBox Neural Voice** | `127.0.0.1:8788` | `nucbox-voice.service` | Warm bilingual STT (`Parakeet INT8`) + Multi-Engine CPU TTS (`Piper` + `Kokoro` + `Chatterbox`) |
+
+- **Bilingual English & Spanish Neural STT (`POST /v1/audio/transcriptions`):** Keeps **`nemo-parakeet-tdt-0.6b-v3`** (`quantization="int8"` via `onnx-asr`) warm in memory under a thread lock, converting browser WebM/Opus/WAV uploads via `ffmpeg` to 16 kHz mono PCM and transcribing English and Spanish automatically.
+- **Single-Key `AltGr` (`e.code === "AltRight"`) Push-to-Talk:** Hold `AltGr` (right next to the spacebar on keyboards such as the Rii X8) anywhere in the web app—or press & hold the **Mic [AltGr]** button—to capture audio, and release to transcribe straight into the prompt composer (with optional **Auto-Send**). Calls `e.preventDefault()` and ignores key-repeat events so focus never drops.
+- **Multi-Engine CPU Neural TTS (`GET /v1/audio/voices`, `POST /v1/audio/speech`):**
+  1. **Instant Real-Time CPU Voices (`piper-tts` & `kokoro-onnx` INT8):** Sub-second synthesis on 4-core Intel N100 CPUs with native English & Spanish voices and automatic language detection.
+  2. **Zero-Shot Voice Cloning (`ChatterboxMultilingualTTS` on CPU):** Scans `~/nucbox-voice/voices/*.wav` (pre-seeded with `nova_warm.wav`, `atlas_deep.wav`, `elena_bilingual.wav`, plus `"default"` and any user-dropped 5–10s `.wav` clip) and caches speaker `Conditionals` in memory by `(path, mtime)` to eliminate redundant encoder passes across sentences.
+- **75% Pre-Playback Buffer, Auto-Resume & Selection Reader:**
+  - Splits responses into clean 1–2 sentence chunks and **pre-buffers 75% of the text to be read** before audio output starts (while synthesizing the remaining 25% in the background) so speech is fluid, complete, and unbroken even on slower CPU voice-cloning models—with a **Play Now** button whenever you want immediate early start.
+  - Persists active message ID and exact sentence index in `localStorage` with **2x automatic chunk retry**, **Pause**, **Resume** (resumes at the exact sentence index), **Skip Sentence**, and **Stop** controls.
+  - Highlighting any text inside a chat message pops up a Carbon-CRT floating toolbar with **`▶ Read Selection`** and **`⏭ Read From Here → End`**.
+
 ---
 
 ## Quickstart (Debian 13 Trixie x86_64)
@@ -97,8 +121,11 @@ cd garlic-llm
 # 2. Run the idempotent PEP 668 installer (.venv, Playwright Chromium, systemd service, Desktop icons)
 bash scripts/install.sh
 
-# 3. (Optional) Customize PS4 IP/port, Control Plane port, memory path, or theme preset
-bash scripts/configure.sh --ps4-host 192.168.8.50 --ps4-port 8080
+# 2b. (Optional) Provision the local NucBox Neural Voice STT + TTS daemon (~/nucbox-voice on 127.0.0.1:8788)
+bash scripts/setup_nucbox_voice.sh
+
+# 3. (Optional) Customize PS4 IP/port, Control Plane port, Voice port (:8788), memory path, or theme preset
+bash scripts/configure.sh --ps4-host 192.168.8.50 --ps4-port 8080 --voice-port 8788
 
 # 4. Run full health diagnostics anytime
 bash scripts/doctor.sh
@@ -129,6 +156,8 @@ garlic-llm/
 │   └── modal_qwen35_9b.py      # Modal cloud Q4I/Q3I converter for Qwen3.5-9B fine-tunes/abliterations
 ├── scripts/
 │   ├── install.sh              # Idempotent installer (.venv, Chromium, systemd, Desktop icons)
+│   ├── setup_nucbox_voice.sh   # Automated ~/nucbox-voice installer (Parakeet INT8 + Piper/Kokoro/Chatterbox + systemd :8788)
+│   ├── voice/voice_server.py   # Reference FastAPI neural STT + tri-engine CPU TTS server deployed to ~/nucbox-voice/
 │   ├── configure.sh            # Interactive & CLI-flag configuration wizard
 │   ├── doctor.sh               # Comprehensive stack health & connectivity checker
 │   ├── sync_ps4_models.py      # Non-destructive PS4 Pro model roster & GoldHEN FTP (:2121) / USB sync CLI

@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import threading
 import time
 from collections.abc import Callable
 from datetime import datetime
@@ -112,6 +113,9 @@ class SessionManager:
         self.sessions_dir = sessions_dir
         self.sessions_dir.mkdir(parents=True, exist_ok=True)
         self.on_index_trigger = on_index_trigger
+        self._index_state_lock = threading.Lock()
+        self._index_running = False
+        self._index_pending = False
 
     def _validate_or_create_id(self, requested_id: str | None, fallback_subject: str) -> str:
         if requested_id and is_valid_thread_id(requested_id):
@@ -178,14 +182,35 @@ class SessionManager:
         self._trigger_async_index()
         return doc
 
+    def _run_coalesced_index(self) -> None:
+        if not self.on_index_trigger:
+            return
+        while True:
+            try:
+                self.on_index_trigger()
+            except Exception:
+                pass
+            with self._index_state_lock:
+                if self._index_pending:
+                    self._index_pending = False
+                    continue
+                self._index_running = False
+                return
+
     def _trigger_async_index(self) -> None:
         if not self.on_index_trigger:
             return
         try:
             loop = asyncio.get_running_loop()
-            loop.run_in_executor(None, self.on_index_trigger)
         except RuntimeError:
             self.on_index_trigger()
+            return
+        with self._index_state_lock:
+            if self._index_running:
+                self._index_pending = True
+                return
+            self._index_running = True
+        loop.run_in_executor(None, self._run_coalesced_index)
 
     def list_sessions(self, query: str = "") -> list[dict[str, Any]]:
         q = (query or "").strip().lower()

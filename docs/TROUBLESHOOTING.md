@@ -103,3 +103,19 @@ bash scripts/doctor.sh
 
 - **Killing a stuck shell command or subprocess:** Expand **AGENT TELEMETRY** (bottom-right HUD or `Alt+T`) and click the red **`KILL`** button next to any `RUNNING` job. The backend sends `SIGTERM` to the entire POSIX process group (`os.killpg`) and escalates to `SIGKILL` after 1.4 seconds if any child process survives.
 - **Zero-overhead mode:** Click **`Telemetry: ON`** in the top menu bar (toggling it to **`OFF`**) to disconnect all `/api/telemetry/stream` SSE clients and stop `/proc/<pid>` polling immediately. Click **`OFF`** anytime to re-enable live tracking.
+
+---
+
+## 8. Local Neural Voice Backend (`127.0.0.1:8788`, `nucbox-voice.service`)
+
+### Why Port `8788` Instead of `8000`?
+- Port `:8000` (`local-web-8000.service`) hosts the **Afterglow PS4 GoldHEN exploit static server** (`0.0.0.0:8000`). To avoid breaking PS4 jailbreak bookmarks or causing `EADDRINUSE` collisions, the NucBox Neural Voice Backend binds `127.0.0.1:8788` (configured in [`config/default.toml`](../config/default.toml) under `[voice]`), and `:8787` reverse-proxies `/v1/audio/*` and `/api/voice/health` to `127.0.0.1:8788`.
+
+### Checking Status, Logs & Custom Cloned Voices
+```bash
+systemctl --user status nucbox-voice.service
+curl -s http://127.0.0.1:8788/health | python3 -m json.tool
+curl -s http://127.0.0.1:8787/v1/audio/voices | python3 -m json.tool
+```
+- **Adding Custom Zero-Shot Voices:** Drop any clean 5–10 second mono/stereo `.wav` speech clip into `~/nucbox-voice/voices/<voice_name>.wav`. Reload or re-open the Voice dropdown in the Control Plane (`GET /v1/audio/voices` scans `~/nucbox-voice/voices/*.wav` dynamically—no daemon restart required).
+- **Browser Microphone Permissions (`AltGr` Push-to-Talk):** Browsers allow `navigator.mediaDevices.getUserMedia` automatically on `http://127.0.0.1:8787` and `http://localhost:8787`. If accessing `:8787` over a plain HTTP LAN IP from another device, either use HTTPS/tunnel or allow the origin under `chrome://flags/#unsafely-treat-insecure-origin-as-secure`.

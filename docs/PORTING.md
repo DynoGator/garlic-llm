@@ -70,7 +70,7 @@ GrapheneOS introduces hardened memory tagging (MTE), Vanadium browser sandboxing
 3. Tap **Vanadium Menu -> Add to Home screen** to install the Carbon CRT PWA icon.
 4. **GrapheneOS Vanadium Notes:**
    - **JavaScript JIT:** The Carbon CRT frontend uses lightweight vanilla DOM updates and runs smoothly even with Vanadium's default JITless hardening enabled. You do *not* need to enable JavaScript JIT unless desired.
-   - **Voice Input (`Mic` button):** Because GrapheneOS omits privileged Google Speech Recognition by default unless Sandboxed Google Play + Speech Services are installed and granted microphone access, the UI gracefully displays a non-crashing toast if `window.SpeechRecognition` is absent. All keyboard, touch, RAG, and agent workflows operate identically.
+   - **Voice Input & Neural TTS (`Mic [AltGr]` & `Read Aloud`):** Unlike `window.SpeechRecognition`, the v1.2.0+ Control Plane performs all Speech-to-Text (`nemo-parakeet-tdt-0.6b-v3` INT8) and Text-to-Speech (`Piper` / `Kokoro` / `ChatterboxMultilingualTTS`) locally on the NucBox (`127.0.0.1:8788` proxied via `:8787`), so GrapheneOS Vanadium requires **zero** Google Play Speech Services—only standard HTML5 audio playback (and mic permission on secure origins).
 
 ### Mode B: Self-Hosted on Pixel 9 Pro XL (Termux on GrapheneOS)
 1. Install **Termux** via Accrescent or F-Droid Obtainium and verify **Network** permission is granted to Termux in GrapheneOS App Info.

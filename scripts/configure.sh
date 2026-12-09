@@ -16,6 +16,7 @@ fi
 PS4_HOST=""
 PS4_PORT=""
 HUB_PORT=""
+VOICE_PORT=""
 LLM_HOME_ARG=""
 THEME_PRESET=""
 INTERACTIVE=1
@@ -28,6 +29,8 @@ while [[ $# -gt 0 ]]; do
       PS4_PORT="$2"; INTERACTIVE=0; shift 2 ;;
     --port)
       HUB_PORT="$2"; INTERACTIVE=0; shift 2 ;;
+    --voice-port)
+      VOICE_PORT="$2"; INTERACTIVE=0; shift 2 ;;
     --llm-home)
       LLM_HOME_ARG="$2"; INTERACTIVE=0; shift 2 ;;
     --theme)
@@ -41,6 +44,7 @@ Usage: bash scripts/configure.sh [OPTIONS]
   --ps4-host <IP>         Set PS4 Pro inference IP / hostname
   --ps4-port <PORT>       Set PS4 Pro inference port (default 8080)
   --port <PORT>           Set Control Plane web port (default 8787)
+  --voice-port <PORT>     Set NucBox Neural Voice STT/TTS port (default 8788)
   --llm-home <PATH>       Set persistent memory & sessions path (default ~/Desktop/memory)
   --theme <PRESET>        Set UI theme preset (carbon-crt-green | amber-phosphor | crimson-breach | ice-cyan-netrunner | high-contrast-stealth)
 EOF
@@ -67,11 +71,11 @@ if [[ "${INTERACTIVE}" -eq 1 ]]; then
   LLM_HOME_ARG="${LLM_HOME_ARG:-${CUR_MEM}}"
 fi
 
-"${VENV_PY}" - "${PS4_HOST}" "${PS4_PORT}" "${HUB_PORT}" "${LLM_HOME_ARG}" "${THEME_PRESET}" <<'PY'
+"${VENV_PY}" - "${PS4_HOST}" "${PS4_PORT}" "${HUB_PORT}" "${VOICE_PORT}" "${LLM_HOME_ARG}" "${THEME_PRESET}" <<'PY'
 import sys
 from garlic_hub.config import ConfigManager
 
-ps4_host, ps4_port, hub_port, llm_home, preset = sys.argv[1:6]
+ps4_host, ps4_port, hub_port, voice_port, llm_home, preset = sys.argv[1:7]
 cfg = ConfigManager()
 
 if ps4_host or ps4_port:
@@ -81,6 +85,9 @@ if ps4_host or ps4_port:
     )
 if hub_port:
     cfg.data["server"]["port"] = int(hub_port)
+if voice_port:
+    cfg.data.setdefault("voice", {})["port"] = int(voice_port)
+    cfg.data["server"]["voice_port"] = int(voice_port)
 if llm_home:
     cfg.data["paths"]["llm_home"] = llm_home
 cfg.save_config()
@@ -99,5 +106,6 @@ if preset:
 print(f"[OK] Saved config to {cfg.user_config_path}")
 print(f"     PS4 Endpoint : {cfg.ps4_root_url}")
 print(f"     Server Port  : {cfg.data['server']['port']}")
+print(f"     Voice Engine : {cfg.voice_root_url}")
 print(f"     Memory Home  : {cfg.llm_home}")
 PY

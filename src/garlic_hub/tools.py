@@ -4,6 +4,7 @@ Every tool routes through TelemetryManager and dynamic per-model context word ca
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -264,17 +265,19 @@ class ToolDispatcher:
 
         try:
             if name == "rag_search":
-                return self.memory.search_formatted(
-                    query=str(args.get("query", "")),
-                    word_cap=word_cap,
-                    limit=int(args.get("limit", 4)),
+                return await asyncio.to_thread(
+                    self.memory.search_formatted,
+                    str(args.get("query", "")),
+                    word_cap,
+                    int(args.get("limit", 4)),
                 )
 
             if name == "rag_add_note":
-                res = self.memory.add_note(
-                    text=str(args.get("text", "")),
-                    category=str(args.get("category", "technical_docs")),
-                    tags=str(args.get("tags", "")),
+                res = await asyncio.to_thread(
+                    self.memory.add_note,
+                    str(args.get("text", "")),
+                    str(args.get("category", "technical_docs")),
+                    str(args.get("tags", "")),
                 )
                 return f"Saved note to {res['file']} and indexed into rag.db ({res['ingest']})."
 
