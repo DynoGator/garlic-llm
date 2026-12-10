@@ -95,3 +95,15 @@ temperature = 0.6
 top_p = 0.95
 max_output = 3072
 supports_thinking_kwarg = true
+
+# isichan-ai Unlock PTQ1_0. Same 27B plan as the loaded uncensored Bonsai.
+# Higher measured correctness and fewer refusals than AtomicChat's bake.
+# Select it from the PS4 startup model list. The loaded model stays on disk.
+[profiles."Bonsai-2.5-27B-Unlock"]
+context_length = 32768
+tool_calling_mode = "auto"
+reasoning_tag = "auto"
+temperature = 0.6
+top_p = 0.95
+max_output = 3072
+supports_thinking_kwarg = true
