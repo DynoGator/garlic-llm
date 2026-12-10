@@ -84,6 +84,7 @@
     chatAbortController: null,
     telemetryEnabled: true,
     telemetrySource: null,
+    authPromptOpen: false,
     telemetryJobs: [],
     openLogJobs: new Set(),
     elapsedTimer: null,
@@ -143,6 +144,81 @@
       .replace(/"/g, "&quot;");
   }
 
+  // =========================================================================
+  // LAN AUTH TOKEN (client-side credential; hub value lives in config.toml)
+  // =========================================================================
+  const AUTH_TOKEN_KEY = "garlic_hub_token";
+
+  function hubToken() {
+    try {
+      return (localStorage.getItem(AUTH_TOKEN_KEY) || "").trim();
+    } catch (_e) {
+      return "";
+    }
+  }
+
+  function authHeaders(extra = {}) {
+    const t = hubToken();
+    return t ? { ...extra, "X-Garlic-Token": t } : extra;
+  }
+
+  function authedUrl(url) {
+    const t = hubToken();
+    return t ? `${url}${url.includes("?") ? "&" : "?"}token=${encodeURIComponent(t)}` : url;
+  }
+
+  function promptForHubToken() {
+    if (state.authPromptOpen) return Promise.resolve(false);
+    state.authPromptOpen = true;
+    openModal(
+      "LAN Auth Token Required",
+      `<p style="margin:0 0 10px 0;">This Garlic hub requires its shared LAN auth token
+       (set on the host with <code>bash scripts/configure.sh --auth-token &lt;TOKEN&gt;</code>).
+       Enter it below; it is stored only in this browser and sent as the
+       <code>X-Garlic-Token</code> header.</p>
+       <input type="password" id="modal-hub-token" class="crt-input" style="width:100%;" placeholder="LAN auth token" autocomplete="off" />
+       <div class="inline-row" style="margin-top:10px; justify-content:flex-end; gap:8px;">
+         <button type="button" class="crt-btn small" id="modal-hub-token-later">Later</button>
+         <button type="button" class="crt-btn small primary" id="modal-hub-token-save">Save &amp; Reload</button>
+       </div>`
+    );
+    return new Promise((resolve) => {
+      const finish = (saved) => {
+        state.authPromptOpen = false;
+        closeModal();
+        resolve(saved);
+        if (saved) {
+          toast("Token saved. Reloading...");
+          setTimeout(() => location.reload(), 600);
+        }
+      };
+      const save = () => {
+        const v = ($("#modal-hub-token")?.value || "").trim();
+        if (!v) {
+          toast("Enter the token, or press Later.");
+          return;
+        }
+        try {
+          localStorage.setItem(AUTH_TOKEN_KEY, v);
+        } catch (_e) {
+          toast("localStorage unavailable; token not persisted.");
+        }
+        syncHubTokenControls();
+        finish(true);
+      };
+      $("#modal-hub-token-save")?.addEventListener("click", save);
+      $("#modal-hub-token")?.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") save();
+      });
+      $("#modal-hub-token-later")?.addEventListener("click", () => finish(false));
+    });
+  }
+
+  function syncHubTokenControls() {
+    const inp = $("#inp-hub-token");
+    if (inp) inp.value = hubToken();
+  }
+
   function renderFormattedText(raw) {
     // Safe lightweight code-fence & inline-code formatter
     const escaped = escapeHtml(raw);
@@ -153,13 +229,17 @@
   }
 
   async function apiJson(url, opts = {}) {
-    const headers = { ...(opts.headers || {}) };
+    const headers = authHeaders({ ...(opts.headers || {}) });
     if (opts.body && typeof opts.body === "object" && !(opts.body instanceof FormData)) {
       headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(opts.body);
     }
     const resp = await fetch(url, { ...opts, headers });
     if (!resp.ok) {
+      if (resp.status === 401) {
+        await promptForHubToken();
+        throw new Error("HTTP 401: LAN auth token required.");
+      }
       const errTxt = await resp.text();
       throw new Error(`HTTP ${resp.status}: ${errTxt.slice(0, 220)}`);
     }
@@ -1027,7 +1107,7 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
     try {
       const resp = await fetch("/api/chat/stream", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: authHeaders({ "Content-Type": "application/json" }),
         signal: ac.signal,
         body: JSON.stringify({
           thread_id: state.activeThreadId,
@@ -1187,7 +1267,7 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
     disconnectTelemetryStream();
     if (!state.telemetryEnabled) return;
 
-    const es = new EventSource("/api/telemetry/stream");
+    const es = new EventSource(authedUrl("/api/telemetry/stream"));
     state.telemetrySource = es;
 
     es.onmessage = (ev) => {
@@ -1668,6 +1748,30 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
 
     $("#btn-stop-chat")?.addEventListener("click", () => {
       state.chatAbortController?.abort();
+    });
+
+    // Hub Security & LAN Access (client-side token storage)
+    syncHubTokenControls();
+    $("#btn-save-hub-token")?.addEventListener("click", () => {
+      const v = ($("#inp-hub-token")?.value || "").trim();
+      try {
+        if (v) localStorage.setItem(AUTH_TOKEN_KEY, v);
+        else localStorage.removeItem(AUTH_TOKEN_KEY);
+      } catch (_e) {
+        toast("localStorage unavailable; token not persisted.");
+      }
+      toast(v ? "Token saved for this browser. Reconnecting..." : "Token cleared.");
+      setTimeout(() => location.reload(), 400);
+    });
+    $("#btn-clear-hub-token")?.addEventListener("click", () => {
+      try {
+        localStorage.removeItem(AUTH_TOKEN_KEY);
+      } catch (_e) {
+        /* ignore */
+      }
+      syncHubTokenControls();
+      toast("Token cleared for this browser. Reloading...");
+      setTimeout(() => location.reload(), 400);
     });
 
     // Neural Voice Stack Controls (AltGr Push-to-Talk + 75% Buffered TTS Queue + Selection Reader)
@@ -2192,7 +2296,7 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
       try {
         const resp = await fetch("/v1/audio/speech", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: authHeaders({ "Content-Type": "application/json" }),
           signal,
           body: JSON.stringify({
             input: chunkText,
@@ -2650,6 +2754,7 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
 
       const resp = await fetch("/v1/audio/transcriptions", {
         method: "POST",
+        headers: authHeaders({}),
         body: fd,
       });
       if (!resp.ok) {

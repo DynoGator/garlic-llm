@@ -236,6 +236,66 @@ OPENAI_TOOLS_SCHEMA: list[dict[str, Any]] = [
 
 ALLOWED_TOOL_NAMES: set[str] = {t["function"]["name"] for t in OPENAI_TOOLS_SCHEMA}
 
+# ---------------------------------------------------------------------------
+# Model-tool safety guards.
+# The local model reads live web content through web_search/fetch_url, so a
+# prompt-injected page could otherwise trick it into destructive host actions.
+# These guards block irreversible filesystem/disk/power operations and the
+# hub's own processes; they do NOT restrict the human operator's own terminal.
+# ---------------------------------------------------------------------------
+_SHELL_DENY_RES: list[tuple[str, "re.Pattern[str]"]] = [
+    (
+        "recursive delete of a top-level or home directory",
+        re.compile(r"\brm\b[^|;]*?-[a-z]*[rf][a-z]*[^|;]*?(?:/\s*$|/\s|\*/|/\.\s*$|~\s*$|\$home)", re.IGNORECASE),
+    ),
+    ("recursive delete of an entire home directory", re.compile(r"\brm\s+-[a-z]*r[a-z]*f[^|;]*?\$?home", re.IGNORECASE)),
+    ("fork bomb", re.compile(r":\(\)\s*\{[^}]*\|\s*:?\s*&\s*\}\s*;?\s*:")),
+    (
+        "filesystem format/wipe on a block device",
+        re.compile(r"\b(?:mkfs(?:\.[a-z0-9]+)?|wipefs|blkdiscard)\b[^|;]*\s/dev/", re.IGNORECASE),
+    ),
+    (
+        "raw block-device write",
+        re.compile(r"\bdd\b[^|;]*\bof=/dev/(?!null\b|zero\b|stdout\b|stderr\b|random\b|urandom\b|full\b)", re.IGNORECASE),
+    ),
+    (
+        "host power/session control",
+        re.compile(r"^\s*(?:sudo\s+)?(?:shutdown|reboot|poweroff|halt)(?:\s|$)", re.IGNORECASE),
+    ),
+    (
+        "killing the Garlic hub/voice processes; use the Telemetry HUD or /api/system/service endpoints instead",
+        re.compile(r"\b(?:pkill|killall|kill)\b[^|;]*?(?:garlic_hub|garlic-hub|voice_server|uvicorn)", re.IGNORECASE),
+    ),
+    (
+        "stopping the hub/voice systemd units; use the Telemetry HUD or /api/system/service endpoints instead",
+        re.compile(r"\bsystemctl\b[^|;]*\b(?:stop|kill)\b[^|;]*(?:garlic-ps4-hub|nucbox-voice)", re.IGNORECASE),
+    ),
+]
+
+_SENSITIVE_PATH_RE = re.compile(
+    r"/\.(?:ssh|gnupg|aws|config/garlic-hub)(?:/|$)"
+    r"|gitauthtoken"
+    r"|/auth[^/]*\.json$"
+    r"|/id_rsa(?:\.pub)?$"
+    r"|\.pem$"
+    r"|/\.env(?:\.|$)"
+    r"|/\.netrc$",
+    re.IGNORECASE,
+)
+
+
+def shell_command_blocked_reason(command: str) -> str | None:
+    """Return the matched hazard description, or None when the command is allowed."""
+    for reason, pattern in _SHELL_DENY_RES:
+        if pattern.search(command or ""):
+            return reason
+    return None
+
+
+def path_is_sensitive(target: Path) -> bool:
+    """True for credential/key material paths the model's file tools must not touch."""
+    return bool(_SENSITIVE_PATH_RE.search(str(target)))
+
 
 def _unwrap_ddg_url(raw_href: str) -> str:
     """Decode DuckDuckGo HTML redirect wrappers (//duckduckgo.com/l/?uddg=...) into direct URLs."""
@@ -506,9 +566,18 @@ class ToolDispatcher:
             cmd = str(args.get("command", "")).strip()
             if not cmd:
                 return "(empty command)"
+            blocked_reason = shell_command_blocked_reason(cmd)
+            if blocked_reason:
+                return (
+                    f"[run_shell blocked by safety guard: {blocked_reason}. "
+                    "If you really need this, ask the human operator to run it in their own terminal.]"
+                )
             timeout_s = float(min(180, max(3, int(args.get("timeout_sec", 45)))))
             env = os.environ.copy()
             env["GARLIC_LLM_HOME"] = str(self.cfg.llm_home)
+            hub_token = str(self.cfg.data.get("server", {}).get("auth_token") or "").strip()
+            if hub_token:
+                env["GARLIC_HUB_TOKEN"] = hub_token
             rc, out, _ = await self.telemetry.run_tracked_subprocess(
                 kind="shell",
                 title=f"Shell: {cmd[:56]}",
@@ -521,6 +590,8 @@ class ToolDispatcher:
 
         if name == "read_file":
             target = expand_path(str(args.get("path", "")).strip())
+            if path_is_sensitive(target):
+                return f"[read_file blocked by safety guard: {target} looks like credentials/key material.]"
             if not target.is_file():
                 return f"File not found: {target}"
             start_ln = max(1, int(args.get("start_line", 1)))
@@ -533,6 +604,8 @@ class ToolDispatcher:
 
         if name == "write_file":
             target = expand_path(str(args.get("path", "")).strip())
+            if path_is_sensitive(target):
+                return f"[write_file blocked by safety guard: {target} looks like credentials/key material.]"
             target.parent.mkdir(parents=True, exist_ok=True)
             content = str(args.get("content", ""))
             raw_append = args.get("append", False)

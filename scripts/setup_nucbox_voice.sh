@@ -138,3 +138,31 @@ if command -v systemctl >/dev/null 2>&1 && [[ -S "${XDG_RUNTIME_DIR}/bus" ]]; th
   systemctl --user enable --now nucbox-voice.service
   echo "[OK] Enabled and started nucbox-voice.service on http://${VOICE_HOST}:${VOICE_PORT}"
 fi
+
+# Rotate the append: log files (voice + hub + afterglow); copytruncate because the
+# units hold the log fd open. Idempotent rewrite of /etc/logrotate.d/garlic-llm.
+if sudo -n true 2>/dev/null; then
+  if ! command -v logrotate >/dev/null 2>&1; then
+    sudo -n apt-get install -y logrotate >/dev/null 2>&1 || true
+  fi
+  if command -v logrotate >/dev/null 2>&1; then
+    sudo -n tee /etc/logrotate.d/garlic-llm >/dev/null <<EOF
+# Garlic LLM Control Plane & NucBox Voice — managed by scripts/setup_nucbox_voice.sh
+${HOME}/.config/garlic-hub/garlic-hub.log ${VOICE_VENV}/voice_server.log ${HOME}/garlic-llm-tools/afterglow.log {
+    su ${USER} ${USER}
+    daily
+    rotate 7
+    missingok
+    notifempty
+    compress
+    delaycompress
+    copytruncate
+}
+EOF
+    sudo -n logrotate -d /etc/logrotate.d/garlic-llm >/dev/null 2>&1 \
+      && echo "[OK] Log rotation installed at /etc/logrotate.d/garlic-llm" \
+      || echo "[WARN] Logrotate config failed validation; check /etc/logrotate.d/garlic-llm"
+  fi
+else
+  echo "[WARN] sudo unavailable: skipping logrotate setup (logs will keep growing)."
+fi

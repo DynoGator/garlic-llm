@@ -383,10 +383,11 @@ Type=simple
 WorkingDirectory=${REPO_ROOT}
 Environment=PYTHONUNBUFFERED=1
 Environment="PATH=${HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin"
-ExecStart=${VENV_DIR}/bin/uvicorn garlic_hub.app:app --host 0.0.0.0 --port 8787 --log-level info --timeout-graceful-shutdown 3
+ExecStart=${VENV_DIR}/bin/uvicorn garlic_hub.app:app --host 0.0.0.0 --port ${HUB_PORT} --log-level info --timeout-graceful-shutdown 3
 Restart=on-failure
 RestartSec=2
-TimeoutStopSec=10
+# SSE streams (chat + telemetry + voice proxy) need room for uvicorn's graceful window
+TimeoutStopSec=30
 KillMode=mixed
 StandardOutput=append:${CONFIG_DIR}/garlic-hub.log
 StandardError=append:${CONFIG_DIR}/garlic-hub.log
@@ -435,6 +436,44 @@ EOF
   chmod +x "${HOME}/Desktop/Garlic_PS4_Start.desktop" "${HOME}/Desktop/Garlic_PS4_Stop.desktop"
   ok "Updated ~/Desktop/Garlic_PS4_Start.desktop & ~/Desktop/Garlic_PS4_Stop.desktop"
 fi
+
+# ------------------------------------------------------------------------------
+# Log rotation for the systemd append: log files (hub + voice + afterglow).
+# copytruncate is required because the units hold the log fd open via append:.
+# ------------------------------------------------------------------------------
+install_logrotate_conf() {
+  local target="/etc/logrotate.d/garlic-llm"
+  local voice_log="${1:-${HOME}/nucbox-voice/voice_server.log}"
+  if ! sudo -n true 2>/dev/null; then
+    warn "sudo unavailable: skipping /etc/logrotate.d install (logs will keep growing until rotated)."
+    return 0
+  fi
+  if ! command -v logrotate >/dev/null 2>&1; then
+    if ! sudo -n apt-get install -y logrotate >/dev/null 2>&1; then
+      warn "Could not install the 'logrotate' package; skipping log rotation setup."
+      return 0
+    fi
+  fi
+  sudo -n tee "${target}" >/dev/null <<EOF
+# Garlic LLM Control Plane & NucBox Voice — managed by scripts/install.sh
+${CONFIG_DIR}/garlic-hub.log ${voice_log} ${HOME}/garlic-llm-tools/afterglow.log {
+    su ${USER} ${USER}
+    daily
+    rotate 7
+    missingok
+    notifempty
+    compress
+    delaycompress
+    copytruncate
+}
+EOF
+  if sudo -n logrotate -d "${target}" >/dev/null 2>&1; then
+    ok "Log rotation installed at ${target} (7 daily generations, compressed)"
+  else
+    warn "Logrotate config failed validation; check ${target}."
+  fi
+}
+install_logrotate_conf
 
 # ------------------------------------------------------------------------------
 # STEP 9/9: Start Service (unless --no-start) & Run Health Doctor

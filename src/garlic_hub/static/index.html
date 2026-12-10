@@ -663,6 +663,22 @@
             </div>
             <p class="muted-label" style="margin:0;">Select this sample line with your cursor to verify red text-only selection highlight (#FF1E2D, transparent background).</p>
           </div>
+
+          <div class="glass-panel panel-card">
+            <h3 class="panel-title">Hub Security &amp; LAN Access</h3>
+            <div class="inline-row">
+              <label class="muted-label" style="min-width:190px;">LAN Auth Token (this browser)</label>
+              <input type="password" id="inp-hub-token" class="crt-input" style="flex:1;" placeholder="Leave blank = open hub (default)" autocomplete="off" />
+              <button type="button" class="crt-btn primary" id="btn-save-hub-token">Save Token</button>
+              <button type="button" class="crt-btn danger" id="btn-clear-hub-token">Clear</button>
+            </div>
+            <p class="muted-label" style="margin:0;">
+              When the hub is secured with <code>bash scripts/configure.sh --auth-token &amp;lt;TOKEN&amp;gt;</code>,
+              enter the same token here so this browser can call the API. It is stored only in this browser's
+              localStorage and sent as the <code>X-Garlic-Token</code> header. Server-side enforcement restarts
+              are instant; the token value lives in <code>~/.config/garlic-hub/config.toml</code>.
+            </p>
+          </div>
         </div>
       </section>
     </main>

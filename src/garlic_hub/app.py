@@ -19,7 +19,7 @@ from urllib.parse import unquote
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from platform_adapters import detect_platform, get_accelerator
@@ -49,6 +49,16 @@ from .tools import ALLOWED_TOOL_NAMES, OPENAI_TOOLS_SCHEMA, ToolDispatcher
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 REF_SESSION_RE = re.compile(r"\[Ref Session:\s*([A-Za-z0-9_:\-]+)\]")
 log = logging.getLogger(__name__)
+
+
+class _StatusPollAccessFilter(logging.Filter):
+    """Silence the UI's 12s lightweight status poll so the access log stays actionable."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return '"GET /api/ps4/status' not in record.getMessage()
+
+
+logging.getLogger("uvicorn.access").addFilter(_StatusPollAccessFilter())
 
 # Two tool batches are enough to gather evidence. The next model call must answer.
 MAX_TOOL_ROUNDS = 2
@@ -216,6 +226,30 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
     app.state.tools = tools
     app.state.lifecycle = lifecycle
 
+    # ------------------------------------------------------------------
+    # Optional shared LAN auth token (empty = open hub). Protects every
+    # /api/* and /v1/audio/* route; static UI assets & /api/health stay open
+    # so the PWA shell and health probes (install.sh, doctor) still work.
+    # ------------------------------------------------------------------
+    def _configured_auth_token() -> str:
+        return str(cfg.data.get("server", {}).get("auth_token") or "").strip()
+
+    @app.middleware("http")
+    async def lan_token_guard(request: Request, call_next: Any) -> Response:
+        token = _configured_auth_token()
+        if not token:
+            return await call_next(request)
+        path = request.url.path
+        if path in ("/", "/manifest.json", "/api/health") or path.startswith("/static"):
+            return await call_next(request)
+        presented = (request.headers.get("x-garlic-token") or request.query_params.get("token") or "").strip()
+        if presented and presented == token:
+            return await call_next(request)
+        return JSONResponse(
+            status_code=401,
+            content={"detail": "LAN auth token required. Pass the X-Garlic-Token header or ?token= query param."},
+        )
+
     if STATIC_DIR.is_dir():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
@@ -301,6 +335,11 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
             for k in ("headless_for_tools", "cdp_url", "navigation_timeout_ms"):
                 if k in browser_patch:
                     cfg.data["browser"][k] = browser_patch[k]
+            cfg.save_config()
+
+        server_patch = body.get("server")
+        if isinstance(server_patch, dict) and "auth_token" in server_patch:
+            cfg.data.setdefault("server", {})["auth_token"] = str(server_patch["auth_token"]).strip()
             cfg.save_config()
 
         new_ps4 = await ps4.probe(force=True, emit_swap_job=True)
@@ -864,6 +903,13 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
             f"PS4 inference {cfg.ps4_root_url} "
             f"(GET /health, GET /v1/models, POST /v1/chat/completions). "
             f"Use only these endpoints. Do not probe other hosts or ports.\n"
+        )
+        if str(cfg.data.get("server", {}).get("auth_token") or "").strip():
+            header += (
+                "This hub enforces its LAN auth token. When calling hub endpoints from run_shell, "
+                "pass header `X-Garlic-Token: $GARLIC_HUB_TOKEN` (exported in the run_shell environment).\n"
+            )
+        header += (
             f"After at most one diagnostic tool batch, stop calling tools and write the findings. "
             f"A request to check or report is read-only: do not change files."
         )

@@ -19,6 +19,7 @@ HUB_PORT=""
 VOICE_PORT=""
 LLM_HOME_ARG=""
 THEME_PRESET=""
+AUTH_TOKEN=""
 INTERACTIVE=1
 
 while [[ $# -gt 0 ]]; do
@@ -35,6 +36,8 @@ while [[ $# -gt 0 ]]; do
       LLM_HOME_ARG="$2"; INTERACTIVE=0; shift 2 ;;
     --theme)
       THEME_PRESET="$2"; INTERACTIVE=0; shift 2 ;;
+    --auth-token)
+      AUTH_TOKEN="$2"; INTERACTIVE=0; shift 2 ;;
     --non-interactive)
       INTERACTIVE=0; shift ;;
     --help|-h)
@@ -47,6 +50,7 @@ Usage: bash scripts/configure.sh [OPTIONS]
   --voice-port <PORT>     Set NucBox Neural Voice STT/TTS port (default 8788)
   --llm-home <PATH>       Set persistent memory & sessions path (default ~/Desktop/memory)
   --theme <PRESET>        Set UI theme preset (carbon-crt-green | amber-phosphor | crimson-breach | ice-cyan-netrunner | high-contrast-stealth)
+  --auth-token <TOKEN>    Set the shared LAN auth token (empty string "" disables auth)
 EOF
       exit 0 ;;
     *)
@@ -69,13 +73,24 @@ if [[ "${INTERACTIVE}" -eq 1 ]]; then
   HUB_PORT="${HUB_PORT:-${CUR_HUB}}"
   read -r -p "Persistent Memory & Sessions Path [${CUR_MEM}]: " LLM_HOME_ARG
   LLM_HOME_ARG="${LLM_HOME_ARG:-${CUR_MEM}}"
+  read -r -p "LAN auth token (blank = keep current, 'none' = disable): " AUTH_TOKEN
+  if [[ "${AUTH_TOKEN}" == "none" ]]; then
+    AUTH_TOKEN="__DISABLE__"
+  fi
 fi
 
-"${VENV_PY}" - "${PS4_HOST}" "${PS4_PORT}" "${HUB_PORT}" "${VOICE_PORT}" "${LLM_HOME_ARG}" "${THEME_PRESET}" <<'PY'
+if [[ "${AUTH_TOKEN}" == "__DISABLE__" ]]; then
+  AUTH_TOKEN=""
+  DISABLE_AUTH=1
+else
+  DISABLE_AUTH=0
+fi
+
+"${VENV_PY}" - "${PS4_HOST}" "${PS4_PORT}" "${HUB_PORT}" "${VOICE_PORT}" "${LLM_HOME_ARG}" "${THEME_PRESET}" "${AUTH_TOKEN}" "${DISABLE_AUTH}" <<'PY'
 import sys
 from garlic_hub.config import ConfigManager
 
-ps4_host, ps4_port, hub_port, voice_port, llm_home, preset = sys.argv[1:7]
+ps4_host, ps4_port, hub_port, voice_port, llm_home, preset, auth_token, disable_auth = sys.argv[1:9]
 cfg = ConfigManager()
 
 if ps4_host or ps4_port:
@@ -90,6 +105,10 @@ if voice_port:
     cfg.data["server"]["voice_port"] = int(voice_port)
 if llm_home:
     cfg.data["paths"]["llm_home"] = llm_home
+if auth_token:
+    cfg.data.setdefault("server", {})["auth_token"] = auth_token.strip()
+elif disable_auth == "1":
+    cfg.data.setdefault("server", {})["auth_token"] = ""
 cfg.save_config()
 
 if preset:
@@ -108,4 +127,6 @@ print(f"     PS4 Endpoint : {cfg.ps4_root_url}")
 print(f"     Server Port  : {cfg.data['server']['port']}")
 print(f"     Voice Engine : {cfg.voice_root_url}")
 print(f"     Memory Home  : {cfg.llm_home}")
+_auth_state = "ENABLED" if str(cfg.data.get('server', {}).get('auth_token') or '').strip() else "disabled (open hub)"
+print(f"     LAN Auth     : {_auth_state}")
 PY

@@ -17,6 +17,10 @@ port = 8787
 afterglow_port = 8000
 voice_port = 8788
 log_level = "info"
+# Optional shared LAN auth token. Empty = open hub (single-operator LAN default).
+# When set, every /api/* and /v1/audio/* call needs header X-Garlic-Token: <token>
+# (or ?token=<token> for EventSource). Static UI assets and /api/health stay open.
+auth_token = ""
 
 [voice]
 # Local NucBox Neural Voice Backend (Parakeet TDT 0.6B v3 INT8 STT + Kokoro ONNX Fast CPU TTS + Chatterbox Multilingual TTS)

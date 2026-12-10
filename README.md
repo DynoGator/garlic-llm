@@ -109,6 +109,13 @@ flowchart LR
   - Persists active message ID and exact sentence index in `localStorage` with **2x automatic chunk retry**, **Pause**, **Resume** (resumes at the exact sentence index), **Skip Sentence**, and **Stop** controls.
   - Highlighting any text inside a chat message pops up a Carbon-CRT floating toolbar with **`▶ Read Selection`** and **`⏭ Read From Here → End`**.
 
+### 7. Hardened LAN Ops (v1.0.6)
+
+- **Optional Shared LAN Auth Token:** The hub stays open by default for single-operator LAN use, but `bash scripts/configure.sh --auth-token <TOKEN>` arms middleware that requires `X-Garlic-Token: <TOKEN>` (or `?token=<TOKEN>` for `EventSource`) on every `/api/*` and `/v1/audio/*` route. The PWA shell, static assets, and `/api/health` stay open so the UI boots and prompts; the Carbon CRT **Deep Settings → Hub Security & LAN Access** panel stores the token per-browser in `localStorage`, auto-prompts on any `401`, and reloads cleanly once saved. Token changes via `PUT /api/config` apply live and require the current token—only token holders can reconfigure. When armed, `run_shell` exports `GARLIC_HUB_TOKEN` and the system prompt teaches the PS4 model to use it.
+- **Prompt-Injection Safety Guards on Model Tools:** `run_shell` refuses irreversible hazards (recursive top-level/home deletes, fork bombs, `mkfs`/`wipefs`/`dd` on block devices, shutdown/reboot, killing the hub/voice processes, stopping their systemd units) with a clear reason; `read_file`/`write_file` refuse credential material (`~/.ssh`, `~/.gnupg`, `~/.aws`, the browser profile, token/auth files, `.env`, `.pem`, `.netrc`). The human operator's own terminal is unaffected.
+- **Log Rotation:** `install.sh` / `setup_nucbox_voice.sh` install `/etc/logrotate.d/garlic-llm` (7 daily compressed generations, `copytruncate`) for `garlic-hub.log`, `voice_server.log`, and `afterglow.log`, so the systemd `append:` logs no longer grow without bound.
+- **Clean Shutdown & Quiet Logs:** The hub unit's `TimeoutStopSec` is raised to 30s so SSE-heavy stops no longer fail with `Failed with result 'timeout'`, the unit now honors a custom `--port`, and the UI's 12s `/api/ps4/status` poll is silenced from the access log to keep it actionable.
+
 ---
 
 ## Quickstart (Debian 13 Trixie x86_64)
@@ -124,8 +131,10 @@ bash scripts/install.sh
 # 2b. (Optional) Provision the local NucBox Neural Voice STT + TTS daemon (~/nucbox-voice on 127.0.0.1:8788)
 bash scripts/setup_nucbox_voice.sh
 
-# 3. (Optional) Customize PS4 IP/port, Control Plane port, Voice port (:8788), memory path, or theme preset
+# 3. (Optional) Customize PS4 IP/port, Control Plane port, Voice port (:8788), memory path, theme preset, or LAN auth token
 bash scripts/configure.sh --ps4-host 192.168.8.50 --ps4-port 8080 --voice-port 8788
+#    (Optional) Require the shared LAN token on every API/audio route:
+#    bash scripts/configure.sh --auth-token "your-strong-token"   # then enter it once in Deep Settings on each browser
 
 # 4. Run full health diagnostics anytime
 bash scripts/doctor.sh
