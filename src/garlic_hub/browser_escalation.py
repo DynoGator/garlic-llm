@@ -11,10 +11,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import os
 import re
 import shutil
+import signal
 import subprocess
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -28,6 +31,56 @@ from platform_adapters import detect_platform
 from .budget import cap_tool_output
 from .config import ConfigManager
 from .telemetry import TelemetryManager
+
+
+def resolve_grok_cli_bin(spec: dict[str, Any] | None = None) -> Path | None:
+    """Official Grok Build binary. Skips the unrelated npm `grok-cli` shim on PATH."""
+    spec = spec or {}
+    candidates: list[Path] = []
+    raw = str(spec.get("cli_path") or "").strip()
+    if raw:
+        candidates.append(Path(os.path.expanduser(raw)))
+    candidates.append(Path.home() / ".grok" / "bin" / "grok")
+    for cand in candidates:
+        if not cand.is_file() or not os.access(cand, os.X_OK):
+            continue
+        try:
+            if cand.is_symlink() and "node_modules/grok-cli" in os.readlink(cand):
+                continue
+        except OSError:
+            pass
+        return cand
+    return None
+
+
+def grok_cli_auth_file(spec: dict[str, Any] | None = None) -> Path:
+    spec = spec or {}
+    raw = str(spec.get("auth_file") or "~/.grok/auth.json")
+    return Path(os.path.expanduser(raw))
+
+
+def grok_cli_session_ready(auth_path: Path) -> bool:
+    """True when the Grok CLI auth file has a session key. The key itself is never returned."""
+    if not auth_path.is_file():
+        return False
+    try:
+        data = json.loads(auth_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    for rec in data.values():
+        if isinstance(rec, dict) and str(rec.get("key") or "").strip():
+            return True
+    return False
+
+
+def _redact_secret_text(text: str) -> str:
+    text = re.sub(r"eyJ[A-Za-z0-9_\-]{10,}", "[redacted-jwt]", text)
+    text = re.sub(r"(?i)\b(bearer\s+)[A-Za-z0-9._\-]{12,}", r"\1[redacted]", text)
+    text = re.sub(r"(?i)(api[_-]?key|token|refresh_token)\s*[:=]\s*\S+", r"\1=[redacted]", text)
+    return text
+
 
 CHALLENGE_MARKERS = (
     "verify you are human",
@@ -480,6 +533,118 @@ class BrowserEscalationService:
 
         return {"ok": False, "error": "No non-challenged Playwright search results found", "results": []}
 
+    async def _delegate_grok_cli(
+        self,
+        p_key: str,
+        spec: dict[str, Any],
+        prompt: str,
+        word_cap: int,
+        job: Any,
+        cli_bin: Path,
+    ) -> dict[str, Any]:
+        """
+        Call the official Grok CLI (`~/.grok/bin/grok`) in single-turn mode.
+        The CLI refreshes its own session in ~/.grok/auth.json, so this survives hub restarts
+        without scraping grok.com.
+        """
+        label = spec.get("label", "xAI Grok")
+        auth_path = grok_cli_auth_file(spec)
+        if not grok_cli_session_ready(auth_path):
+            msg = (
+                f"{label} CLI is installed at {cli_bin} but has no saved session. "
+                f"Run once: {cli_bin} login "
+                "That writes ~/.grok/auth.json and refreshes it automatically. "
+                "No XAI_API_KEY is configured on this machine."
+            )
+            self.telemetry.finish_job(job.job_id, status="FAILED", exit_code=3, summary_line=msg)
+            return {"ok": False, "provider": p_key, "needs_login": True, "error": msg, "job_id": job.job_id}
+
+        work = Path(tempfile.mkdtemp(prefix="garlic-grok-"))
+        prompt_path = work / "prompt.txt"
+        prompt_path.write_text(prompt.strip(), encoding="utf-8")
+        argv = [
+            str(cli_bin),
+            "--prompt-file",
+            str(prompt_path),
+            "--verbatim",
+            "--no-memory",
+            "--disable-web-search",
+            "--no-subagents",
+            "--max-turns",
+            "2",
+            "--output-format",
+            "plain",
+            "--permission-mode",
+            "dontAsk",
+            "--no-alt-screen",
+            "--cwd",
+            str(work),
+        ]
+        model = str(spec.get("model") or "").strip()
+        if model:
+            argv[1:1] = ["--model", model]
+        env = os.environ.copy()
+        env.pop("GROK_AGENT", None)
+        env.pop("GROK_SESSION_ID", None)
+        self.telemetry.append_log(job.job_id, f"[CLI] {cli_bin.name} single-turn via saved session")
+        proc: asyncio.subprocess.Process | None = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *argv,
+                cwd=str(work),
+                env=env,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,
+            )
+            try:
+                stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=90.0)
+            except TimeoutError:
+                if proc.pid:
+                    try:
+                        os.killpg(proc.pid, signal.SIGTERM)
+                    except OSError:
+                        proc.kill()
+                msg = f"{label} CLI timed out after 90s."
+                self.telemetry.finish_job(job.job_id, status="FAILED", exit_code=124, summary_line=msg)
+                return {"ok": False, "provider": p_key, "error": msg, "job_id": job.job_id}
+        except Exception as exc:
+            msg = _redact_secret_text(str(exc))
+            self.telemetry.finish_job(job.job_id, status="FAILED", exit_code=-1, summary_line=msg)
+            return {"ok": False, "provider": p_key, "error": msg, "job_id": job.job_id}
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+        text = (stdout_b or b"").decode("utf-8", errors="replace").strip()
+        err = _redact_secret_text((stderr_b or b"").decode("utf-8", errors="replace")).strip()
+        if proc.returncode != 0 or not text:
+            detail = err or f"exit {proc.returncode} with no response text"
+            msg = f"No response text captured from {label} CLI. {detail}"
+            self.telemetry.finish_job(job.job_id, status="FAILED", exit_code=proc.returncode or 4, summary_line=msg[:300])
+            return {"ok": False, "provider": p_key, "error": msg, "job_id": job.job_id}
+
+        summary = cap_tool_output(
+            text,
+            word_cap=word_cap,
+            overflow_dir=self.cfg.llm_home / "tmp",
+            prefix=f"llm_{p_key}",
+        )
+        self.telemetry.finish_job(
+            job.job_id,
+            status="DONE",
+            exit_code=0,
+            summary_line=f"Captured {len(text.split())} words from {label} CLI.",
+        )
+        return {
+            "ok": True,
+            "provider": p_key,
+            "label": label,
+            "summary": summary,
+            "job_id": job.job_id,
+            "transport": "grok-cli",
+        }
+
     async def delegate_llm(
         self,
         provider: str,
@@ -487,9 +652,9 @@ class BrowserEscalationService:
         word_cap: int = 450,
     ) -> dict[str, Any]:
         """
-        Escalate a hard reasoning/synthesis prompt to a user-authenticated web LLM account
-        (Kimi, Gemini, or Grok) using selectors from config/providers.json.
-        Zero paid API keys required.
+        Escalate a hard reasoning/synthesis prompt to Kimi, Gemini, or Grok.
+        Grok uses the official CLI session when ~/.grok/bin/grok is installed.
+        Kimi and Gemini keep the Playwright subscription path from config/providers.json.
         """
         p_key = (provider or "").lower().strip()
         providers = self.cfg.load_providers()
@@ -499,32 +664,42 @@ class BrowserEscalationService:
                 "error": f"Unknown provider '{provider}'. Supported providers: {', '.join(providers.keys())}.",
             }
 
-        caps = detect_platform()
-        if not (caps.has_playwright_pkg and caps.has_chromium_binary):
-            return {
-                "ok": False,
-                "error": "Playwright Chromium is unavailable on this host; cannot run browser LLM delegation.",
-            }
-
-        if self._login_window_running():
-            return {
-                "ok": False,
-                "error": (
-                    "The 'Manage / Login Accounts' Chromium window is still open. "
-                    "Close it after signing in so headless delegation can use your saved session."
-                ),
-            }
-
         spec = providers[p_key]
         label = spec.get("label", p_key.upper())
-        url = spec["url"]
-
+        url = spec.get("url", "")
+        transport = str(spec.get("transport") or "").strip().lower()
         job = self.telemetry.start_job(
             kind="delegate_llm",
             title=f"Escalate -> {label}: {prompt.strip()[:44]}",
-            command=f"delegate_llm({p_key}) -> {url}",
-            metadata={"provider": p_key, "url": url},
+            command=f"delegate_llm({p_key}) -> {transport or url}",
+            metadata={"provider": p_key, "url": url, "transport": transport},
         )
+        if p_key == "grok" and transport in {"", "grok-cli", "cli"}:
+            cli_bin = resolve_grok_cli_bin(spec)
+            if cli_bin is not None:
+                return await self._delegate_grok_cli(p_key, spec, prompt, word_cap, job, cli_bin)
+            if transport in {"grok-cli", "cli"}:
+                msg = (
+                    "Grok is configured for the official CLI (transport=grok-cli) but "
+                    "~/.grok/bin/grok is not executable. Install Grok CLI or set cli_path "
+                    "in config/providers.json. The npm shim /usr/local/bin/grok is not used."
+                )
+                self.telemetry.finish_job(job.job_id, status="FAILED", exit_code=127, summary_line=msg)
+                return {"ok": False, "provider": p_key, "error": msg, "job_id": job.job_id}
+
+        caps = detect_platform()
+        if not (caps.has_playwright_pkg and caps.has_chromium_binary):
+            msg = "Playwright Chromium is unavailable on this host; cannot run browser LLM delegation."
+            self.telemetry.finish_job(job.job_id, status="FAILED", exit_code=127, summary_line=msg)
+            return {"ok": False, "provider": p_key, "error": msg, "job_id": job.job_id}
+
+        if self._login_window_running():
+            msg = (
+                "The 'Manage / Login Accounts' Chromium window is still open. "
+                "Close it after signing in so headless delegation can use your saved session."
+            )
+            self.telemetry.finish_job(job.job_id, status="FAILED", exit_code=1, summary_line=msg)
+            return {"ok": False, "provider": p_key, "error": msg, "job_id": job.job_id}
 
         nav_timeout = int(self.cfg.data["browser"].get("navigation_timeout_ms", 30000))
         cdp_url = str(self.cfg.data["browser"].get("cdp_url", "")).strip()

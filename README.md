@@ -85,7 +85,7 @@ flowchart LR
 
 ### 5. Zero-API-Key Frontier Web LLM & Antigravity (`agy`) Escalation
 - **Playwright Webpage Interaction (`web_interact`):** Clean DOM text/heading extraction, selector click/fill, and PNG screenshot previews.
-- **Subscription Web LLM Delegation (`delegate_llm`):** Escalates complex prompts to **Kimi**, **Google Gemini**, or **xAI Grok** using your own logged-in browser session stored outside git at `~/.config/garlic-hub/browser_profile/` (configure selectors in [`config/providers.json`](config/providers.json); sign in once via **Manage / Login Accounts**).
+- **Subscription Web LLM Delegation (`delegate_llm`):** Escalates complex prompts to **Kimi** or **Google Gemini** using your logged-in browser session stored outside git at `~/.config/garlic-hub/browser_profile/` (selectors in [`config/providers.json`](config/providers.json); sign in once via **Manage / Login Accounts**). **Grok** uses the official CLI at `~/.grok/bin/grok` and the session in `~/.grok/auth.json` (`grok login` once). The npm shim `/usr/local/bin/grok` is not the Grok CLI.
 - **Antigravity CLI Bridge (`delegate_agy` / `/agy <task>`):** Spawns headless `agy -p "<task>" --output-format stream-json --mode accept-edits|plan`, streaming live progress to the Telemetry HUD and returning a `<500`-word summary safe for local model context windows.
 
 ### 6. Local NucBox Neural Voice Stack (`127.0.0.1:8788` — Zero PS4 Overhead)

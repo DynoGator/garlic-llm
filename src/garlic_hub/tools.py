@@ -206,7 +206,7 @@ OPENAI_TOOLS_SCHEMA: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "delegate_llm",
-            "description": "Escalate a complex reasoning, research, or synthesis prompt to a frontier web LLM subscription account (kimi, gemini, or grok) without paid API keys.",
+            "description": "Escalate a complex reasoning, research, or synthesis prompt to Kimi or Gemini (saved browser session) or to Grok (local Grok CLI session at ~/.grok, no separate API key).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -269,6 +269,107 @@ def _unwrap_bing_url(raw_href: str) -> str:
     except Exception:
         pass
     return raw_href
+
+
+_SEARCH_STOPWORDS = frozenset(
+    "a an the of for and or to in on with from by at as is are was were be this that it its "
+    "into over under about how what when where why which who your you we they their our not "
+    "using use used via per".split()
+)
+_SEARCH_GENERIC = frozenset(
+    "classification search programming tutorial model models system data image images audio "
+    "video network learning detection analysis project projects guide introduction overview "
+    "method methods based using used paper papers review application applications".split()
+)
+_PORTAL_HOSTS = frozenset(
+    {
+        "youtube.com",
+        "music.youtube.com",
+        "facebook.com",
+        "m.facebook.com",
+        "l.facebook.com",
+        "amazon.com",
+        "yahoo.com",
+        "login.yahoo.com",
+        "mail.yahoo.com",
+        "msn.com",
+        "att.net",
+        "currently.att.yahoo.com",
+        "gmail.com",
+        "accounts.google.com",
+    }
+)
+
+
+def _query_tokens(query: str) -> list[str]:
+    """Significant query tokens, keeping product codes such as hailo-8 intact."""
+    raw = re.findall(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*", (query or "").lower())
+    out: list[str] = []
+    for tok in raw:
+        if len(tok) >= 3 and tok not in _SEARCH_STOPWORDS and tok not in out:
+            out.append(tok)
+    return out
+
+
+def _token_matches(blob: str, token: str) -> bool:
+    """Match a token, treating hailo-8 as the same string as 'Hailo - 8' or hailo8."""
+    if token in blob:
+        return True
+    compact_tok = re.sub(r"[^a-z0-9]+", "", token)
+    if len(compact_tok) < 4:
+        return False
+    return compact_tok in re.sub(r"[^a-z0-9]+", "", blob)
+
+
+def _anchor_query(query: str) -> str:
+    """Shorter retry query when a backend ignores the full string and returns a portal feed."""
+    tokens = _query_tokens(query)
+    coded = [tok for tok in tokens if "-" in tok or any(ch.isdigit() for ch in tok)]
+    if coded:
+        return max(coded, key=len)
+    specific = [tok for tok in tokens if tok not in _SEARCH_GENERIC]
+    if not specific:
+        return ""
+    anchor = max(specific, key=len)
+    if anchor.casefold() == query.strip().casefold():
+        return ""
+    return anchor
+
+
+def _is_portal_url(url: str) -> bool:
+    """True for homepage and login URLs that search engines substitute when they ignore the query."""
+    try:
+        parsed = urlparse(url)
+    except Exception:
+        return False
+    host = (parsed.netloc or "").lower().split(":")[0]
+    if host.startswith("www."):
+        host = host[4:]
+    if host not in _PORTAL_HOSTS and not host.endswith(".yahoo.com") and not host.endswith(".facebook.com"):
+        return False
+    stripped = (parsed.path or "/").lower().strip("/")
+    if stripped in {"", "login", "login.php", "signin", "sign-in"}:
+        return True
+    return "login" in stripped or stripped.startswith("email")
+
+
+def _filter_search_hits(query: str, hits: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Drop portal homepages and hits that share no significant token with the query."""
+    tokens = _query_tokens(query)
+    kept: list[dict[str, str]] = []
+    for hit in hits:
+        url = hit.get("url", "")
+        if _is_portal_url(url):
+            continue
+        if not tokens:
+            kept.append(hit)
+            continue
+        blob = " ".join((hit.get("title", ""), url, hit.get("snippet", ""))).lower()
+        coded = [tok for tok in tokens if "-" in tok or any(ch.isdigit() for ch in tok)]
+        needed = coded or tokens
+        if any(_token_matches(blob, tok) for tok in needed):
+            kept.append(hit)
+    return kept
 
 
 def compact_github_api_json(url: str, content_type: str, raw_text: str) -> str | None:
@@ -516,12 +617,16 @@ class ToolDispatcher:
     async def _web_search(self, query: str, limit: int = 5) -> str:
         """
         Zero-API-key cascading multi-backend search router:
-          - Tier 1 (Fast HTTP, ~6s per backend):
-              1. tier1:bing_rss (lightweight XML feed with unwrapped direct links)
+          - Tier 1 (Fast HTTP, ~6s per request):
+              1. tier1:bing_rss (XML feed with unwrapped direct links)
               2. tier1:bing_html (organic li.b_algo HTML parser with u=a1 URL unwrapping)
-              3. tier1:ddg_lite (DuckDuckGo Lite/HTML when HTTP 200; skips HTTP 202 empty interstitials)
+              3. tier1:ddg_http (DuckDuckGo Lite/HTML when HTTP 200; skips HTTP 202 empty interstitials)
               4. tier1:wikipedia_api (Wikimedia official JSON search API with compliant User-Agent)
-              5. tier1:ddg_instant_stackexchange (DDG Instant Answer JSON + StackOverflow public REST API)
+              5. tier1:public_json_apis (DDG Instant Answer JSON + StackOverflow public REST API)
+          - A backend hit counts only when the title, URL, or snippet shares a query token.
+            Homepage and login URLs (YouTube, Yahoo, Facebook, Amazon, MSN, AT&T) are dropped.
+            When the full query produces no relevant hit, that backend is retried once with
+            the product-code or rarest token (for example Hailo-8).
           - Tier 2 (Playwright Browser Fallback):
               Automatic escalation to headless Chromium (`browser.web_search_fallback`) if all Tier 1 backends fail.
         """
@@ -558,10 +663,12 @@ class ToolDispatcher:
                 lines.append(entry)
             return "\n\n".join(lines)
 
+        query_box = {"q": q}
+
         async def _try_bing_rss(client: httpx.AsyncClient) -> list[dict[str, str]]:
             resp = await client.get(
                 "https://www.bing.com/search",
-                params={"q": q, "format": "rss", "setlang": "en-US"},
+                params={"q": query_box["q"], "format": "rss", "setlang": "en-US"},
                 headers=browser_headers,
             )
             if resp.status_code != 200 or "<item>" not in resp.text:
@@ -585,7 +692,7 @@ class ToolDispatcher:
         async def _try_bing_html(client: httpx.AsyncClient) -> list[dict[str, str]]:
             resp = await client.get(
                 "https://www.bing.com/search",
-                params={"q": q, "setlang": "en-US", "mkt": "en-US"},
+                params={"q": query_box["q"], "setlang": "en-US", "mkt": "en-US"},
                 headers=browser_headers,
             )
             if resp.status_code != 200:
@@ -619,7 +726,7 @@ class ToolDispatcher:
             ):
                 resp = await client.post(
                     endpoint,
-                    data={"q": q},
+                    data={"q": query_box["q"]},
                     headers={**browser_headers, "Referer": endpoint},
                 )
                 # Reject HTTP 202 anomaly/challenge blank pages immediately
@@ -662,7 +769,7 @@ class ToolDispatcher:
                 params={
                     "action": "query",
                     "list": "search",
-                    "srsearch": q,
+                    "srsearch": query_box["q"],
                     "srlimit": str(lim),
                     "format": "json",
                 },
@@ -692,7 +799,7 @@ class ToolDispatcher:
             try:
                 r_ddg = await client.get(
                     "https://api.duckduckgo.com/",
-                    params={"q": q, "format": "json", "no_html": "1", "skip_disambig": "1"},
+                    params={"q": query_box["q"], "format": "json", "no_html": "1", "skip_disambig": "1"},
                     headers={"User-Agent": api_ua, "Accept": "application/json"},
                 )
                 if r_ddg.status_code == 200:
@@ -722,7 +829,7 @@ class ToolDispatcher:
                         params={
                             "order": "desc",
                             "sort": "relevance",
-                            "q": q,
+                            "q": query_box["q"],
                             "site": "stackoverflow",
                             "pagesize": str(lim),
                         },
@@ -760,13 +867,24 @@ class ToolDispatcher:
         try:
             async with httpx.AsyncClient(timeout=6.0, follow_redirects=True) as client:
                 for backend_name, fn in tier1_backends:
+                    query_box["q"] = q
                     self.telemetry.append_log(job.job_id, f"[TRY] {backend_name} for {q!r}")
                     try:
-                        hits = await fn(client)
+                        hits = _filter_search_hits(q, await fn(client))
                     except Exception as exc:
                         errors.append(f"{backend_name}: {exc}")
                         self.telemetry.append_log(job.job_id, f"[ERR] {backend_name}: {exc}")
                         continue
+                    anchor = _anchor_query(q)
+                    if not hits and anchor and anchor.casefold() != q.strip().casefold():
+                        query_box["q"] = anchor
+                        self.telemetry.append_log(job.job_id, f"[RETRY] {backend_name} anchor {anchor!r}")
+                        try:
+                            hits = _filter_search_hits(q, await fn(client))
+                        except Exception as exc:
+                            errors.append(f"{backend_name} anchor: {exc}")
+                            self.telemetry.append_log(job.job_id, f"[ERR] {backend_name} anchor: {exc}")
+                            hits = []
                     if hits:
                         self.telemetry.append_log(job.job_id, f"[HIT] {backend_name} returned {len(hits)} result(s).")
                         self.telemetry.finish_job(
@@ -781,9 +899,9 @@ class ToolDispatcher:
             # Tier 2: Automatic Playwright Chromium fallback
             self.telemetry.append_log(job.job_id, f"[ESCALATE] All Tier 1 HTTP backends empty; trying Tier 2 Playwright for {q!r}")
             pw_res = await self.browser.web_search_fallback(query=q, limit=lim)
-            if pw_res.get("ok") and pw_res.get("results"):
+            pw_hits = _filter_search_hits(q, list(pw_res.get("results") or []))
+            if pw_res.get("ok") and pw_hits:
                 pw_backend = str(pw_res.get("backend") or "tier2:playwright")
-                pw_hits = list(pw_res["results"])
                 self.telemetry.append_log(job.job_id, f"[HIT] {pw_backend} returned {len(pw_hits)} result(s).")
                 self.telemetry.finish_job(
                     job.job_id,

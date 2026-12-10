@@ -68,6 +68,17 @@ bash scripts/doctor.sh
   rm -f ~/.config/garlic-hub/browser_profile/Singleton*
   ```
 
+### Symptom: `delegate_llm (grok)` returns "No response text captured" or the CLI is not signed in
+- Grok does not scrape `grok.com`. `config/providers.json` sets `"transport": "grok-cli"` and calls `~/.grok/bin/grok --prompt-file ...` (single turn, no tools). The CLI keeps its own session in `~/.grok/auth.json` and refreshes it, so a Control Plane restart does not require a new browser login.
+- There is no `XAI_API_KEY` on this machine. Do not point `cli_path` at `/usr/local/bin/grok`; that file is a different npm package.
+- One-time sign-in, only if `~/.grok/auth.json` is missing or the tool reports that the CLI has no saved session:
+
+  ```bash
+  ~/.grok/bin/grok login
+  ```
+
+- To force the old browser path, set `"transport": "web"` in `~/.config/garlic-hub/providers.json`. That path still depends on the selectors below and on the Chromium profile.
+
 ### Symptom: Web LLM provider changed its DOM selectors
 - Web chat UIs periodically rename CSS classes. Update selectors without touching Python code in:
   - Repository defaults: [`config/providers.json`](../config/providers.json)
@@ -78,12 +89,12 @@ bash scripts/doctor.sh
 
 ---
 
-## 5. DuckDuckGo `web_search` Rate Limits
+## 5. `web_search` backends and junk portal results
 
-- `web_search` uses DuckDuckGo's key-free HTML endpoint (`https://html.duckduckgo.com/html/`).
-- If rapid automated searches trigger temporary HTTP 202/429 throttling:
-  1. Wait 30-60 seconds, or
-  2. Use `fetch_research` (`arxiv` or `hn` APIs) for technical/academic queries, or `fetch_url` / `web_interact` against specific documentation URLs.
+- `web_search` tries key-free HTTP backends in order: Bing RSS, Bing HTML, DuckDuckGo Lite/HTML, the Wikipedia API, then DuckDuckGo Instant Answer plus the public Stack Exchange API. Playwright runs only after every HTTP backend returns nothing relevant.
+- A hit is kept only when its title, URL, or snippet shares a significant token with the query. A product code such as `Hailo-8` must match as a unit (`Hailo-8`, `Hailo 8`, or `hailo8`); the taxi company named Hailo does not count. Homepage and login URLs (YouTube, Yahoo, Facebook, Amazon, MSN, AT&T, Gmail) are dropped even if the feed lists them. Bing sometimes ignores an unusual query and returns that portal feed; the cascade then retries the same backend once with the product code or rarest token before moving on.
+- DuckDuckGo HTML on this network often returns an empty HTTP 202 page. That response is skipped.
+- If every backend is empty, use `fetch_research` (`arxiv` or `hn`) for academic queries, or `fetch_url` / `web_interact` against a known documentation URL.
 
 ---
 

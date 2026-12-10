@@ -55,7 +55,11 @@
       ]
     },
     "grok": {
-      "label": "xAI Grok (Web Subscription)",
+      "label": "xAI Grok (CLI session)",
+      "transport": "grok-cli",
+      "cli_path": "~/.grok/bin/grok",
+      "auth_file": "~/.grok/auth.json",
+      "endpoint": "https://cli-chat-proxy.grok.com/v1",
       "url": "https://grok.com/",
       "login_check_selectors": [
         "textarea",

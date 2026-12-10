@@ -140,6 +140,84 @@ async def test_cascading_web_search_tier1_failover_and_tier2_playwright_fallback
     assert "tier2:playwright_bing" in out_tier2
 
 
+def test_search_relevance_drops_portals_and_keeps_token_hits() -> None:
+    from garlic_hub.tools import _anchor_query, _filter_search_hits
+
+    query = "Hailo-8 spectrogram classification"
+    junk = [
+        {"title": "YouTube", "url": "https://www.youtube.com/", "snippet": "YouTube Music"},
+        {"title": "Sign in | Yahoo", "url": "https://login.yahoo.com/", "snippet": "Sign in"},
+        {"title": "Facebook", "url": "https://www.facebook.com/", "snippet": ""},
+    ]
+    assert _filter_search_hits(query, junk) == []
+    taxi = {
+        "title": "Hailo",
+        "url": "https://en.wikipedia.org/wiki/Hailo",
+        "snippet": "Hailo was a British technology platform that matched taxi drivers and passengers.",
+    }
+    assert _filter_search_hits(query, [taxi]) == []
+    good = {
+        "title": "Hailo-8 M.2 AI Acceleration Module",
+        "url": "https://hailo.ai/products/hailo-8/",
+        "snippet": "26 TOPS edge inference module",
+    }
+    assert _filter_search_hits(query, [good]) == [good]
+    assert _anchor_query(query) == "hailo-8"
+
+
+@pytest.mark.asyncio
+async def test_bing_rss_portal_feed_is_not_a_successful_search(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    llm_home = tmp_path / "memory"
+    monkeypatch.setenv("GARLIC_LLM_HOME", str(llm_home))
+    cfg = ConfigManager(config_dir=tmp_path / "cfg")
+    tm = TelemetryManager(enabled=True)
+    mem = MemoryRAGService(cfg=cfg, telemetry=tm)
+    browser = BrowserEscalationService(cfg=cfg, telemetry=tm)
+    agy = AgyBridge(cfg=cfg, telemetry=tm)
+    dispatcher = ToolDispatcher(cfg=cfg, telemetry=tm, memory=mem, browser=browser, agy=agy)
+    real_async_client = httpx.AsyncClient
+
+    def _rss(title: str, link: str) -> str:
+        return (
+            "<?xml version='1.0'?><rss version='2.0'><channel>"
+            f"<item><title>{title}</title><link>{link}</link><description>portal</description></item>"
+            "</channel></rss>"
+        )
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        host = request.url.host or ""
+        q = request.url.params.get("q", "")
+        if "bing.com" in host and request.url.params.get("format") == "rss":
+            if q == "hailo-8":
+                return httpx.Response(
+                    200,
+                    text=_rss("Hailo-8 M.2 AI Acceleration Module", "https://hailo.ai/products/hailo-8/"),
+                )
+            return httpx.Response(200, text=_rss("YouTube", "https://www.youtube.com/"))
+        if "bing.com" in host:
+            return httpx.Response(200, text="<html><body>no organic results</body></html>")
+        return httpx.Response(503, text="unavailable")
+
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kw: real_async_client(
+            transport=httpx.MockTransport(_handler),
+            **{k: v for k, v in kw.items() if k != "transport"},
+        ),
+    )
+    out = await dispatcher.execute(
+        "web_search",
+        {"query": "Hailo-8 spectrogram classification", "limit": 3},
+        word_cap=400,
+    )
+    assert "https://hailo.ai/products/hailo-8/" in out
+    assert "youtube.com" not in out
+    assert "tier1:bing_rss" in out
+
+
 # ---------------------------------------------------------------------------
 # (b) Byte-Identical System Prompt + Tool Schema Prefix Stability Across Turns
 # ---------------------------------------------------------------------------
@@ -375,4 +453,4 @@ def test_cap_tool_output_char_cap_vs_word_cap_notice_formatting(
     word_capped = cap_tool_output(short_words_120, 50, "word_cap_test")
     assert "[Output capped at 50/120 words" in word_capped
 
-    assert __version__ == "1.0.4"
+    assert __version__ == "1.0.5"
