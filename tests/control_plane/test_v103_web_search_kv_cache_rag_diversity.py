@@ -453,4 +453,4 @@ def test_cap_tool_output_char_cap_vs_word_cap_notice_formatting(
     word_capped = cap_tool_output(short_words_120, 50, "word_cap_test")
     assert "[Output capped at 50/120 words" in word_capped
 
-    assert __version__ == "1.0.6"
+    assert __version__ == "1.1.0"

@@ -111,6 +111,7 @@
       startIndex: 0,
       voice: "piper:auto_bilingual",
       bufferRatio: 0.75,
+      bufferPctTarget: 75,
       bufferedPct: 0,
       bufferedCount: 0,
       forcePlayNow: false,
@@ -2217,7 +2218,7 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
       if (customText) {
         txt.textContent = customText;
       } else if (st === "BUFFERING") {
-        txt.textContent = `BUFFERING NEURAL AUDIO: ${state.tts.bufferedPct}% / 75% (${state.tts.bufferedCount} ready)...`;
+        txt.textContent = `BUFFERING NEURAL AUDIO: ${state.tts.bufferedPct}% / ${state.tts.bufferPctTarget}% (${state.tts.bufferedCount} ready)...`;
       } else if (st === "PLAYING") {
         txt.textContent = `SPEAKING :: Sentence ${state.tts.currentIndex + 1}/${state.tts.chunks.length}`;
       } else if (st === "PAUSED") {
@@ -2384,7 +2385,16 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
 
     const remainingSlices = prebuiltChunks.slice(startIdx);
     const totalCharsToRead = Math.max(1, remainingSlices.reduce((acc, c) => acc + c.length, 0));
-    const targetChars75 = Math.ceil(totalCharsToRead * state.tts.bufferRatio);
+    // Per-engine pre-buffer target: realtime engines (Piper/Kokoro) synthesize faster than
+    // playback, so ~25% is enough to start speaking immediately; CPU zero-shot cloning
+    // (Chatterbox) still wants 75%. A user-customized tts_buffer_pct pref (anything != the
+    // 75 factory default) overrides the engine recommendation.
+    const voiceMeta = state.voiceCatalog.find((v) => v.id === voiceId);
+    const enginePct = Number(voiceMeta?.recommended_buffer_pct) || 75;
+    const userPct = Number(state.prefs?.tts_buffer_pct) || 75;
+    const effBufferPct = userPct !== 75 ? userPct : enginePct;
+    state.tts.bufferPctTarget = effBufferPct;
+    const targetCharsBuf = Math.ceil(totalCharsToRead * (effBufferPct / 100));
     let bufferedChars = 0;
     let prefetchDone = false;
     let prefetchError = null;
@@ -2452,8 +2462,8 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
     // Wait until >= 75% of the text to be read is buffered (or 100% if finished, or Play Now clicked)
     while (state.tts.runId === runId && !abortCtrl.signal.aborted) {
       const hasFirstChunk = state.tts.audioBlobs.has(state.tts.currentIndex);
-      const reached75 = bufferedChars >= targetChars75 || prefetchDone;
-      if (hasFirstChunk && (reached75 || state.tts.forcePlayNow)) {
+      const reachedBufferTarget = bufferedChars >= targetCharsBuf || prefetchDone;
+      if (hasFirstChunk && (reachedBufferTarget || state.tts.forcePlayNow)) {
         break;
       }
       if (prefetchError && !hasFirstChunk) {
@@ -3008,6 +3018,7 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
         currentIndex: state.tts.currentIndex,
         bufferedPct: state.tts.bufferedPct,
         bufferedCount: state.tts.bufferedCount,
+        bufferPctTarget: state.tts.bufferPctTarget,
         pttRecording: state.ptt.recording,
         pttTranscribing: state.ptt.transcribing,
       }),

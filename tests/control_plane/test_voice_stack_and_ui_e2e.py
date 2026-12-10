@@ -2,7 +2,8 @@
 End-to-End Tests for the NucBox Neural Voice Stack & Carbon CRT Voice UI Integration:
   1. Control Plane (:8787) -> NucBox Voice Backend (:8788) HTTP proxy (/api/voice/health, /v1/audio/*)
   2. Single-key AltRight (AltGr) Push-to-Talk (keydown/keyup, e.preventDefault, repeat-ignore, EN/ES STT)
-  3. 75% Pre-Playback Buffer Gate, 2x Auto-Retry, Pause/Resume/Skip/Stop & localStorage persistence
+  3. Adaptive Pre-Playback Buffer Gate (25% realtime Piper/Kokoro, 75% CPU Chatterbox clone),
+     2x Auto-Retry, Pause/Resume/Skip/Stop & localStorage persistence
   4. Voice Selector dropdown persistence & Floating Selection ("Read Selection" / "Read From Here -> End")
 """
 from __future__ import annotations
@@ -66,6 +67,7 @@ def _build_mock_voice_server(state: dict[str, Any]) -> FastAPI:
                     "engine": "piper",
                     "realtime": True,
                     "languages": ["en", "es"],
+                    "recommended_buffer_pct": 25,
                 },
                 {
                     "id": "kokoro:af_heart",
@@ -73,6 +75,7 @@ def _build_mock_voice_server(state: dict[str, Any]) -> FastAPI:
                     "engine": "kokoro",
                     "realtime": True,
                     "languages": ["en", "es"],
+                    "recommended_buffer_pct": 25,
                 },
                 {
                     "id": "nova_warm",
@@ -81,6 +84,7 @@ def _build_mock_voice_server(state: dict[str, Any]) -> FastAPI:
                     "realtime": False,
                     "reference_wav": "nova_warm.wav",
                     "languages": ["en", "es"],
+                    "recommended_buffer_pct": 75,
                 },
             ],
         }
@@ -306,6 +310,25 @@ async def test_voice_proxy_altgr_ptt_75pct_buffer_retry_and_selection_reader(
             # 4 chunks + 1 retried transient failure = 5 total calls to /v1/audio/speech, all using selected 'nova_warm'
             assert len(voice_state["tts_calls"]) == 5
             assert all(c["voice"] == "nova_warm" for c in voice_state["tts_calls"])
+
+            # C2. Realtime engines (Piper/Kokoro) get a 25% pre-buffer target: speech must start
+            # as soon as ~1 chunk is ready instead of waiting for 75% of the passage.
+            await page.select_option("#sel-tts-voice", "piper:en_lessac")
+            voice_state["tts_calls"].clear()
+            voice_state["tts_delay_sec"] = 0.7
+            voice_state["wav_duration_sec"] = 0.10
+            await page.evaluate(
+                "(txt) => { window.__ttsDone = window.__garlicVoice.enqueueTtsPassage(txt, { messageId: 'fast-lane' }); }",
+                four_chunk_passage,
+            )
+            await page.wait_for_function("() => window.__garlicVoice.getState().status === 'PLAYING'", timeout=5000)
+            fast_state = await page.evaluate("() => window.__garlicVoice.getState()")
+            assert fast_state["voice"] == "piper:en_lessac"
+            assert fast_state["bufferPctTarget"] == 25
+            assert fast_state["bufferedPct"] < 75  # started speaking well before the old 75% gate
+            await page.evaluate("() => window.__garlicVoice.stopTtsQueue()")
+            await page.wait_for_function("() => window.__garlicVoice.getState().status === 'IDLE'", timeout=6000)
+            await page.select_option("#sel-tts-voice", "nova_warm")
 
             # D. Verify Floating Selection Toolbar ("Read Selection" & "Read From Here -> End")
             # Seed a multi-sentence message card in the chat view

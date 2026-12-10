@@ -3,12 +3,17 @@
 NucBox Local Neural Voice Backend (STT + Tri-Engine CPU TTS)
 Bound to 127.0.0.1:8788 by default so Afterglow (:8000) and PS4 Pro (:8080) remain untouched.
 
-Engines kept warm in memory under a thread lock:
-  - STT : NVIDIA Parakeet TDT 0.6B v3 INT8 (`onnx-asr` -> `nemo-parakeet-tdt-0.6b-v3`, multilingual EN/ES/25-lang)
-  - TTS1: Piper ONNX VITS (`piper_tts`, <0.8s instant faster-than-realtime CPU synthesis for English & Spanish)
-  - TTS2: Kokoro-82M v1.0 INT8 ONNX (`kokoro-onnx` 4-thread CPU session for expressive EN & ES voices)
-  - TTS3: Resemble Chatterbox Multilingual (`ChatterboxMultilingualTTS` on CPU, zero-shot WAV voice cloning
-          across `~/nucbox-voice/voices/*.wav` with cached Conditionals & hook-leak prevention)
+Three concurrency lanes under separate locks so no engine ever queues behind an unrelated one:
+  - STT lane: NVIDIA Parakeet TDT 0.6B v3 INT8 (`onnx-asr` -> `nemo-parakeet-tdt-0.6b-v3`,
+    multilingual EN/ES/25-lang), warm at startup.
+  - Realtime TTS lane: Piper ONNX VITS (~9x faster-than-realtime on the N100, EN/ES) and
+    Kokoro-82M v1.0 INT8 ONNX (expressive EN & ES voices) warm at startup.
+  - Clone lane: Resemble Chatterbox Multilingual (`ChatterboxMultilingualTTS` on CPU,
+    zero-shot WAV cloning across `~/nucbox-voice/voices/*.wav`) loads in the BACKGROUND
+    2 minutes after the fast lane is ready (or on first use) so boot takes seconds, not a
+    minute, and ~2 GB of resident memory stays free until needed. Clone requests are capped
+    at 320 chars and run on their own lock so a slow clone never blocks realtime speech.
+    Cached speaker `Conditionals` keyed by `(path, mtime)`; hook-leak prevention per call.
 """
 from __future__ import annotations
 
@@ -240,12 +245,19 @@ class SpeechRequest(BaseModel):
 
 class NeuralVoiceRuntime:
     def __init__(self) -> None:
-        self.lock = threading.Lock()
+        # Separate lanes: STT must never queue behind TTS, and the heavy zero-shot
+        # cloner must never queue behind (or block) the realtime Piper/Kokoro engines.
+        self.stt_lock = threading.Lock()
+        self.tts_lock = threading.Lock()
+        self.cb_lock = threading.Lock()
+        self._cb_load_lock = threading.Lock()
         self.started_at = time.time()
         self.asr_model: Any = None
         self.piper_models: dict[str, PiperVoice] = {}
         self.kokoro_model: Kokoro | None = None
         self.chatterbox_model: ChatterboxMultilingualTTS | None = None
+        self.chatterbox_loading = False
+        self.chatterbox_error: str | None = None
         self.chatterbox_builtin_conds: Conditionals | None = None
         self._conds_cache: dict[str, tuple[float, Conditionals]] = {}
         self.ready = False
@@ -259,11 +271,17 @@ class NeuralVoiceRuntime:
         return opts
 
     def load_all(self) -> None:
+        """Eagerly warm the fast lane (Parakeet STT + Piper + Kokoro); Chatterbox loads in the background.
+
+        Keeping the heavy zero-shot cloner off the startup path drops service readiness
+        from ~1 minute to a few seconds and removes ~2 GB of resident memory pressure
+        until a cloned voice is actually requested.
+        """
         VOICES_DIR.mkdir(parents=True, exist_ok=True)
         MODELS_DIR.mkdir(parents=True, exist_ok=True)
         t0 = time.perf_counter()
 
-        with self.lock:
+        with self.stt_lock:
             log.info("Loading Parakeet STT (nemo-parakeet-tdt-0.6b-v3, int8) on %d CPU threads...", CPU_THREADS)
             self.asr_model = onnx_asr.load_model(
                 "nemo-parakeet-tdt-0.6b-v3",
@@ -272,6 +290,7 @@ class NeuralVoiceRuntime:
                 providers=["CPUExecutionProvider"],
             )
 
+        with self.tts_lock:
             for onnx_name in ("en_US-lessac-medium.onnx", "es_ES-sharvard-medium.onnx"):
                 p_path = MODELS_DIR / onnx_name
                 if p_path.is_file():
@@ -289,22 +308,65 @@ class NeuralVoiceRuntime:
                 )
                 self.kokoro_model = Kokoro.from_session(k_sess, str(kokoro_voices_path))
 
-            log.info("Loading ChatterboxMultilingualTTS on CPU...")
-            self.chatterbox_model = ChatterboxMultilingualTTS.from_pretrained(device="cpu")
+        self.ready = True
+        log.info("Fast STT/TTS lane warm and ready in %.2fs", time.perf_counter() - t0)
+
+        # Warm the zero-shot cloner in the background so cloned voices are ready
+        # shortly after boot without delaying the realtime engines. A 2-minute delay
+        # keeps the ~2 GB cloner load from contending with boot churn and the first
+        # exchanges; requesting a cloned voice loads it on demand anyway.
+        def _delayed_cb_warm() -> None:
+            time.sleep(120.0)
+            self.load_chatterbox(warm_refs=True)
+
+        threading.Thread(target=_delayed_cb_warm, daemon=True).start()
+
+    def load_chatterbox(self, warm_refs: bool = False) -> None:
+        """Load ChatterboxMultilingualTTS once (idempotent); optional reference-WAV warmup."""
+        with self._cb_load_lock:
+            if self.chatterbox_model is not None or self.chatterbox_loading:
+                return
+            self.chatterbox_loading = True
+        try:
+            t0 = time.perf_counter()
+            log.info("Loading ChatterboxMultilingualTTS on CPU (background)...")
+            model = ChatterboxMultilingualTTS.from_pretrained(device="cpu")
             # Use fast zero-overhead DummyWatermarker on CPU
-            self.chatterbox_model.watermarker = perth.DummyWatermarker()
-            if self.chatterbox_model.conds is not None:
-                self.chatterbox_builtin_conds = copy.deepcopy(self.chatterbox_model.conds)
+            model.watermarker = perth.DummyWatermarker()
+            builtin_conds = copy.deepcopy(model.conds) if model.conds is not None else None
+            prepared: dict[str, tuple[float, Conditionals]] = {}
+            if warm_refs:
+                VOICES_DIR.mkdir(parents=True, exist_ok=True)
+                for wav_path in sorted(VOICES_DIR.glob("*.wav")):
+                    try:
+                        key = str(wav_path.resolve())
+                        mtime = wav_path.stat().st_mtime
+                        with torch.inference_mode():
+                            model.prepare_conditionals(str(wav_path), exaggeration=0.5)
+                        assert model.conds is not None
+                        prepared[key] = (mtime, copy.deepcopy(model.conds))
+                        log.info("Prepared & cached Chatterbox voice conditionals for %s", wav_path.name)
+                    except Exception as exc:
+                        log.warning("Skipping voice warmup for %s: %s", wav_path.name, exc)
+            with self.cb_lock:
+                self.chatterbox_model = model
+                self.chatterbox_builtin_conds = builtin_conds
+                self._conds_cache.update(prepared)
+            log.info("ChatterboxMultilingualTTS ready in %.2fs", time.perf_counter() - t0)
+        except Exception as exc:
+            log.exception("Chatterbox load failed: %s", exc)
+            with self.cb_lock:
+                self.chatterbox_error = str(exc)
+        finally:
+            with self._cb_load_lock:
+                self.chatterbox_loading = False
 
-            # Pre-warm Conditionals cache for all seeded reference *.wav files in ~/nucbox-voice/voices/
-            for wav_path in sorted(VOICES_DIR.glob("*.wav")):
-                try:
-                    self._get_or_prepare_chatterbox_conds_locked(wav_path, exaggeration=0.5)
-                except Exception as exc:
-                    log.warning("Skipping voice warmup for %s: %s", wav_path.name, exc)
-
-            self.ready = True
-            log.info("All neural voice models warm and ready in %.2fs", time.perf_counter() - t0)
+    def _ensure_chatterbox(self) -> None:
+        """Block until the zero-shot cloner is usable (called under tts_lock)."""
+        if self.chatterbox_model is None:
+            self.load_chatterbox(warm_refs=False)
+        if self.chatterbox_model is None:
+            raise RuntimeError(f"ChatterboxMultilingualTTS is unavailable ({self.chatterbox_error or 'load failed'})")
 
     def _get_or_prepare_chatterbox_conds_locked(self, wav_path: Path, exaggeration: float = 0.5) -> Conditionals:
         assert self.chatterbox_model is not None
@@ -341,7 +403,8 @@ class NeuralVoiceRuntime:
                             "engine": "piper",
                             "realtime": True,
                             "languages": ["en", "es"],
-                            "recommended_buffer_pct": 75,
+                            # Realtime engines synthesize faster than playback: start after ~1 chunk.
+                            "recommended_buffer_pct": 25,
                         }
                     )
 
@@ -352,9 +415,11 @@ class NeuralVoiceRuntime:
                     voices.append(
                         {
                             "id": spec["id"],
-                            "name": spec["name"],
+                            "name": spec["name"].replace("Expressive", "Expressive Slow-CPU"),
                             "engine": "kokoro",
-                            "realtime": True,
+                            # Measured ~0.5x realtime on the 4-core N100 (INT8 autoregressive
+                            # decode): treated like the cloner (large pre-buffer), not realtime.
+                            "realtime": False,
                             "languages": ["en", "es"],
                             "recommended_buffer_pct": 75,
                         }
@@ -396,7 +461,7 @@ class NeuralVoiceRuntime:
 
         return {
             "default_voice": default_voice,
-            "buffer_threshold_pct": 75,
+            "buffer_threshold_pct": 25,
             "voices_dir": str(VOICES_DIR),
             "voices": voices,
         }
@@ -448,7 +513,7 @@ class NeuralVoiceRuntime:
                     "latency_ms": 0,
                 }
 
-            with self.lock:
+            with self.stt_lock:
                 raw_res = self.asr_model.recognize(str(wav_16k_path))
 
             transcript = str(raw_res).strip() if raw_res is not None else ""
@@ -526,37 +591,23 @@ class NeuralVoiceRuntime:
 
         lang = detect_language(cleaned_text, req.language)
         engine, resolved_id, ref_wav = self._resolve_voice_target(req.voice, lang)
+        if engine == "chatterbox":
+            # CPU zero-shot cloning is ~minutes-per-sentence on a 4-core N100: bound the
+            # work per request so a clone can never hog the lane, and isolate it on its
+            # own lock so realtime engines keep speaking while a clone synthesizes.
+            if len(cleaned_text) > 320:
+                raise ValueError(
+                    "Cloned CPU voices accept at most 320 chars per request (~2 sentences). "
+                    "Use a realtime Piper/Kokoro voice for long passages."
+                )
+            # Load outside any lane lock: the loader publishes state under its own short
+            # lock, so a cold clone request never deadlocks the realtime TTS lane.
+            self._ensure_chatterbox()
         t0 = time.perf_counter()
 
-        with self.lock:
-            if engine == "piper":
-                p_voice = self.piper_models[resolved_id]
-                raw_buf = io.BytesIO()
-                with wave.open(raw_buf, "wb") as wf:
-                    p_voice.synthesize_wav(cleaned_text, wf)
-                raw_buf.seek(0)
-                samples, sr = sf.read(raw_buf, dtype="float32")
-                audio_np = polish_audio_chunk(samples, sr)
-                engine_tag = f"piper:{resolved_id.removesuffix('.onnx')}"
-            elif engine == "kokoro" and self.kokoro_model is not None:
-                if lang == "es":
-                    k_lang = "es"
-                elif resolved_id.startswith("b"):
-                    k_lang = "en-gb"
-                else:
-                    k_lang = "en-us"
-                samples, sr = self.kokoro_model.create(
-                    cleaned_text,
-                    voice=resolved_id,
-                    speed=float(req.speed),
-                    lang=k_lang,
-                    trim=True,
-                )
-                audio_np = polish_audio_chunk(samples, sr)
-                engine_tag = f"kokoro:{resolved_id}"
-            else:
-                if self.chatterbox_model is None:
-                    raise RuntimeError("ChatterboxMultilingualTTS is unavailable.")
+        if engine == "chatterbox":
+            with self.cb_lock:
+                assert self.chatterbox_model is not None
                 supported = self.chatterbox_model.get_supported_languages()
                 cb_lang = lang if lang in supported else ("es" if lang.startswith("es") else "en")
 
@@ -579,6 +630,33 @@ class NeuralVoiceRuntime:
                 raw_np = wav_tensor.squeeze().detach().cpu().numpy()
                 audio_np = polish_audio_chunk(raw_np, sr)
                 engine_tag = f"chatterbox:{resolved_id}"
+        else:
+            with self.tts_lock:
+                if engine == "piper":
+                    p_voice = self.piper_models[resolved_id]
+                    raw_buf = io.BytesIO()
+                    with wave.open(raw_buf, "wb") as wf:
+                        p_voice.synthesize_wav(cleaned_text, wf)
+                    raw_buf.seek(0)
+                    samples, sr = sf.read(raw_buf, dtype="float32")
+                    audio_np = polish_audio_chunk(samples, sr)
+                    engine_tag = f"piper:{resolved_id.removesuffix('.onnx')}"
+                else:
+                    if lang == "es":
+                        k_lang = "es"
+                    elif resolved_id.startswith("b"):
+                        k_lang = "en-gb"
+                    else:
+                        k_lang = "en-us"
+                    samples, sr = self.kokoro_model.create(
+                        cleaned_text,
+                        voice=resolved_id,
+                        speed=float(req.speed),
+                        lang=k_lang,
+                        trim=True,
+                    )
+                    audio_np = polish_audio_chunk(samples, sr)
+                    engine_tag = f"kokoro:{resolved_id}"
 
         buf = io.BytesIO()
         sf.write(buf, audio_np, sr, format="WAV", subtype="PCM_16")
@@ -618,7 +696,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
 app = FastAPI(
     title="NucBox Local Neural Voice Backend",
-    version="1.2.0",
+    version="1.3.0",
     lifespan=lifespan,
 )
 
@@ -648,8 +726,11 @@ async def health() -> dict[str, Any]:
             "kokoro_realtime_cpu": runtime.kokoro_model is not None,
             "chatterbox_multilingual_cpu": runtime.chatterbox_model is not None,
         },
+        "chatterbox_state": (
+            "ready" if runtime.chatterbox_model is not None else ("loading" if runtime.chatterbox_loading else (f"error: {runtime.chatterbox_error}" if runtime.chatterbox_error else "idle"))
+        ),
         "reference_wavs": voice_files,
-        "buffer_threshold_pct": 75,
+        "buffer_threshold_pct": 25,
     }
 
 
