@@ -243,7 +243,7 @@ ALLOWED_TOOL_NAMES: set[str] = {t["function"]["name"] for t in OPENAI_TOOLS_SCHE
 # These guards block irreversible filesystem/disk/power operations and the
 # hub's own processes; they do NOT restrict the human operator's own terminal.
 # ---------------------------------------------------------------------------
-_SHELL_DENY_RES: list[tuple[str, "re.Pattern[str]"]] = [
+_SHELL_DENY_RES: list[tuple[str, re.Pattern[str]]] = [
     (
         "recursive delete of a top-level or home directory",
         re.compile(r"\brm\b[^|;]*?-[a-z]*[rf][a-z]*[^|;]*?(?:/\s*$|/\s|\*/|/\.\s*$|~\s*$|\$home)", re.IGNORECASE),
@@ -283,18 +283,118 @@ _SENSITIVE_PATH_RE = re.compile(
     re.IGNORECASE,
 )
 
+_SHELL_SEGMENT_SPLIT_RE = re.compile(r"&&|\|\||[;|]")
+_SQLITE_WRITE_RE = re.compile(r"\b(?:drop|delete|update|insert|alter|vacuum|replace|create)\b", re.IGNORECASE)
+
+
+def _is_protected_path_token(raw: str, repo_cwd: bool = False) -> bool:
+    """True when a shell token targets /etc, /var/cache/debconf, garlic-llm/models, or rag.db."""
+    tok = raw.strip("\"'` \t")
+    if "=" in tok and tok.split("=", 1)[0].lower() in ("of", "target", "dest", "destination"):
+        tok = tok.split("=", 1)[1].strip("\"'`")
+    if not tok or tok.startswith("-"):
+        return False
+
+    home = str(Path.home())
+    norm = tok.replace("\\", "/")
+    if norm == "~" or norm.startswith("~/"):
+        norm = home + norm[1:]
+    elif norm.startswith("$HOME/"):
+        norm = home + norm[5:]
+    elif norm.startswith("${HOME}/"):
+        norm = home + norm[7:]
+    norm = re.sub(r"/{2,}", "/", norm)
+
+    if norm in ("/etc", "/var/cache/debconf"):
+        return True
+    if norm.startswith(("/etc/", "/var/cache/debconf/")):
+        return True
+    if re.search(r"(?:^|/)garlic-llm/models(?:/|$)", norm):
+        return True
+    if repo_cwd and (norm == "models" or norm.startswith("models/")):
+        return True
+    return bool(re.search(r"(?:^|/)Desktop/memory/rag\.db(?:-(?:wal|shm|journal))?$", norm))
+
+
+def _segment_mutates_protected_path(segment: str, repo_cwd: bool = False) -> bool:
+    seg = segment.strip()
+    if not seg:
+        return False
+
+    for redir in re.finditer(r"(?:>>?|&>)\s*([^\s;|&]+)", seg):
+        if _is_protected_path_token(redir.group(1), repo_cwd=repo_cwd):
+            return True
+
+    dd_match = re.search(r"\bdd\b[^;]*?\bof=([^\s;|&]+)", seg, re.IGNORECASE)
+    if dd_match and _is_protected_path_token(dd_match.group(1), repo_cwd=repo_cwd):
+        return True
+
+    tokens = re.findall(r"[^\s]+", seg)
+    idx = 0
+    while idx < len(tokens) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[idx]):
+        idx += 1
+    if idx < len(tokens) and tokens[idx] == "sudo":
+        idx += 1
+    if idx >= len(tokens):
+        return False
+
+    verb = Path(tokens[idx]).name.lower()
+    rest = tokens[idx + 1 :]
+    if verb in ("rm", "rmdir", "unlink", "shred", "truncate", "chmod", "chown", "chgrp", "chattr", "tee", "mkfs", "wipefs", "blkdiscard"):
+        return any(_is_protected_path_token(t, repo_cwd=repo_cwd) for t in rest)
+    if verb in ("sed", "perl") and any(t == "-i" or t.startswith("-i") for t in rest):
+        return any(_is_protected_path_token(t, repo_cwd=repo_cwd) for t in rest if not t.startswith("-"))
+    if verb in ("cp", "mv", "install"):
+        positional = [t for t in rest if not t.startswith("-")]
+        if verb == "mv" and any(_is_protected_path_token(t, repo_cwd=repo_cwd) for t in positional):
+            return True
+        return bool(positional) and _is_protected_path_token(positional[-1], repo_cwd=repo_cwd)
+    if verb == "sqlite3" and rest and _is_protected_path_token(rest[0], repo_cwd=repo_cwd):
+        return bool(_SQLITE_WRITE_RE.search(seg))
+    return False
+
 
 def shell_command_blocked_reason(command: str) -> str | None:
     """Return the matched hazard description, or None when the command is allowed."""
+    cmd = command or ""
     for reason, pattern in _SHELL_DENY_RES:
-        if pattern.search(command or ""):
+        if pattern.search(cmd):
             return reason
+
+    repo_cwd = False
+    for segment in _SHELL_SEGMENT_SPLIT_RE.split(cmd):
+        stripped = segment.strip()
+        if re.match(r"^cd\b", stripped):
+            repo_cwd = "garlic-llm" in stripped
+        if _segment_mutates_protected_path(stripped, repo_cwd=repo_cwd):
+            return (
+                "destructive write/delete on a protected path "
+                "(/etc, /var/cache/debconf, garlic-llm/models, or Desktop/memory/rag.db)"
+            )
     return None
 
 
 def path_is_sensitive(target: Path) -> bool:
     """True for credential/key material paths the model's file tools must not touch."""
     return bool(_SENSITIVE_PATH_RE.search(str(target)))
+
+
+def path_is_protected_write(target: Path, llm_home: Path | None = None) -> bool:
+    """True for system/model-weight paths and the live SQLite RAG DB that write_file must not overwrite."""
+    raw = str(target).replace("\\", "/")
+    if raw == "/etc" or raw.startswith("/etc/"):
+        return True
+    if raw == "/var/cache/debconf" or raw.startswith("/var/cache/debconf/"):
+        return True
+    if re.search(r"(?:^|/)garlic-llm/models(?:/|$)", raw):
+        return True
+    if re.search(r"(?:^|/)Desktop/memory/rag\.db(?:-(?:wal|shm|journal))?$", raw):
+        return True
+    if llm_home is not None:
+        db_base = str(llm_home / "rag.db")
+        if raw in (db_base, f"{db_base}-wal", f"{db_base}-shm", f"{db_base}-journal"):
+            return True
+    return False
 
 
 def _unwrap_ddg_url(raw_href: str) -> str:
@@ -586,7 +686,10 @@ class ToolDispatcher:
                 env=env,
                 timeout_sec=timeout_s,
             )
-            return f"$ {cmd}\n[exit_code={rc}]\n{out}"
+            cmd_echo = "\n".join(cmd.splitlines()[:2])[:200]
+            if len(cmd_echo) < len(cmd):
+                cmd_echo += " ..."
+            return f"$ {cmd_echo}\n[exit_code={rc}]\n{out}"
 
         if name == "read_file":
             target = expand_path(str(args.get("path", "")).strip())
@@ -606,6 +709,11 @@ class ToolDispatcher:
             target = expand_path(str(args.get("path", "")).strip())
             if path_is_sensitive(target):
                 return f"[write_file blocked by safety guard: {target} looks like credentials/key material.]"
+            if path_is_protected_write(target, llm_home=self.cfg.llm_home):
+                return (
+                    f"[write_file blocked by safety guard: {target} is a protected system path, "
+                    "model weights directory, or live SQLite RAG database.]"
+                )
             target.parent.mkdir(parents=True, exist_ok=True)
             content = str(args.get("content", ""))
             raw_append = args.get("append", False)

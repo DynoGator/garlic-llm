@@ -22,6 +22,7 @@ import copy
 import io
 import logging
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -35,7 +36,10 @@ from pathlib import Path
 from typing import Annotated, Any
 
 # Configure CPU thread pools before importing numpy / torch / onnxruntime
-CPU_THREADS = max(2, min(4, os.cpu_count() or 4))
+_CORES = os.cpu_count() or 4
+_IS_ARM64 = platform.machine().lower() in ("aarch64", "arm64")
+_DEFAULT_THREADS = max(1, min(3, _CORES - 1)) if _IS_ARM64 and _CORES > 1 else max(2, min(4, _CORES))
+CPU_THREADS = max(1, int(os.environ.get("NUCBOX_VOICE_CPU_THREADS") or 0) or _DEFAULT_THREADS)
 os.environ.setdefault("OMP_NUM_THREADS", str(CPU_THREADS))
 os.environ.setdefault("MKL_NUM_THREADS", str(CPU_THREADS))
 os.environ.setdefault("OPENBLAS_NUM_THREADS", str(CPU_THREADS))

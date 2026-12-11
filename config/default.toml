@@ -19,8 +19,21 @@ voice_port = 8788
 log_level = "info"
 # Optional shared LAN auth token. Empty = open hub (single-operator LAN default).
 # When set, every /api/* and /v1/audio/* call needs header X-Garlic-Token: <token>
-# (or ?token=<token> for EventSource). Static UI assets and /api/health stay open.
+# (or ?token=<token> for EventSource). Static UI assets, /api/health & /api/mobile/bootstrap stay open.
 auth_token = ""
+# Allowed CORS origins for mobile WebViews / remote web clients ("*" = any origin; header auth, no cookies).
+cors_origins = ["*"]
+
+[platform]
+# Host architecture override: "auto" detects via platform.machine() -> x86_64 | aarch64.
+arch = "auto"
+# Voice backend routing: "local" = nucbox-voice on this host, "remote" = proxy to voice.host:voice_port, "off" = disabled.
+voice_backend_mode = "local"
+# Local voice CPU threads (0 = auto: up to 4 on x86_64, leaves 1 core free on 4-core Pi 5 aarch64).
+voice_cpu_threads = 0
+# Reserved Hailo-8/8L AI Kit hook for Pi 5 (PS4 Pro remains the primary LLM inference node).
+hailo_enabled = false
+hailo_device = "/dev/hailo0"
 
 [voice]
 # Local NucBox Neural Voice Backend (Parakeet TDT 0.6B v3 INT8 STT + Kokoro ONNX Fast CPU TTS + Chatterbox Multilingual TTS)

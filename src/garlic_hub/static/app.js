@@ -69,6 +69,7 @@
     tts_voice: "piper:auto_bilingual",
     tts_buffer_pct: 75,
     ptt_auto_send: false,
+    chat_mode: "chat",
   };
 
   const TTS_STORAGE_KEY = "garlic_tts_queue_state";
@@ -282,6 +283,7 @@
     document.body.classList.toggle("phosphor-glow", Boolean(p.phosphor_glow && !p.low_resource_mode));
     document.body.classList.toggle("compact-density", Boolean(p.compact_density));
     document.body.classList.toggle("low-resource", Boolean(p.low_resource_mode));
+    syncForgeModeUi(p.chat_mode);
 
     try {
       localStorage.setItem("garlic_ui_prefs", JSON.stringify(p));
@@ -309,6 +311,27 @@
     }
     state.savePrefsTimer = setTimeout(send, 180);
     return Promise.resolve();
+  }
+
+  function syncForgeModeUi(mode) {
+    const isForge = mode === "forge_code";
+    const pill = $("#btn-forge-mode");
+    if (pill) {
+      pill.textContent = isForge ? "FORGE-CODE: ON" : "FORGE-CODE: OFF";
+      pill.setAttribute("aria-pressed", isForge ? "true" : "false");
+    }
+    const tgl = $("#tgl-forge-code");
+    if (tgl) tgl.checked = isForge;
+  }
+
+  function setChatMode(mode, persist = true) {
+    const next = mode === "forge_code" ? "forge_code" : "chat";
+    const changed = state.prefs.chat_mode !== next;
+    state.prefs.chat_mode = next;
+    syncForgeModeUi(next);
+    if (persist && changed) {
+      persistUiPrefs({ chat_mode: next }, true);
+    }
   }
 
   function renderPresetCards() {
@@ -392,6 +415,7 @@
     setChk("tgl-compact-density", p.compact_density);
     setChk("tgl-low-resource", p.low_resource_mode);
     setChk("tgl-telemetry-enabled", state.telemetryEnabled);
+    setChk("tgl-forge-code", p.chat_mode === "forge_code");
 
     renderPresetCards();
   }
@@ -442,6 +466,15 @@
     $("#tgl-telemetry-enabled")?.addEventListener("change", (e) =>
       setTelemetryPower(e.target.checked)
     );
+    $("#tgl-forge-code")?.addEventListener("change", (e) => {
+      setChatMode(e.target.checked ? "forge_code" : "chat");
+      toast(e.target.checked ? "FORGE-CODE mode engaged (temp=0.15, top_p=0.85)." : "Chat mode restored.");
+    });
+    $("#btn-forge-mode")?.addEventListener("click", () => {
+      const next = state.prefs.chat_mode === "forge_code" ? "chat" : "forge_code";
+      setChatMode(next);
+      toast(next === "forge_code" ? "FORGE-CODE mode engaged (temp=0.15, top_p=0.85)." : "Chat mode restored.");
+    });
 
     $("#btn-export-theme")?.addEventListener("click", () => {
       const blob = new Blob([JSON.stringify(state.prefs, null, 2)], { type: "application/json" });
@@ -1076,6 +1109,11 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
     const clean = (text || "").trim();
     if (!clean || state.chatAbortController) return;
 
+    if (/^(\/forge\b|forge mode\b)/i.test(clean) && state.prefs.chat_mode !== "forge_code") {
+      setChatMode("forge_code");
+      toast("FORGE-CODE trigger detected — mode locked to forge_code.");
+    }
+
     state.messages.push({ role: "user", content: clean });
     renderChatMessages();
 
@@ -1114,6 +1152,7 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
           thread_id: state.activeThreadId,
           title: state.activeTitle,
           messages: state.messages,
+          mode: state.prefs.chat_mode === "forge_code" ? "forge_code" : "chat",
           tools_enabled: Boolean($("#chk-enable-tools")?.checked ?? true),
           thinking_enabled: Boolean($("#chk-enable-thinking")?.checked ?? true),
         }),
@@ -1150,6 +1189,7 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
 
           if (evt.type === "ps4_status" && evt.ps4) {
             updatePs4Ui(evt.ps4);
+            if (evt.mode) setChatMode(evt.mode, false);
             finalModel = evt.ps4.active_model_id || finalModel;
             const mSpan = liveCard.querySelector("#live-msg-model");
             if (mSpan) mSpan.textContent = `PS4 :: ${finalModel}`;

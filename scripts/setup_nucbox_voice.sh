@@ -14,10 +14,16 @@ VOICE_HOST="${NUCBOX_VOICE_HOST:-127.0.0.1}"
 VOICE_PORT="${NUCBOX_VOICE_PORT:-8788}"
 MODELS_DIR="${VOICE_VENV}/models"
 VOICES_DIR="${VOICE_VENV}/voices"
+ARCH="$(uname -m)"
+case "${ARCH}" in
+  x86_64|amd64)  ARCH="x86_64" ;;
+  aarch64|arm64) ARCH="aarch64" ;;
+esac
 
 echo "======================================================================"
 echo " NucBox Local Neural Voice Backend Setup (${VOICE_HOST}:${VOICE_PORT})"
 echo " Target Venv : ${VOICE_VENV}"
+echo " Host Arch   : ${ARCH}"
 echo "======================================================================"
 
 for bin in python3 ffmpeg; do
@@ -48,6 +54,21 @@ mkdir -p "${MODELS_DIR}" "${VOICES_DIR}"
 
 cp -f "${SCRIPT_DIR}/voice/voice_server.py" "${VOICE_VENV}/voice_server.py"
 chmod +x "${VOICE_VENV}/voice_server.py"
+
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+VOICE_CPU_THREADS="${NUCBOX_VOICE_CPU_THREADS:-}"
+if [[ -z "${VOICE_CPU_THREADS}" && -x "${REPO_ROOT}/.venv/bin/python" ]]; then
+  VOICE_CPU_THREADS="$("${REPO_ROOT}/.venv/bin/python" -c 'from garlic_hub.config import ConfigManager; print(ConfigManager().voice_cpu_threads)' 2>/dev/null || true)"
+fi
+if [[ -z "${VOICE_CPU_THREADS}" ]]; then
+  if [[ "${ARCH}" == "aarch64" ]]; then
+    CORES="$(nproc 2>/dev/null || echo 4)"
+    VOICE_CPU_THREADS="$(( CORES > 1 ? (CORES - 1 < 3 ? CORES - 1 : 3) : 1 ))"
+  else
+    VOICE_CPU_THREADS="4"
+  fi
+fi
+echo "[OK] Voice CPU thread budget: ${VOICE_CPU_THREADS} (arch=${ARCH})"
 
 # Download Kokoro-82M v1.0 INT8 ONNX & voices
 if [[ ! -s "${MODELS_DIR}/kokoro-v1.0.int8.onnx" ]]; then
@@ -122,6 +143,7 @@ Environment=PYTHONUNBUFFERED=1
 Environment="PATH=${VOICE_VENV}/bin:${HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin"
 Environment=NUCBOX_VOICE_HOST=${VOICE_HOST}
 Environment=NUCBOX_VOICE_PORT=${VOICE_PORT}
+Environment=NUCBOX_VOICE_CPU_THREADS=${VOICE_CPU_THREADS}
 ExecStart=${VOICE_VENV}/bin/uvicorn voice_server:app --host ${VOICE_HOST} --port ${VOICE_PORT} --log-level info
 Restart=always
 RestartSec=3

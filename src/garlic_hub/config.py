@@ -14,6 +14,8 @@ from typing import Any
 
 import tomli_w
 
+from platform_adapters import detect_platform, normalize_arch, recommended_voice_threads
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG_PATH = REPO_ROOT / "config" / "default.toml"
 DEFAULT_MODELS_PATH = REPO_ROOT / "config" / "models.toml"
@@ -95,6 +97,7 @@ DEFAULT_UI_PREFS: dict[str, Any] = {
     "tts_voice": "piper:auto_bilingual",
     "tts_buffer_pct": 75,
     "ptt_auto_send": False,
+    "chat_mode": "chat",
 }
 
 
@@ -158,6 +161,13 @@ class ConfigManager:
         if os.environ.get("GARLIC_VOICE_PORT"):
             merged["voice"]["port"] = int(os.environ["GARLIC_VOICE_PORT"])
             merged["server"]["voice_port"] = int(os.environ["GARLIC_VOICE_PORT"])
+        merged.setdefault("platform", {})
+        if os.environ.get("GARLIC_HOST_ARCH"):
+            merged["platform"]["arch"] = os.environ["GARLIC_HOST_ARCH"]
+        if os.environ.get("GARLIC_VOICE_BACKEND_MODE"):
+            merged["platform"]["voice_backend_mode"] = os.environ["GARLIC_VOICE_BACKEND_MODE"]
+        if os.environ.get("GARLIC_VOICE_CPU_THREADS"):
+            merged["platform"]["voice_cpu_threads"] = int(os.environ["GARLIC_VOICE_CPU_THREADS"])
 
         self.data = merged
 
@@ -196,6 +206,30 @@ class ConfigManager:
     @property
     def ps4_v1_url(self) -> str:
         return f"{self.ps4_root_url}/v1"
+
+    @property
+    def host_arch(self) -> str:
+        configured = str(self.data.get("platform", {}).get("arch", "auto")).strip().lower()
+        if configured and configured != "auto":
+            return normalize_arch(configured)
+        return normalize_arch()
+
+    @property
+    def is_arm64(self) -> bool:
+        return self.host_arch == "aarch64"
+
+    @property
+    def voice_backend_mode(self) -> str:
+        mode = str(self.data.get("platform", {}).get("voice_backend_mode", "local")).strip().lower()
+        return mode if mode in ("local", "remote", "off") else "local"
+
+    @property
+    def voice_cpu_threads(self) -> int:
+        raw = int(self.data.get("platform", {}).get("voice_cpu_threads", 0) or 0)
+        if raw > 0:
+            return raw
+        caps = detect_platform()
+        return recommended_voice_threads(self.is_arm64, caps.is_raspberry_pi, caps.cpu_cores)
 
     @property
     def voice_host(self) -> str:
@@ -346,6 +380,8 @@ class ConfigManager:
     def save_ui_prefs(self, patch: dict[str, Any]) -> dict[str, Any]:
         prefs = self.load_ui_prefs()
         prefs.update(patch)
+        if prefs.get("chat_mode") not in ("chat", "forge_code"):
+            prefs["chat_mode"] = "chat"
         self.ui_prefs_path.write_text(json.dumps(prefs, indent=2), encoding="utf-8")
         return prefs
 

@@ -117,6 +117,22 @@ flowchart LR
 - **Log Rotation:** `install.sh` / `setup_nucbox_voice.sh` install `/etc/logrotate.d/garlic-llm` (7 daily compressed generations, `copytruncate`) for `garlic-hub.log`, `voice_server.log`, and `afterglow.log`, so the systemd `append:` logs no longer grow without bound.
 - **Clean Shutdown & Quiet Logs:** The hub unit's `TimeoutStopSec` is raised to 30s so SSE-heavy stops no longer fail with `Failed with result 'timeout'`, the unit now honors a custom `--port`, and the UI's 12s `/api/ps4/status` poll is silenced from the access log to keep it actionable.
 
+### 8. FORGE-CODE Mode, Tool Hygiene & Protected Paths (v1.3.0)
+
+- **Sticky `FORGE-CODE` Engineering Mode:** Toggle **`FORGE-CODE`** in the Chat subbar pill or **Deep Settings → Chat & Code Generation Modes**, send `"mode": "forge_code"` via `/api/chat/stream`, or trigger it with `/forge <task>` / voice **"forge mode \<task\>"**. It clamps `temperature=0.15` / `top_p=0.85` and appends a strict zero-prose, `write_file`-first contract while keeping the system prompt byte-identical across turns for PS4 KV-cache reuse. Selecting `"mode": "chat"` cleanly exits forge mode on subsequent turns.
+- **`run_shell` Echo Cap:** Large heredocs and multi-line commands are echoed back to the model capped at **2 lines / 200 chars** (`$ <cmd_echo> ...`), leaving the full 520-word tool budget for actual stdout/stderr while still executing the full command.
+- **Protected-Path Safety Guards:** `shell_command_blocked_reason()` now blocks destructive writes/deletes (`rm`, `mv`, `dd`, redirections, `sed -i`, `chmod`, mutating `sqlite3`, etc.) against **`/etc`**, **`/var/cache/debconf`**, **`garlic-llm/models`**, and **`Desktop/memory/rag.db`** while allowing read-only inspection and `mem.py` / `prune_tmp.py` maintenance. `write_file` also refuses to overwrite system paths, model weights, or the live SQLite `rag.db`.
+- **Tmp Overflow Pruning:** `scripts/memory_tools/prune_tmp.py` (deployed to `~/Desktop/memory/prune_tmp.py`) prunes stale `tmp/run_shell_*` files older than 24h (`--dry-run`, `--hours`, `--dir` supported).
+
+### 9. Multi-Arch Hooks (Raspberry Pi 5 Trixie) & Native Android API (v1.3.0)
+
+- **Architecture-Aware Platform Layer:** `platform_adapters.normalize_arch()` and `[platform]` config (`arch`, `voice_backend_mode = "local"|"remote"|"off"`, `voice_cpu_threads`, `hailo_enabled`, `hailo_device`) keep x86_64 Debian 13 (NucBox) as the primary target while making a **16 GB Raspberry Pi 5 on Raspberry Pi OS Trixie (`aarch64`)** a drop-in control plane:
+  - System Chromium `executable_path` + `--disable-dev-shm-usage` for Playwright on ARM64.
+  - Dynamic `gl-lan` interface discovery (`eth0`/`end0` on Pi 5 vs `enp1s0` on NucBox).
+  - 3-thread Cortex-A76 voice CPU budget (`NUCBOX_VOICE_CPU_THREADS`) and automatic Low-Resource UI default on Pi.
+  - Full guide: [**docs/ARM64_PI5_PORT.md**](docs/ARM64_PI5_PORT.md).
+- **Mobile-Ready Backend & Contract:** Configurable CORS (`[server] cors_origins`, `X-Garlic-Token` header + `OPTIONS` preflight support), new **`GET /api/mobile/bootstrap`** (active PS4 model, `chat`/`forge_code` modes, voice readiness, hub version, endpoint map) and **`GET /api/models`**, plus documented SSE event schemas and the Voice-to-FORGE flow in [**docs/ANDROID_API_CONTRACT.md**](docs/ANDROID_API_CONTRACT.md).
+
 ---
 
 ## Quickstart (Debian 13 Trixie x86_64)
@@ -156,7 +172,9 @@ garlic-llm/
 │   ├── models.toml             # Model-agnostic dynamic defaults & per-model profile schema
 │   └── providers.json          # Maintainable selectors for Kimi, Gemini & Grok web escalation
 ├── docs/
-│   ├── PORTING.md              # Raspberry Pi 5 ARM64, Pixel 8 Pro & Pixel 9 Pro XL (GrapheneOS)
+│   ├── ARM64_PI5_PORT.md       # Raspberry Pi 5 (16 GB) Raspberry Pi OS Trixie ARM64 drop-in port guide
+│   ├── ANDROID_API_CONTRACT.md # Native Android REST/SSE/voice API schemas, auth & LAN networking
+│   ├── PORTING.md              # Cross-platform porting overview (Pi 5, Pixel 8 Pro & Pixel 9 Pro XL GrapheneOS)
 │   ├── TROUBLESHOOTING.md      # LAN, model hot-swap, PEP 668, Playwright & AGY diagnostics
 │   └── UPSTREAM_PS4_CONSOLE.md # Original upstream PS4 Garlic LLM documentation
 ├── pc/
@@ -170,6 +188,7 @@ garlic-llm/
 │   ├── voice/voice_server.py   # Reference FastAPI neural STT + tri-engine CPU TTS server deployed to ~/nucbox-voice/
 │   ├── configure.sh            # Interactive & CLI-flag configuration wizard
 │   ├── doctor.sh               # Comprehensive stack health & connectivity checker
+│   ├── memory_tools/           # mem.py, fetch_research.py, sync_github.py & prune_tmp.py (24h tmp reaper)
 │   ├── sync_ps4_models.py      # Non-destructive PS4 Pro model roster & GoldHEN FTP (:2121) / USB sync CLI
 │   └── uninstall.sh            # Clean removal (preserves ~/Desktop/memory by default)
 ├── src/
@@ -183,6 +202,9 @@ garlic-llm/
 
 ## Further Documentation
 
+- [**Changelog**](CHANGELOG.md)
+- [**Raspberry Pi 5 Trixie (ARM64) Drop-In Port Guide**](docs/ARM64_PI5_PORT.md)
+- [**Android Native Client API Contract**](docs/ANDROID_API_CONTRACT.md)
 - [**Cross-Platform Porting Guide (Raspberry Pi 5, Pixel 8 Pro & Pixel 9 Pro XL GrapheneOS)**](docs/PORTING.md)
 - [**Troubleshooting & Operations Guide**](docs/TROUBLESHOOTING.md)
 - [**Upstream PS4 Console Build & Usage Guide**](docs/UPSTREAM_PS4_CONSOLE.md)

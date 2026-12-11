@@ -347,6 +347,14 @@ body.no-carbon .carbon-bar {
   font-size: 0.82em;
 }
 
+.crt-btn.mode-pill[aria-pressed="true"] {
+  border-color: var(--warn-amber);
+  color: var(--warn-amber);
+  background: rgba(255, 176, 0, 0.14);
+  box-shadow: 0 0 8px rgba(255, 176, 0, 0.3);
+  font-weight: 700;
+}
+
 .crt-input,
 .crt-select,
 .crt-textarea {

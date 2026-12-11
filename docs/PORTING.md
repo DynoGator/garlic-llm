@@ -8,6 +8,8 @@ All platforms connect over your local network to the **PS4 Pro's OpenAI-compatib
 
 ## 1. Raspberry Pi 5 (Raspberry Pi OS Trixie — ARM64)
 
+> **See the dedicated [Raspberry Pi 5 Trixie Drop-In Port Guide](ARM64_PI5_PORT.md)** for the full v1.3.0+ architecture audit, dynamic `gl-lan` interface setup, system-Chromium `executable_path` hook, 3-thread Cortex-A76 voice budget, systemd lingering, and remote-voice routing.
+
 The Raspberry Pi 5 (4 GB / 8 GB / 16 GB) makes an ideal low-power, always-on companion Control Plane wired directly to the same Gigabit switch or travel router as your PS4 Pro.
 
 ### Step-by-Step Setup on Raspberry Pi OS (Debian 13 Trixie ARM64)

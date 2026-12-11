@@ -19,6 +19,7 @@ from urllib.parse import unquote
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -67,6 +68,40 @@ ANSWER_ROUND_INSTRUCTION = (
     "Tool use is closed for this turn. Write the findings report now from the tool results already "
     "in the conversation. Be specific. Do not emit tool calls, XML tags, or further diagnostic commands."
 )
+CHAT_MODES = ("chat", "forge_code")
+FORGE_MODE_PREFIXES = ("/forge", "forge mode")
+FORGE_CODE_SYSTEM_SUFFIX = (
+    "\n\n## FORGE-CODE MODE (STRICT)\n"
+    "- Zero conversational filler, greetings, or explanations.\n"
+    "- Prefer `write_file` and `read_file` over `run_shell` heredocs.\n"
+    "- Verify code/commands before reporting.\n"
+    "- Final reply must be ONLY one of: `Task complete.` + brief usage command, "
+    "or `Not feasible: <reason>. Alternative: <option>?`"
+)
+
+
+def resolve_chat_mode(body: dict[str, Any], messages: list[dict[str, Any]]) -> str:
+    """Resolve 'chat' vs 'forge_code'.
+
+    Explicit body['mode'] == 'forge_code' always engages forge mode. An explicit
+    'chat' selection lets the operator leave forge mode on later turns while still
+    honoring a fresh '/forge ...' or voice 'forge mode ...' command on the latest
+    user message. Clients that omit 'mode' (or pass 'auto') get sticky forge mode
+    across the session history.
+    """
+    explicit = str(body.get("mode") or "").strip().lower()
+    if explicit == "forge_code":
+        return "forge_code"
+    user_texts = [
+        str(m.get("content") or "").lstrip().lower()
+        for m in messages
+        if m.get("role") == "user" and isinstance(m.get("content"), str)
+    ]
+    if user_texts and user_texts[-1].startswith(FORGE_MODE_PREFIXES):
+        return "forge_code"
+    if explicit not in CHAT_MODES and any(t.startswith(FORGE_MODE_PREFIXES) for t in user_texts):
+        return "forge_code"
+    return "chat"
 
 
 def _append_unprefixed_instruction(messages: list[dict[str, Any]], instruction: str) -> list[dict[str, Any]]:
@@ -237,7 +272,7 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
     @app.middleware("http")
     async def lan_token_guard(request: Request, call_next: Any) -> Response:
         token = _configured_auth_token()
-        if not token:
+        if not token or request.method == "OPTIONS":
             return await call_next(request)
         path = request.url.path
         if path in ("/", "/manifest.json", "/api/health") or path.startswith("/static"):
@@ -249,6 +284,22 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
             status_code=401,
             content={"detail": "LAN auth token required. Pass the X-Garlic-Token header or ?token= query param."},
         )
+
+    raw_origins = cfg.data.get("server", {}).get("cors_origins", ["*"])
+    if isinstance(raw_origins, str):
+        cors_origins = [o.strip() for o in raw_origins.split(",") if o.strip()] or ["*"]
+    elif isinstance(raw_origins, list):
+        cors_origins = [str(o).strip() for o in raw_origins if str(o).strip()] or ["*"]
+    else:
+        cors_origins = ["*"]
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=cors_origins,
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
+        expose_headers=["X-Voice-Engine", "X-Voice-Id", "X-Voice-Language", "X-Synthesis-Ms"],
+    )
 
     if STATIC_DIR.is_dir():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -290,6 +341,114 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
         return {
             "capabilities": caps.to_dict(),
             "accelerator": accel.status(),
+            "host_arch": cfg.host_arch,
+            "voice_backend_mode": cfg.voice_backend_mode,
+            "voice_cpu_threads": cfg.voice_cpu_threads,
+        }
+
+    async def _fetch_voice_health() -> dict[str, Any]:
+        if cfg.voice_backend_mode == "off":
+            return {"online": False, "disabled": True, "url": cfg.voice_root_url, "error": "voice_backend_mode=off"}
+        target = f"{cfg.voice_root_url}/health"
+        try:
+            client = _get_voice_client()
+            resp = await client.get(target, timeout=httpx.Timeout(2.5, connect=1.2))
+            if resp.status_code == 200:
+                payload = resp.json() if resp.content else {}
+                return {"online": True, "url": cfg.voice_root_url, **payload}
+            return {"online": False, "url": cfg.voice_root_url, "error": f"HTTP {resp.status_code}"}
+        except Exception as exc:
+            return {"online": False, "url": cfg.voice_root_url, "error": str(exc)}
+
+    @app.get("/api/mobile/bootstrap")
+    async def api_mobile_bootstrap() -> dict[str, Any]:
+        """Single lightweight handshake for native mobile clients (model, modes, voice & endpoints)."""
+        ps4_state = await ps4.probe(force=False, emit_swap_job=False)
+        voice_mode = cfg.voice_backend_mode
+        default_voice = str(cfg.data.get("voice", {}).get("default_voice", "piper:auto_bilingual"))
+        if voice_mode == "off":
+            voice_info: dict[str, Any] = {
+                "enabled": False,
+                "online": False,
+                "ready": False,
+                "mode": "off",
+                "default_voice": default_voice,
+                "tts_engines": {},
+            }
+        else:
+            vh = await _fetch_voice_health()
+            voice_info = {
+                "enabled": True,
+                "online": bool(vh.get("online")),
+                "ready": bool(vh.get("ready", vh.get("online", False))),
+                "mode": voice_mode,
+                "stt_model": vh.get("stt_model"),
+                "tts_engines": vh.get("tts_engines") or {},
+                "default_voice": default_voice,
+                "buffer_threshold_pct": vh.get(
+                    "buffer_threshold_pct", cfg.data.get("voice", {}).get("buffer_threshold_pct", 75)
+                ),
+                "error": vh.get("error"),
+            }
+        caps = detect_platform()
+        return {
+            "ok": True,
+            "hub": {
+                "name": "garlic-llm-control-plane",
+                "version": __version__,
+                "api_version": "1",
+                "auth_required": bool(_configured_auth_token()),
+                "auth_header": "X-Garlic-Token",
+            },
+            "platform": {
+                "host_arch": cfg.host_arch,
+                "distro": caps.distro,
+                "is_raspberry_pi": caps.is_raspberry_pi,
+                "voice_backend_mode": voice_mode,
+                "voice_cpu_threads": cfg.voice_cpu_threads,
+                "accelerator": caps.accelerator,
+            },
+            "ps4": {
+                "online": ps4_state["online"],
+                "busy": ps4_state["busy"],
+                "host": ps4_state["host"],
+                "port": ps4_state["port"],
+                "base_url": ps4_state["base_url"],
+                "active_model_id": ps4_state["active_model_id"],
+                "standby_models": ps4_state["standby_models"],
+                "switching_to": ps4_state["switching_to"],
+                "switch_eta_sec": ps4_state["switch_eta_sec"],
+                "context_length": ps4_state["context_length"],
+                "max_context_budget": ps4_state["max_context_budget"],
+                "tool_calling_mode": ps4_state["tool_calling_mode"],
+                "last_tps": ps4_state["last_tps"],
+                "last_cached_tokens": ps4_state["last_cached_tokens"],
+                "last_error": ps4_state["last_error"],
+            },
+            "modes": [
+                {
+                    "id": "chat",
+                    "label": "Chat",
+                    "temperature": float(ps4.active_profile.get("temperature", 0.6)),
+                    "top_p": float(ps4.active_profile.get("top_p", 0.95)),
+                },
+                {"id": "forge_code", "label": "FORGE-CODE", "temperature": 0.15, "top_p": 0.85},
+            ],
+            "active_mode": "chat",
+            "voice": voice_info,
+            "endpoints": {
+                "health": "/api/health",
+                "bootstrap": "/api/mobile/bootstrap",
+                "chat_stream": "/api/chat/stream",
+                "models": "/api/models",
+                "sessions": "/api/sessions",
+                "memory_search": "/api/memory/search",
+                "voice_health": "/api/voice/health",
+                "voices": "/v1/audio/voices",
+                "stt": "/v1/audio/transcriptions",
+                "tts": "/v1/audio/speech",
+                "telemetry_stream": "/api/telemetry/stream",
+            },
         }
 
     @app.get("/api/config")
@@ -374,6 +533,26 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
     @app.get("/api/ps4/status")
     async def api_ps4_status() -> dict[str, Any]:
         return ps4.status_dict()
+
+    @app.get("/api/models")
+    async def api_models() -> dict[str, Any]:
+        """Mobile-friendly OpenAI-style model list from the live PS4 adapter (no PS4 restart required)."""
+        st = ps4.status_dict()
+        active_id = st["active_model_id"]
+        items: list[dict[str, Any]] = []
+        for m in st["available_models"]:
+            if isinstance(m, dict) and m.get("id"):
+                items.append({**m, "loaded": str(m.get("id")) == active_id})
+        if not items and st["online"] and active_id != "disconnected":
+            items.append({"id": active_id, "object": "model", "context_length": st["context_length"], "loaded": True})
+        return {
+            "object": "list",
+            "online": st["online"],
+            "active_model_id": active_id,
+            "switching_to": st["switching_to"],
+            "standby_models": st["standby_models"],
+            "data": items,
+        }
 
     @app.post("/api/ps4/resync")
     async def api_ps4_resync() -> dict[str, Any]:
@@ -711,19 +890,19 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
     # ------------------------------------------------------------------
     @app.get("/api/voice/health")
     async def api_voice_health() -> dict[str, Any]:
-        target = f"{cfg.voice_root_url}/health"
-        try:
-            client = _get_voice_client()
-            resp = await client.get(target, timeout=httpx.Timeout(2.5, connect=1.2))
-            if resp.status_code == 200:
-                payload = resp.json() if resp.content else {}
-                return {"online": True, "url": cfg.voice_root_url, **payload}
-            return {"online": False, "url": cfg.voice_root_url, "error": f"HTTP {resp.status_code}"}
-        except Exception as exc:
-            return {"online": False, "url": cfg.voice_root_url, "error": str(exc)}
+        return await _fetch_voice_health()
 
     @app.get("/v1/audio/voices")
     async def api_voice_list() -> Response:
+        if cfg.voice_backend_mode == "off":
+            return JSONResponse(
+                {
+                    "online": False,
+                    "default_voice": str(cfg.data.get("voice", {}).get("default_voice", "piper:auto_bilingual")),
+                    "voices": [],
+                    "error": "Voice backend disabled (platform.voice_backend_mode=off)",
+                }
+            )
         target = f"{cfg.voice_root_url}/v1/audio/voices"
         default_v = str(cfg.data.get("voice", {}).get("default_voice", "piper:auto_bilingual"))
         try:
@@ -763,6 +942,8 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
 
     @app.post("/v1/audio/transcriptions")
     async def api_voice_transcriptions(request: Request) -> Response:
+        if cfg.voice_backend_mode == "off":
+            raise HTTPException(status_code=503, detail="Voice backend disabled (platform.voice_backend_mode=off)")
         target = f"{cfg.voice_root_url}/v1/audio/transcriptions"
         raw_body = await request.body()
         if not raw_body:
@@ -805,6 +986,8 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
 
     @app.post("/v1/audio/speech")
     async def api_voice_speech(request: Request) -> Response:
+        if cfg.voice_backend_mode == "off":
+            raise HTTPException(status_code=503, detail="Voice backend disabled (platform.voice_backend_mode=off)")
         target = f"{cfg.voice_root_url}/v1/audio/speech"
         try:
             body = await request.json()
@@ -910,8 +1093,8 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
                 "pass header `X-Garlic-Token: $GARLIC_HUB_TOKEN` (exported in the run_shell environment).\n"
             )
         header += (
-            f"After at most one diagnostic tool batch, stop calling tools and write the findings. "
-            f"A request to check or report is read-only: do not change files."
+            "After at most one diagnostic tool batch, stop calling tools and write the findings. "
+            "A request to check or report is read-only: do not change files."
         )
         if json_fallback:
             header += "\n\n" + build_json_fallback_tool_prompt(OPENAI_TOOLS_SCHEMA)
@@ -951,9 +1134,12 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
         if not raw_messages:
             raise HTTPException(status_code=400, detail="messages array cannot be empty")
 
+        chat_mode = resolve_chat_mode(body, raw_messages)
+
         async def _event_stream() -> AsyncIterator[str]:
             persisted_messages: list[dict[str, Any]] = [dict(m) for m in raw_messages]
             last_user_msg = str(persisted_messages[-1].get("content") or "").strip()
+            forge_mode = chat_mode == "forge_code"
 
             # Direct /agy <task> slash-command shortcut (works even if PS4 is offline)
             if last_user_msg.lower().startswith("/agy "):
@@ -980,7 +1166,7 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
 
             # Auto-probe PS4 Pro to catch any live hot-swapped model without restarting server
             ps4_state = await ps4.probe(force=False, emit_swap_job=True)
-            yield _sse_pack({"type": "ps4_status", "ps4": ps4_state})
+            yield _sse_pack({"type": "ps4_status", "mode": chat_mode, "ps4": ps4_state})
 
             if not ps4_state["online"]:
                 err_msg = (
@@ -1049,6 +1235,8 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
                         profile,
                         json_fallback=use_json_fallback,
                     )
+                    if forge_mode:
+                        sys_prompt += FORGE_CODE_SYSTEM_SUFFIX
                     conv_msgs = [m for m in working_msgs if m.get("role") != "system"]
                     if close_tools:
                         conv_msgs = _append_unprefixed_instruction(conv_msgs, ANSWER_ROUND_INSTRUCTION)
@@ -1071,6 +1259,7 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
                     yield _sse_pack(
                         {
                             "type": "context_meter",
+                            "mode": chat_mode,
                             "used": est_used,
                             "budget": profile["max_context_budget"],
                             "context_length": profile["context_length"],
@@ -1083,8 +1272,8 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
                         "messages": trimmed_msgs,
                         "stream": True,
                         "stream_options": {"include_usage": True},
-                        "temperature": temperature,
-                        "top_p": float(profile.get("top_p", 0.95)),
+                        "temperature": 0.15 if forge_mode else temperature,
+                        "top_p": 0.85 if forge_mode else float(profile.get("top_p", 0.95)),
                         "max_tokens": max_out,
                         # Ignored by garlic-llm's C parser. Prefix reuse is exact token match.
                         "cache_prompt": True,
@@ -1286,6 +1475,7 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
                     yield _sse_pack(
                         {
                             "type": "metrics",
+                            "mode": chat_mode,
                             "tps": tps,
                             "ttft_ms": ttft_ms,
                             "chunks": chunk_count,

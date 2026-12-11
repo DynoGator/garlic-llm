@@ -299,6 +299,7 @@ class BrowserEscalationService:
                     "Use lightweight fetch_url or run scripts/install.sh on Debian/ARM64."
                 ),
             }
+        chrome_bin = _find_chromium_executable()
 
         if self._login_window_running():
             return {
@@ -338,9 +339,10 @@ class BrowserEscalationService:
                         self.telemetry.append_log(job.job_id, f"[BROWSER] Launching persistent context (headless={headless})...")
                         ctx = await p.chromium.launch_persistent_context(
                             user_data_dir=str(self.cfg.browser_profile_dir),
+                            executable_path=chrome_bin,
                             headless=headless,
                             viewport={"width": 1366, "height": 820},
-                            args=["--disable-blink-features=AutomationControlled"],
+                            args=["--disable-blink-features=AutomationControlled", "--disable-dev-shm-usage"],
                         )
                         browser_to_close = ctx
 
@@ -436,6 +438,7 @@ class BrowserEscalationService:
         caps = detect_platform()
         if not (caps.has_playwright_pkg and caps.has_chromium_binary):
             return {"ok": False, "error": "Playwright Chromium unavailable", "results": []}
+        chrome_bin = _find_chromium_executable()
 
         lim = max(1, min(10, int(limit)))
         headless = bool(self.cfg.data["browser"].get("headless_for_tools", True))
@@ -461,8 +464,9 @@ class BrowserEscalationService:
 
             async with async_playwright() as p:
                 browser = await p.chromium.launch(
+                    executable_path=chrome_bin,
                     headless=headless,
-                    args=["--disable-blink-features=AutomationControlled"],
+                    args=["--disable-blink-features=AutomationControlled", "--disable-dev-shm-usage"],
                 )
                 try:
                     context = await browser.new_context(
@@ -692,6 +696,7 @@ class BrowserEscalationService:
             msg = "Playwright Chromium is unavailable on this host; cannot run browser LLM delegation."
             self.telemetry.finish_job(job.job_id, status="FAILED", exit_code=127, summary_line=msg)
             return {"ok": False, "provider": p_key, "error": msg, "job_id": job.job_id}
+        chrome_bin = _find_chromium_executable()
 
         if self._login_window_running():
             msg = (
@@ -717,9 +722,10 @@ class BrowserEscalationService:
                     else:
                         ctx = await p.chromium.launch_persistent_context(
                             user_data_dir=str(self.cfg.browser_profile_dir),
+                            executable_path=chrome_bin,
                             headless=headless,
                             viewport={"width": 1366, "height": 860},
-                            args=["--disable-blink-features=AutomationControlled"],
+                            args=["--disable-blink-features=AutomationControlled", "--disable-dev-shm-usage"],
                         )
                         browser_to_close = ctx
 

@@ -258,6 +258,7 @@
                 <div class="context-meter-fill" id="context-meter-fill"></div>
               </div>
               <span class="muted-label" id="tool-mode-badge">Tools: auto</span>
+              <button type="button" class="crt-btn small mode-pill" id="btn-forge-mode" aria-pressed="false" title="Toggle FORGE-CODE mode: zero-prose, write_file-first, temp=0.15, top_p=0.85 (also triggered by /forge or voice 'forge mode')">FORGE-CODE: OFF</button>
             </div>
           </div>
 
@@ -662,6 +663,17 @@
               <button type="button" class="crt-btn danger" id="btn-reset-theme">Reset to Carbon CRT Defaults</button>
             </div>
             <p class="muted-label" style="margin:0;">Select this sample line with your cursor to verify red text-only selection highlight (#FF1E2D, transparent background).</p>
+          </div>
+
+          <div class="glass-panel panel-card">
+            <h3 class="panel-title">Chat &amp; Code Generation Modes</h3>
+            <label><input type="checkbox" id="tgl-forge-code" /> Enable FORGE-CODE Mode (zero-prose engineering contract)</label>
+            <p class="muted-label" style="margin:6px 0 0 0;">
+              Sends <code>"mode": "forge_code"</code> (vs <code>"chat"</code>) in <code>/api/chat/stream</code>, clamps
+              <code>temperature=0.15</code> / <code>top_p=0.85</code>, and appends a strict zero-prose,
+              <code>write_file</code>-first contract while keeping the system prompt byte-identical for PS4 KV-cache reuse.
+              Typing <code>/forge ...</code> or dictating <code>"forge mode ..."</code> also engages it; use the Chat header pill or this toggle to switch back to Chat.
+            </p>
           </div>
 
           <div class="glass-panel panel-card">

@@ -39,7 +39,7 @@ fail() { echo -e "  ${C_RED}[FAIL]${C_RESET} $*" >&2; exit 1; }
 trap 'echo -e "\n  ${C_RED}[FAIL]${C_RESET} Installer aborted on line ${LINENO}. Run bash scripts/doctor.sh for diagnostics." >&2' ERR
 
 echo "======================================================================"
-echo " Garlic LLM Host Control Plane — Automated Installer (v1.2.0)"
+echo " Garlic LLM Host Control Plane — Automated Installer (v1.3.0)"
 echo " Repository : ${REPO_ROOT}"
 echo " Config Dir : ${CONFIG_DIR}"
 echo " Memory Dir : ${DEFAULT_LLM_HOME}"
@@ -50,16 +50,25 @@ echo "======================================================================"
 # ------------------------------------------------------------------------------
 step 1 "Checking host architecture, OS, and Python runtime..."
 ARCH="$(uname -m)"
+case "${ARCH}" in
+  x86_64|amd64)  ARCH="x86_64" ;;
+  aarch64|arm64) ARCH="aarch64" ;;
+  *) warn "Untested architecture '${ARCH}' — continuing with portable pure-Python/ARM fallbacks." ;;
+esac
 IS_TERMUX=0
 if [[ -n "${TERMUX_VERSION:-}" ]] || [[ "${PREFIX:-}" == *"com.termux"* ]]; then
   IS_TERMUX=1
+fi
+IS_PI=0
+if [[ -r /proc/device-tree/model ]] && tr -d '\0' < /proc/device-tree/model | grep -qi "raspberry pi"; then
+  IS_PI=1
 fi
 
 command -v python3 >/dev/null 2>&1 || fail "python3 is required (Python 3.11+)."
 PY_VER="$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
 PY_OK="$(python3 -c 'import sys; print(int(sys.version_info >= (3, 11)))')"
 [[ "${PY_OK}" == "1" ]] || fail "Python >= 3.11 required (found ${PY_VER})."
-ok "Detected arch=${ARCH}, Python=${PY_VER}, Termux=${IS_TERMUX}"
+ok "Detected arch=${ARCH} (pi=${IS_PI}), Python=${PY_VER}, Termux=${IS_TERMUX}"
 
 # ------------------------------------------------------------------------------
 # STEP 2/9: PEP 668 Isolated Virtual Environment (.venv)
@@ -90,7 +99,9 @@ if [[ "${IS_TERMUX}" -eq 1 ]]; then
 elif [[ "${SKIP_PLAYWRIGHT_BROWSERS}" -eq 1 ]]; then
   warn "Skipped Playwright Chromium download (--skip-browsers)."
 else
-  if "${VENV_DIR}/bin/playwright" install chromium >/dev/null 2>&1; then
+  if [[ "${ARCH}" == "aarch64" ]] && { command -v chromium >/dev/null 2>&1 || command -v chromium-browser >/dev/null 2>&1; }; then
+    ok "System Chromium binary detected on PATH ($(command -v chromium 2>/dev/null || command -v chromium-browser)) — used via executable_path on ARM64"
+  elif "${VENV_DIR}/bin/playwright" install chromium >/dev/null 2>&1; then
     ok "Playwright Chromium browser installed and verified"
   elif command -v chromium >/dev/null 2>&1 || command -v chromium-browser >/dev/null 2>&1; then
     ok "System Chromium binary detected on PATH"
@@ -108,8 +119,12 @@ chmod 700 "${CONFIG_DIR}" "${CONFIG_DIR}/browser_profile" || true
 "${VENV_DIR}/bin/python" -c "
 from pathlib import Path
 from garlic_hub.config import ConfigManager
+from platform_adapters import detect_platform
 cfg = ConfigManager(Path('${CONFIG_DIR}'))
-print('PS4 target:', cfg.ps4_root_url)
+caps = detect_platform()
+if not cfg.ui_prefs_path.is_file() and caps.recommended_low_resource_ui:
+    cfg.save_ui_prefs({'low_resource_mode': True})
+print('PS4 target:', cfg.ps4_root_url, '| arch:', cfg.host_arch, '| voice_threads:', cfg.voice_cpu_threads)
 " >/dev/null
 ok "Configuration & persistent Chromium profile directory ready (${CONFIG_DIR})"
 
@@ -118,7 +133,7 @@ ok "Configuration & persistent Chromium profile directory ready (${CONFIG_DIR})"
 # ------------------------------------------------------------------------------
 step 6 "Verifying persistent memory directories & SQLite FTS5 index (${DEFAULT_LLM_HOME})..."
 mkdir -p "${DEFAULT_LLM_HOME}"/{current_events,research_breakthroughs,technical_docs,sessions,tmp/screenshots}
-for helper in mem.py fetch_research.py sync_github.py; do
+for helper in mem.py fetch_research.py sync_github.py prune_tmp.py; do
   if [[ ! -f "${DEFAULT_LLM_HOME}/${helper}" && -f "${REPO_ROOT}/scripts/memory_tools/${helper}" ]]; then
     cp -f "${REPO_ROOT}/scripts/memory_tools/${helper}" "${DEFAULT_LLM_HOME}/${helper}"
     chmod +x "${DEFAULT_LLM_HOME}/${helper}"
@@ -200,10 +215,14 @@ notify_user() {
 
 log_msg "=== Starting Garlic LLM Control Plane Stack ==="
 
-# 1. Activate dedicated PS4 LAN profile (gl-lan on enp1s0) if configured on this host
+# 1. Activate dedicated PS4 LAN profile (gl-lan) on its bound interface (enp1s0 on NucBox, eth0/end0 on Pi 5)
 if command -v nmcli >/dev/null 2>&1 && nmcli -t -f NAME connection show 2>/dev/null | grep -qx "gl-lan"; then
-  if ! ip -4 -br addr show dev enp1s0 2>/dev/null | grep -q "192\.168\.8\.10/"; then
-    log_msg "Activating gl-lan on enp1s0..."
+  LAN_IFACE=\$(nmcli -g connection.interface-name connection show gl-lan 2>/dev/null || true)
+  if [[ -z "\${LAN_IFACE}" || "\${LAN_IFACE}" == "--" ]]; then
+    LAN_IFACE=\$(ip -4 -o addr show 2>/dev/null | awk '/192\.168\.8\./ {print \$2; exit}')
+  fi
+  if [[ -n "\${LAN_IFACE}" ]] && ! ip -4 -br addr show dev "\${LAN_IFACE}" 2>/dev/null | grep -q "192\.168\.8\."; then
+    log_msg "Activating gl-lan on \${LAN_IFACE}..."
     nmcli connection up gl-lan >/dev/null 2>&1 || log_msg "[WARN] Could not bring up gl-lan (check Ethernet cable)."
   fi
 fi
@@ -370,6 +389,7 @@ ok "Installed ~/.local/bin/garlic-ps4-start, garlic-ps4-stop, and garlic-ps4-syn
 # STEP 8/9: Configure systemd --user Service & Desktop Icons
 # ------------------------------------------------------------------------------
 step 8 "Configuring systemd --user unit & Desktop launchers..."
+HUB_PORT="$("${VENV_DIR}/bin/python" -c "from garlic_hub.config import ConfigManager; print(ConfigManager().data['server']['port'])" 2>/dev/null || echo 8787)"
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 if [[ "${IS_TERMUX}" -eq 0 ]] && command -v systemctl >/dev/null 2>&1; then
   mkdir -p "${HOME}/.config/systemd/user"

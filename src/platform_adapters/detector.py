@@ -19,7 +19,9 @@ from typing import Any
 class PlatformCapabilities:
     os_name: str
     arch: str
+    host_arch: str
     distro: str
+    is_debian_trixie: bool
     python_version: str
     cpu_cores: int
     ram_total_mb: int
@@ -36,9 +38,28 @@ class PlatformCapabilities:
     has_sqlite_fts5: bool
     accelerator: str
     recommended_low_resource_ui: bool
+    recommended_voice_cpu_threads: int
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def normalize_arch(machine: str | None = None) -> str:
+    """Normalize uname -m / platform.machine() into canonical wheel/arch names (x86_64, aarch64, ...)."""
+    raw = (machine or platform.machine() or "").strip().lower()
+    if raw in ("x86_64", "amd64", "x64"):
+        return "x86_64"
+    if raw in ("aarch64", "arm64"):
+        return "aarch64"
+    return raw or "unknown"
+
+
+def recommended_voice_threads(is_arm64: bool, is_pi: bool, cpu_cores: int) -> int:
+    """Leave one Cortex-A76 core free on 4-core Pi 5 boards so STT/TTS never starves the hub."""
+    cores = max(1, int(cpu_cores))
+    if is_pi or is_arm64:
+        return max(1, min(3, cores - 1)) if cores > 1 else 1
+    return max(2, min(4, cores))
 
 
 class AcceleratorHook:
@@ -193,13 +214,17 @@ def detect_platform() -> PlatformCapabilities:
     )
 
     low_resource = is_termux or is_pi or (0 < ram_mb <= 4500)
+    distro = _detect_distro()
+    cores = os.cpu_count() or 1
 
     return PlatformCapabilities(
         os_name=platform.system(),
         arch=machine,
-        distro=_detect_distro(),
+        host_arch=normalize_arch(machine),
+        distro=distro,
+        is_debian_trixie="trixie" in distro.lower() or "debian 13" in distro.lower(),
         python_version=platform.python_version(),
-        cpu_cores=os.cpu_count() or 1,
+        cpu_cores=cores,
         ram_total_mb=ram_mb,
         is_x86_64=is_x86_64,
         is_arm64=is_arm64,
@@ -214,4 +239,5 @@ def detect_platform() -> PlatformCapabilities:
         has_sqlite_fts5=_check_sqlite_fts5(),
         accelerator=accel.name,
         recommended_low_resource_ui=low_resource,
+        recommended_voice_cpu_threads=recommended_voice_threads(is_arm64, is_pi, cores),
     )
