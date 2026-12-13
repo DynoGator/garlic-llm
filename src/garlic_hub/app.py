@@ -40,6 +40,7 @@ from .budget import (
     trim_conversation_to_budget,
 )
 from .config import ConfigManager, expand_path
+from .edge_node import probe_pi5_edge
 from .context_refresh import (
     CONTINUATION_FRAMING,
     AntiThrashGuard,
@@ -372,6 +373,7 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
             "telemetry_enabled": telemetry.enabled,
             "running_jobs": telemetry.running_count,
             "working_memory": wm_health,
+            "edge": {"pi5": probe_pi5_edge(cfg.data)},
         }
 
     @app.get("/api/platform")
@@ -384,6 +386,7 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
             "host_arch": cfg.host_arch,
             "voice_backend_mode": cfg.voice_backend_mode,
             "voice_cpu_threads": cfg.voice_cpu_threads,
+            "edge": {"pi5": probe_pi5_edge(cfg.data)},
         }
 
     async def _fetch_voice_health() -> dict[str, Any]:
@@ -488,8 +491,15 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
                 "stt": "/v1/audio/transcriptions",
                 "tts": "/v1/audio/speech",
                 "telemetry_stream": "/api/telemetry/stream",
+                "edge_pi5": "/api/edge/pi5",
             },
+            "edge": {"pi5": probe_pi5_edge(cfg.data)},
         }
+
+    @app.get("/api/edge/pi5")
+    async def api_edge_pi5() -> dict[str, Any]:
+        """Read-only status for the Pi 5 Hailo-8 + HackRF deck on the travel LAN."""
+        return probe_pi5_edge(cfg.data)
 
     @app.get("/api/config")
     async def api_get_config() -> dict[str, Any]:
@@ -996,7 +1006,9 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
     # ------------------------------------------------------------------
     @app.get("/api/system/status")
     async def api_system_status() -> dict[str, Any]:
-        return lifecycle.status()
+        status = lifecycle.status()
+        status["edge"] = {"pi5": probe_pi5_edge(cfg.data)}
+        return status
 
     @app.post("/api/system/doctor")
     async def api_system_doctor() -> dict[str, Any]:

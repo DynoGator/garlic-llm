@@ -107,3 +107,15 @@ temperature = 0.6
 top_p = 0.95
 max_output = 3072
 supports_thinking_kwarg = true
+
+# OS-Software Heretic fork bake (OT-Ridge edit on layers 27-62 + refusal-direction
+# removal, written into the ternary weights). Third uncensoring technique in the zoo;
+# reported KL 0.0131 (JA) / 0.0354 (EN) vs official — best capability retention.
+[profiles."Bonsai-2.5-27B-Heretic"]
+context_length = 32768
+tool_calling_mode = "auto"
+reasoning_tag = "auto"
+temperature = 0.6
+top_p = 0.95
+max_output = 3072
+supports_thinking_kwarg = true

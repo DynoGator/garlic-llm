@@ -87,6 +87,13 @@ CURATED_ROSTER: list[dict[str, Any]] = [
         "builtin": True,
         "notes": "Built-in stock 27B ternary model inside Garlic LLM 27B (PSAI00027) / Dual 1.22 PKG.",
     },
+    {
+        "id": "Bonsai-2.5-27B-Heretic",
+        "family": "27B",
+        "source": "OS-Software/Ternary-Bonsai-2.5-27B-Uncensored-Heretic-GGUF (PTQ1_0)",
+        "builtin": False,
+        "notes": "Heretic-fork OT-Ridge bake on layers 27-62 + refusal-direction removal, written into ternary weights (KL 0.013 JA / 0.035 EN, 0/400 refusals; converted with pc/variant_27b.py, built-in MTP head).",
+    },
 ]
 
 

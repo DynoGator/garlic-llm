@@ -35,6 +35,14 @@ voice_cpu_threads = 0
 hailo_enabled = false
 hailo_device = "/dev/hailo0"
 
+[edge.pi5]
+# Satellite Raspberry Pi 5 on the travel-router Wi-Fi (GL-AR750). The NucBox stays
+# the control plane. This node serves the Picto-Sight deck (Hailo-8 + HackRF).
+enabled = true
+host = "192.168.8.186"
+port = 8765
+name = "raspberrypi"
+
 [voice]
 # Local NucBox Neural Voice Backend (Parakeet TDT 0.6B v3 INT8 STT + Kokoro ONNX Fast CPU TTS + Chatterbox Multilingual TTS)
 # Runs on 127.0.0.1:8788 so Afterglow PS4 GoldHEN jailbreak host remains untouched on :8000

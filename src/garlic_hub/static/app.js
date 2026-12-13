@@ -1689,6 +1689,26 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
       if ($("#srv-arch-label")) {
         $("#srv-arch-label").textContent = `${st.platform.arch} :: ${st.platform.accelerator}`;
       }
+      const edge = st.edge?.pi5;
+      if (edge && $("#edge-pi5-state")) {
+        const tel = edge.telemetry || {};
+        const sdr = tel.active_sdr || "no telemetry";
+        const hailo = tel.hailo_advertised_tops ? `Hailo-8 ${tel.hailo_advertised_tops} TOPS advertised` : "Hailo not advertised";
+        const hackrf = tel.hackrf_serial_verified
+          ? `HackRF serial …${tel.hackrf_serial_tail}`
+          : tel.hackrf_reported
+            ? "HackRF reported by the bridge (USB serial not verified)"
+            : "HackRF not reported";
+        $("#edge-pi5-state").textContent = edge.online
+          ? `ONLINE ${edge.host}:${edge.port} · ${sdr}`
+          : `OFFLINE ${edge.host}:${edge.port}`;
+        if ($("#edge-pi5-detail")) {
+          $("#edge-pi5-detail").textContent = edge.online
+            ? `${hailo} · ${hackrf} · Pluto ${tel.pluto_online ? "online" : "offline"} · Gqrx ${tel.gqrx || "n/a"}`
+            : (edge.error || "Deck did not answer");
+        }
+        if ($("#edge-pi5-link") && edge.deck_url) $("#edge-pi5-link").href = edge.deck_url;
+      }
       if ($("#srv-res-label")) {
         const r = st.resources;
         $("#srv-res-label").textContent = `RAM ${r.ram_used_mb}/${r.ram_total_mb} MB | Disk Free ${r.disk_free_gb} GB | Load ${r.load_avg.join(", ")}`;

@@ -127,6 +127,14 @@ else
   warn "NucBox Neural Voice Backend (${VOICE_URL}): OFFLINE/WARMING (check: systemctl --user status nucbox-voice.service)"
 fi
 
+# 5b. Raspberry Pi 5 satellite (Hailo-8 + HackRF Picto-Sight deck on the travel-router Wi-Fi)
+PI5_URL="${GARLIC_EDGE_PI5_URL:-http://192.168.8.186:8765}"
+if PI5_HTML="$(curl -fsS --max-time 2 "${PI5_URL}/" 2>/dev/null)" && grep -q "PICTO-SIGHT" <<< "${PI5_HTML}"; then
+  ok "Pi 5 Picto-Sight deck (${PI5_URL}): ONLINE (Hailo-8 + HackRF bridge)"
+else
+  warn "Pi 5 Picto-Sight deck (${PI5_URL}): OFFLINE (Wi-Fi node raspberrypi on 192.168.8.186)"
+fi
+
 if ss -tln 2>/dev/null | grep -q ":${AFTERGLOW_PORT} "; then
   ok "Afterglow PS4 Exploit Host: LISTENING on :${AFTERGLOW_PORT} (untouched)"
 else
