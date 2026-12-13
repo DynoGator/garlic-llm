@@ -5,6 +5,9 @@ Upstream PS4 console inference engine changes are tracked separately in [`docs/U
 
 ## [1.4.1] - 2026-12-13
 
+### Added
+- **New PS4 model: `Bonsai-2.5-27B-Heretic`** — third 27B slot and third distinct uncensoring technique in the zoo. OS-Software's Heretic-fork OT-Ridge bake (layers 27-62 + refusal-direction removal written into the ternary weights; KL 0.013 JA / 0.035 EN, 0/400 refusals). Converted locally with `pc/variant_27b.py` against the built-in 27B plan (`--check` passed; 160/668 records differ, `model.idx` byte-identical, sha256 `aac06094…`), staged in `ps4-models-staging`, FTP-synced to `/data/garlic/models/Bonsai-2.5-27B-Heretic` on the PS4, registered in `CURATED_ROSTER` + `config/models.toml` (32K ctx profile).
+
 ### Fixed
 - **Voice source of truth:** `scripts/voice/voice_server.py` now carries the live `SpeechRequest` validator that maps legacy `text` → OpenAI-spec `input` (unknown keys such as `format` stay ignored). The hub proxy `POST /v1/audio/speech` applies the same map before it forwards, so phones and the Android client can send either key. The ARM64 / Pi 5 thread budget stays in that same voice file, so `scripts/setup_nucbox_voice.sh` no longer overwrites the compat fix or the Pi thread cap.
 - **Schema facts keep constraints:** the working-memory extractor records Pydantic defaults and `Field(...)` constraints (for example `speed: float = 1.0`, `input: str = Field(..., min_length=1)`), not only names and types.
