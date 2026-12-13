@@ -476,6 +476,9 @@
       toast(next === "forge_code" ? "FORGE-CODE mode engaged (temp=0.15, top_p=0.85)." : "Chat mode restored.");
     });
 
+    $("#btn-wm-refresh")?.addEventListener("click", refreshContextNow);
+    $("#btn-wm-promote")?.addEventListener("click", promoteMemoryNow);
+
     $("#btn-export-theme")?.addEventListener("click", () => {
       const blob = new Blob([JSON.stringify(state.prefs, null, 2)], { type: "application/json" });
       const a = document.createElement("a");
@@ -819,6 +822,57 @@
     if (fill) {
       fill.style.width = `${pct}%`;
       fill.style.background = pct > 85 ? "var(--danger-red)" : "var(--crt-text)";
+    }
+  }
+
+  // Working Memory badge: epoch, verified facts, KV prefix-cache hit ratio.
+  const wmState = { epoch: null, facts: null, kvRatio: null, action: null };
+  function updateWmBadge(detail) {
+    if (!detail) return;
+    if (detail.epoch != null) wmState.epoch = detail.epoch;
+    if (detail.facts_count != null) wmState.facts = detail.facts_count;
+    if (detail.kvRatio != null) wmState.kvRatio = detail.kvRatio;
+    if (detail.action && detail.action !== "off") wmState.action = detail.action;
+    const led = $("#wm-led");
+    const txt = $("#wm-text");
+    if (txt) {
+      const kv = wmState.kvRatio == null ? "--" : `${Math.round(wmState.kvRatio * 100)}%`;
+      const ep = wmState.epoch == null ? "--" : wmState.epoch;
+      const fc = wmState.facts == null ? "--" : wmState.facts;
+      txt.textContent = `WM: e${ep} | ${fc} facts | KV ${kv}`;
+    }
+    if (led) {
+      const hot = wmState.kvRatio != null && wmState.kvRatio >= 0.5;
+      led.className = `status-led ${hot ? "online" : ""}`;
+    }
+  }
+
+  async function refreshContextNow() {
+    if (!state.activeThreadId) return toast("Save or load a session before refreshing context.");
+    try {
+      const res = await apiJson(`/api/sessions/${encodeURIComponent(state.activeThreadId)}/refresh-context`, {
+        method: "POST",
+        body: JSON.stringify({ inject_continuation: false, objective: state.activeTitle || "" }),
+      });
+      if (res.ok) {
+        updateWmBadge({ epoch: res.epoch, facts_count: res.facts_count });
+        toast(`Context refreshed: epoch ${res.epoch} (${res.token_estimate ?? "?"} tok vector)`);
+      } else {
+        toast(`Refresh failed: ${res.error || "unknown"}`);
+      }
+    } catch (err) {
+      toast(`Refresh failed: ${err.message}`);
+    }
+  }
+
+  async function promoteMemoryNow() {
+    if (!state.activeThreadId) return toast("Save or load a session before promoting memory.");
+    try {
+      const res = await apiJson(`/api/sessions/${encodeURIComponent(state.activeThreadId)}/memory/promote`, { method: "POST" });
+      if (res.ok) toast(`L3 promotion: ${res.facts_promoted} durable fact(s) -> rag.db (${(res.files || []).length} file(s))`);
+      else toast(`L3 promotion failed: ${res.error || "unknown"}`);
+    } catch (err) {
+      toast(`L3 promotion failed: ${err.message}`);
     }
   }
 
@@ -1232,7 +1286,23 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
             if (evt.context_used && evt.context_budget) {
               updateContextMeter(evt.context_used, evt.context_budget, state.ps4?.context_length || evt.context_budget);
             }
+            updateWmBadge({
+              kvRatio: evt.prompt_tokens > 0 ? evt.cached_tokens / evt.prompt_tokens : null,
+              promptTokens: evt.prompt_tokens,
+              cachedTokens: evt.cached_tokens,
+              ttftMs: evt.ttft_ms,
+            });
             if (evt.model) finalModel = evt.model;
+          } else if (evt.type === "working_memory") {
+            updateWmBadge(evt.detail || {});
+            const d = evt.detail || {};
+            if (evt.event === "rollover_done") {
+              toast(`Context refreshed: epoch ${d.epoch} (${d.tokens} tok vector${d.stage_b_used ? ", semantic pass" : ""})`);
+            } else if (evt.event === "soft_compact") {
+              toast(`Soft compaction: ${d.digested_blocks ?? 0} tool block(s) digested`);
+            } else if (evt.event === "anti_thrash_nudge") {
+              toast(`Anti-thrash: recovery nudge fired (${d.reasoning_chars} reasoning chars)`);
+            }
           } else if (evt.type === "error") {
             accContent += `\n[ERROR] ${evt.message}`;
             const cb = liveCard.querySelector("#live-content-body");

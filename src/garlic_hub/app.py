@@ -34,11 +34,22 @@ from .budget import (
     ToolCallStreamFilter,
     build_json_fallback_tool_prompt,
     cap_tool_output,
+    estimate_units,
     extract_json_tool_calls,
     extract_qwen_xml_tool_calls,
     trim_conversation_to_budget,
 )
 from .config import ConfigManager, expand_path
+from .context_refresh import (
+    CONTINUATION_FRAMING,
+    AntiThrashGuard,
+    ContextGovernor,
+    attach_delta_to_latest_user,
+    forced_refresh_command,
+    nudge_latest_user,
+    split_turns,
+    strip_refresh_command,
+)
 from .lifecycle import LifecycleService
 from .memory_rag import MemoryRAGService
 from .model_catalog import ModelCatalogService
@@ -46,6 +57,7 @@ from .ps4_adapter import PS4Adapter
 from .sessions import SessionManager, is_valid_thread_id
 from .telemetry import TelemetryManager
 from .tools import ALLOWED_TOOL_NAMES, OPENAI_TOOLS_SCHEMA, ToolDispatcher
+from .working_memory import WorkingMemoryConfig, WorkingMemoryService
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 REF_SESSION_RE = re.compile(r"\[Ref Session:\s*([A-Za-z0-9_:\-]+)\]")
@@ -205,6 +217,25 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
     agy = AgyBridge(cfg=cfg, telemetry=telemetry)
     tools = ToolDispatcher(cfg=cfg, telemetry=telemetry, memory=memory, browser=browser, agy=agy)
     lifecycle = LifecycleService(cfg=cfg, telemetry=telemetry, ps4=ps4, memory=memory)
+
+    # 3-Tier Working Memory engine (L1 state vector / L2 FTS5 / L3 rag.db promotion)
+    # + dual-watermark context governor & anti-thrash guard (KV-cache-locked 3-zone prompt layout).
+    wm_cfg = WorkingMemoryConfig.from_config_data(cfg.data, cfg.llm_home)
+    working_memory = WorkingMemoryService(wm_cfg)
+    working_memory.open()
+    governor = ContextGovernor(working_memory)
+    anti_thrash = AntiThrashGuard(wm_cfg.anti_thrash_reasoning_budget)
+
+    def _wm_cursor_provider(session_id: str) -> str | None:
+        rec = working_memory.db.latest_epoch_record(session_id) if working_memory.db else None
+        if rec:
+            vec = str(rec.get("vector_text") or "")
+            m = re.search(r"\[NEXT_STEP_CURSOR\]\n([^\n]+)", vec)
+            if m:
+                return m.group(1).strip()[:160]
+        return None
+
+    anti_thrash.wm_cursor_provider = _wm_cursor_provider
     voice_http: dict[str, httpx.AsyncClient | None] = {"client": None, "loop": None}
 
     def _get_voice_client() -> httpx.AsyncClient:
@@ -241,6 +272,7 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
         finally:
             catalog.stop_background_watcher()
             await ps4.aclose()
+            working_memory.close()
             if voice_http["client"] and not voice_http["client"].is_closed:
                 await voice_http["client"].aclose()
 
@@ -260,6 +292,8 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
     app.state.agy = agy
     app.state.tools = tools
     app.state.lifecycle = lifecycle
+    app.state.working_memory = working_memory
+    app.state.context_governor = governor
 
     # ------------------------------------------------------------------
     # Optional shared LAN auth token (empty = open hub). Protects every
@@ -326,12 +360,17 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
     # ------------------------------------------------------------------
     @app.get("/api/health")
     async def api_health() -> dict[str, Any]:
+        wm_health = working_memory.health()
+        wm_health["last_cache_hit_ratio"] = round(
+            ps4.last_cached_tokens / max(1, ps4.last_prompt_tokens), 4
+        )
         return {
             "status": "ok",
             "version": __version__,
             "ps4": ps4.status_dict(),
             "telemetry_enabled": telemetry.enabled,
             "running_jobs": telemetry.running_count,
+            "working_memory": wm_health,
         }
 
     @app.get("/api/platform")
@@ -617,6 +656,95 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
             metadata=body.get("metadata"),
         )
         return {"ok": True, "session": doc}
+
+    # ------------------------------------------------------------------
+    # Working Memory & Auto-Context Refresh API (L1 state vector / governor).
+    # Registered BEFORE /api/sessions/{thread_id:path} so the greedy path
+    # parameter cannot swallow the /memory, /compact and /refresh-context suffixes.
+    # ------------------------------------------------------------------
+    def _session_wm_payload(session_id: str) -> dict[str, Any]:
+        if not working_memory.enabled or working_memory.db is None:
+            return {"ok": False, "error": "working memory disabled or unavailable"}
+        wm_budget = governor.watermarks(int(ps4.active_profile.get("max_context_budget", 0) or 0))
+        epoch_rec = working_memory.db.latest_epoch_record(session_id)
+        return {
+            "ok": True,
+            "session_id": session_id,
+            "epoch": working_memory.db.current_epoch(session_id),
+            "vector_text": (epoch_rec or {}).get("vector_text") or working_memory.render_zone1(session_id),
+            "checkpoint_path": (epoch_rec or {}).get("checkpoint_path"),
+            "facts_count": working_memory.db.facts_count(session_id),
+            "episodes": working_memory.db.stats(session_id).get("episodes", 0),
+            "anchored_turns": working_memory.anchored_turns(session_id),
+            "turn_index": working_memory.turn_counter.get(session_id, 0),
+            "token_pressure": {
+                "effective_budget": wm_budget.effective_budget,
+                "soft": wm_budget.soft,
+                "hard": wm_budget.hard,
+                "last_prompt_tokens": ps4.last_prompt_tokens,
+                "last_cached_tokens": ps4.last_cached_tokens,
+                "kv_efficiency": round(ps4.last_cached_tokens / max(1, ps4.last_prompt_tokens), 4),
+            },
+        }
+
+    @app.get("/api/sessions/{session_id:path}/memory")
+    async def api_session_memory(session_id: str) -> dict[str, Any]:
+        return _session_wm_payload(unquote(session_id))
+
+    @app.post("/api/sessions/{session_id:path}/compact")
+    async def api_session_compact(request: Request, session_id: str) -> dict[str, Any]:
+        sid = unquote(session_id)
+        if not working_memory.enabled:
+            return {"ok": False, "error": "working memory disabled"}
+        body = await request.json() if (request.headers.get("content-length") or "0") not in ("", "0") else {}
+        msgs = (body or {}).get("messages") or []
+        digested = 0
+        if msgs:
+            _compact_out, digested = governor.soft_compact(sid, list(msgs))
+        return {"ok": True, "session_id": sid, "digested_blocks": digested, "mode": "soft_compact"}
+
+    @app.post("/api/sessions/{session_id:path}/refresh-context")
+    async def api_session_refresh_context(request: Request, session_id: str) -> dict[str, Any]:
+        sid = unquote(session_id)
+        if not working_memory.enabled or working_memory.db is None:
+            return {"ok": False, "error": "working memory disabled"}
+        body = await request.json() if (request.headers.get("content-length") or "0") not in ("", "0") else {}
+        inject_continuation = bool((body or {}).get("inject_continuation", False))
+        objective = str((body or {}).get("objective") or "").strip() or None
+        ps4_state = await ps4.probe(force=False, emit_swap_job=False)
+        roll = await governor.rollover(
+            sid,
+            list((body or {}).get("messages") or []),
+            objective=objective,
+            stage_b_fn=None,
+            state_vectors_dir=wm_cfg.state_vectors_dir,
+        )
+        result = {
+            "ok": roll.ok,
+            "session_id": sid,
+            "epoch": roll.epoch,
+            "checkpoint_path": roll.checkpoint_path,
+            "token_estimate": roll.token_estimate,
+            "anchored_turns": roll.anchored_turns,
+            "facts_count": roll.facts_count,
+            "inject_continuation": inject_continuation,
+            "ps4_online": ps4_state["online"],
+        }
+        if inject_continuation and roll.ok:
+            cursor = roll.next_step_cursor or "continue the pending NEXT_STEP_CURSOR from the State Vector"
+            result["continuation"] = {
+                "hops": 1,
+                "cursor": cursor[:200],
+                "max_hops": wm_cfg.max_auto_continue_hops,
+                "message": f"Continuation queued: {cursor[:200]}",
+            }
+        return result
+
+    @app.post("/api/sessions/{session_id:path}/memory/promote")
+    async def api_session_memory_promote(session_id: str) -> dict[str, Any]:
+        if not working_memory.enabled:
+            return {"ok": False, "error": "working memory disabled"}
+        return working_memory.promote_to_rag(cfg.llm_home, ingest_fn=memory.ingest_sync, session_id=unquote(session_id))
 
     @app.get("/api/sessions/{thread_id:path}/export.md", response_class=PlainTextResponse)
     async def api_export_session_md(thread_id: str) -> PlainTextResponse:
@@ -1223,6 +1351,166 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
             stream_error: str | None = None
             client_left = False
 
+            # ------------------------------------------------------------------
+            # Working Memory: KV-cache-locked 3-zone prompt assembly.
+            #   Zone 0: _build_dynamic_system_prompt() — byte-identical static prefix.
+            #   Zone 1: <WORKING_MEMORY_STATE_VECTOR> — epoch-pinned, frozen between rollovers.
+            #   Zone 2: turns since the epoch anchor (append-only) + per-turn <STATE_DELTA> tails.
+            # ------------------------------------------------------------------
+            wm_session_id = req_thread_id if (req_thread_id and is_valid_thread_id(req_thread_id)) else None
+            wm_active = bool(working_memory.enabled and wm_session_id)
+            zone1_text = ""
+            wm_turn_index = 0
+            thrash_nudged = False
+            wm_detail: dict[str, Any] = {"action": "off"}
+            if wm_active and wm_session_id:
+                wm_turn_index = working_memory.begin_turn(wm_session_id)
+                force_cmd = forced_refresh_command(last_user_msg)
+                raw_turns = len(split_turns(working_msgs))
+                wm_est = estimate_units(working_msgs) + estimate_units(OPENAI_TOOLS_SCHEMA)
+                decision = governor.decide(
+                    wm_session_id, wm_est, int(profile["max_context_budget"]), raw_turns, force=force_cmd
+                )
+                wm_detail = {
+                    "action": decision.action,
+                    "est_used": decision.est_used,
+                    "soft": decision.watermarks.soft,
+                    "hard": decision.watermarks.hard,
+                    "effective_budget": decision.watermarks.effective_budget,
+                    "reason": decision.reason,
+                    "epoch": decision.epoch,
+                    "turn_index": wm_turn_index,
+                }
+
+                if decision.action == "hard_refresh":
+                    yield _sse_pack({"type": "working_memory", "event": "rollover_start", "detail": wm_detail})
+
+                    async def _stage_b(stage_a_text: str) -> dict[str, Any] | None:
+                        """Bounded semantic pass (PS4, temp 0.1, max 450 tok, 25s). None => Stage A fallback."""
+                        if not ps4.online:
+                            return None
+                        try:
+                            acquired = await asyncio.wait_for(ps4.inference_lock.acquire(), timeout=6.0)
+                        except Exception:
+                            return None
+                        if not acquired:
+                            return None
+                        try:
+                            client = ps4.get_http_client()
+                            prompt = (
+                                "You are a state-vector compiler. From the deterministic working-memory state below, "
+                                "reply with STRICT JSON only: "
+                                '{"objective": str, "decisions_locked": [str], "next_step_cursor": str}. '
+                                "Be terse.\n\n" + stage_a_text[-6000:]
+                            )
+                            resp = await client.post(
+                                f"{cfg.ps4_v1_url}/chat/completions",
+                                json={
+                                    "model": active_model,
+                                    "messages": [{"role": "user", "content": prompt}],
+                                    "temperature": 0.1,
+                                    "max_tokens": 450,
+                                    "stream": False,
+                                },
+                                timeout=httpx.Timeout(25.0, connect=4.0),
+                            )
+                            if resp.status_code != 200:
+                                return None
+                            data = resp.json()
+                            txt = str((data.get("choices") or [{}])[0].get("message", {}).get("content") or "")
+                            m_json = re.search(r"\{[\s\S]*\}", txt)
+                            if not m_json:
+                                return None
+                            parsed = json.loads(m_json.group(0))
+                            return {
+                                "ok": True,
+                                "objective": parsed.get("objective"),
+                                "decisions_locked": parsed.get("decisions_locked") or [],
+                                "next_step_cursor": parsed.get("next_step_cursor"),
+                            }
+                        except Exception:
+                            return None
+                        finally:
+                            ps4.inference_lock.release()
+
+                    try:
+                        roll = await governor.rollover(
+                            wm_session_id,
+                            working_msgs,
+                            objective=req_title or last_user_msg[:200],
+                            stage_b_fn=_stage_b,
+                            state_vectors_dir=wm_cfg.state_vectors_dir,
+                        )
+                        if roll.ok:
+                            wm_detail.update(
+                                {
+                                    "epoch": roll.epoch,
+                                    "checkpoint": roll.checkpoint_path,
+                                    "stage_b_used": roll.stage_b_used,
+                                    "vector_tokens": roll.token_estimate,
+                                    "anchored_turns": roll.anchored_turns,
+                                }
+                            )
+                            yield _sse_pack(
+                                {
+                                    "type": "working_memory",
+                                    "event": "rollover_done",
+                                    "detail": {
+                                        "epoch": roll.epoch,
+                                        "checkpoint": roll.checkpoint_path,
+                                        "tokens": roll.token_estimate,
+                                        "stage_b_used": roll.stage_b_used,
+                                    },
+                                }
+                            )
+                    except Exception as exc:
+                        log.warning("working memory rollover failed: %s", exc)
+                        wm_detail["error"] = str(exc)
+                elif decision.action == "soft_compact":
+                    try:
+                        working_msgs, digested = governor.soft_compact(wm_session_id, working_msgs)
+                        wm_detail["digested_blocks"] = digested
+                        yield _sse_pack(
+                            {
+                                "type": "working_memory",
+                                "event": "soft_compact",
+                                "detail": {
+                                    "digested_blocks": digested,
+                                    "est_used": decision.est_used,
+                                    "soft": decision.watermarks.soft,
+                                },
+                            }
+                        )
+                    except Exception as exc:
+                        log.warning("soft compaction failed: %s", exc)
+
+                # Zone 1 render (epoch-pinned) + Zone 2 append-only window.
+                try:
+                    zone1_text = working_memory.render_zone1(
+                        wm_session_id, objective=req_title or last_user_msg[:200]
+                    )
+                    working_msgs, dropped_turns = governor.apply_hot_window(
+                        working_msgs, working_memory.anchored_turns(wm_session_id)
+                    )
+                    wm_detail["window_msgs"] = len(working_msgs)
+                    wm_detail["dropped_turns"] = dropped_turns
+                    wm_detail["zone1_chars"] = len(zone1_text)
+                    if force_cmd:
+                        for _wi in range(len(working_msgs) - 1, -1, -1):
+                            _wm = working_msgs[_wi]
+                            if _wm.get("role") == "user" and isinstance(_wm.get("content"), str):
+                                _wm["content"] = strip_refresh_command(_wm["content"])
+                                break
+                    if decision.action == "hard_refresh" and zone1_text:
+                        working_msgs = attach_delta_to_latest_user(working_msgs, CONTINUATION_FRAMING)
+                    working_msgs = working_memory.attach_turn_deltas(
+                        working_msgs, wm_session_id, wm_turn_index
+                    )
+                except Exception as exc:
+                    log.warning("3-zone assembly failed: %s", exc)
+                    wm_detail["error"] = str(exc)
+                yield _sse_pack({"type": "working_memory", "event": "zones", "detail": wm_detail})
+
             async with ps4.inference_lock:
                 for _round_idx in range(max_rounds):
                     if await request.is_disconnected():
@@ -1237,6 +1525,9 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
                     )
                     if forge_mode:
                         sys_prompt += FORGE_CODE_SYSTEM_SUFFIX
+                    if zone1_text:
+                        # Zone 1: epoch-pinned state vector; byte-identical between rollovers.
+                        sys_prompt = sys_prompt + "\n\n" + zone1_text
                     conv_msgs = [m for m in working_msgs if m.get("role") != "system"]
                     if close_tools:
                         conv_msgs = _append_unprefixed_instruction(conv_msgs, ANSWER_ROUND_INSTRUCTION)
@@ -1541,6 +1832,32 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
                     persisted_messages.append(assistant_record)
 
                     if close_tools or not ordered_tool_calls:
+                        if (
+                            not close_tools
+                            and not ordered_tool_calls
+                            and not assistant_text.strip()
+                            and bool(reasoning_text)
+                            and effective_tool_mode != "none"
+                            and not thrash_nudged
+                            and wm_session_id
+                        ):
+                            nudge = anti_thrash.should_nudge(
+                                wm_session_id,
+                                reasoning_text,
+                                tool_calls_pending=True,
+                                close_tools=False,
+                            )
+                            if nudge:
+                                thrash_nudged = True
+                                yield _sse_pack(
+                                    {
+                                        "type": "working_memory",
+                                        "event": "anti_thrash_nudge",
+                                        "detail": {"reasoning_chars": len(reasoning_text)},
+                                    }
+                                )
+                                working_msgs = nudge_latest_user(working_msgs, nudge)
+                                continue
                         break
 
                     tool_rounds += 1
@@ -1608,6 +1925,20 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
                             )
                         else:
                             working_msgs.append(tool_msg_persist)
+
+                        if wm_active and wm_session_id:
+                            try:
+                                working_memory.ingest_tool_result(
+                                    wm_session_id,
+                                    fn_name,
+                                    fn_args,
+                                    tool_result,
+                                    0,
+                                    None,
+                                    wm_turn_index,
+                                )
+                            except Exception as exc:
+                                log.warning("working memory ingest failed: %s", exc)
 
             report_missing = any(
                 m.get("role") == "tool"

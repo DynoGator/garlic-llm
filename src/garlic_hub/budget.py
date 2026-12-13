@@ -255,6 +255,16 @@ def cap_tool_output(
     if not raw_input:
         return f"(no output)\n\n[Full output saved to: {out_file}]"
 
+    # Smart output hygiene: collapse repetitive log-spam lines (e.g. 25 identical
+    # HTTP 200 log lines) BEFORE the word/char caps, while preserving
+    # high-entropy lines (code defs, tracebacks, JSON schemas, URLs). The raw
+    # spool file above keeps the uncollapsed output for on-demand line slices.
+    from .working_memory import collapse_repeated_lines
+
+    collapsed_input, _collapse_stats = collapse_repeated_lines(raw_input, spool_ref=str(out_file))
+    if collapsed_input.strip():
+        raw_input = collapsed_input
+
     words = raw_input.split()
     exceeds_words = len(words) > effective_words
     exceeds_chars = len(raw_input) > effective_chars

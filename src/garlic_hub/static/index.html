@@ -258,6 +258,12 @@
                 <div class="context-meter-fill" id="context-meter-fill"></div>
               </div>
               <span class="muted-label" id="tool-mode-badge">Tools: auto</span>
+              <span class="status-pill" id="wm-pill" title="Working Memory: epoch, verified facts, KV prefix-cache hit ratio (L1/L2/L3 engine)">
+                <span class="status-led" id="wm-led"></span>
+                <span id="wm-text">WM: --</span>
+              </span>
+              <button type="button" class="crt-btn small" id="btn-wm-refresh" title="Auto-Context Refresh: freeze epoch, compile State Vector, rollover (sends /refresh for this session)">&#10227; Refresh</button>
+              <button type="button" class="crt-btn small" id="btn-wm-promote" title="Promote durable verified facts to long-term rag.db memory (L3)">&#8675; L3</button>
               <button type="button" class="crt-btn small mode-pill" id="btn-forge-mode" aria-pressed="false" title="Toggle FORGE-CODE mode: zero-prose, write_file-first, temp=0.15, top_p=0.85 (also triggered by /forge or voice 'forge mode')">FORGE-CODE: OFF</button>
             </div>
           </div>

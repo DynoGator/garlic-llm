@@ -61,6 +61,35 @@ proc_poll_ms = 750
 max_jobs = 150
 max_log_lines = 400
 
+[working_memory]
+# 3-Tier Persistent Working Memory engine (L1 state vector / L2 FTS5 episodes / L3 rag.db promotion).
+enabled = true
+# Defaults live inside <llm_home>; override to relocate. Kept separate from rag.db so rag.db stays pristine.
+# db_path = "~/Desktop/memory/working_memory.db"
+# state_vectors_dir = "~/Desktop/memory/state_vectors"
+# Zone 2 hot sliding window: last N turns kept verbatim per request.
+hot_turns = 4
+# L1 State Vector hard token budget.
+l1_token_budget = 1200
+# Dual watermarks, fractions of the KV-safe effective budget (see kv_park_floor).
+soft_watermark_pct = 0.60
+hard_watermark_pct = 0.78
+# PS4 27B GDN KV park floor (chat/api_run.inc): the engine only keeps a cross-request
+# KV state copy when the prompt AND its generation stay below this position.
+# Prompts above it get cached_tokens=0 and ~50s TTFT every turn.
+kv_park_floor = 16384
+# Generation headroom reserved under the park floor (max_output + margin).
+output_reserve = 3584
+max_facts_in_vector = 40
+# Anti-thrash & auto-continuation guardrails.
+max_auto_continue_hops = 2
+anti_thrash_reasoning_budget = 900
+# L2 FTS5 surgical-recall knobs.
+l2_lookup_max_snippets = 2
+l2_min_fact_age_turns = 2
+# L3 promotion: only durable fact types at/above this salience are exported.
+promotion_salience_threshold = 0.6
+
 [agy]
 binary = "agy"
 default_mode = "accept-edits"
