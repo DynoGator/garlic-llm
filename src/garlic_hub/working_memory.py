@@ -464,9 +464,17 @@ class WorkingMemoryDB:
             self._conn.close()
 
     def integrity_check(self) -> str:
-        with self._lock:
-            row = self._conn.execute("PRAGMA integrity_check").fetchone()
-            return str(row[0]) if row else "unknown"
+        # Fresh short-lived connection: an external VACUUM/checkpoint must not
+        # wedge the health signal via a stale long-lived connection.
+        try:
+            conn = sqlite3.connect(str(self.db_path), timeout=5.0)
+            try:
+                row = conn.execute("PRAGMA integrity_check").fetchone()
+                return str(row[0]) if row else "unknown"
+            finally:
+                conn.close()
+        except Exception as exc:  # pragma: no cover - defensive
+            return f"error: {exc}"
 
     # -- facts ------------------------------------------------------------
     def add_facts(self, session_id: str, epoch: int, facts: list[dict[str, Any]], turn_index: int = 0) -> int:
