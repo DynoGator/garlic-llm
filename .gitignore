@@ -29,6 +29,12 @@ backups/
 browser_profile/
 ui_prefs.json
 
+# Working Memory engine: state-vector checkpoints & voice-clone WAVs
+state_vectors/
+*.wav
+!chat/assets*/**/*.wav
+!contrib/**/*.wav
+
 # Secrets, tokens, credentials & environment overrides
 .env
 .env.*

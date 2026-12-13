@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img" aria-label="Garlic LLM Fork">
+  <rect width="32" height="32" rx="6" fill="#07090c"/>
+  <path fill="#39f58a" d="M12.4 2.8h7.2L17.6 9h-3.2z"/>
+  <path fill="#d7dfd4" d="M16 8c6.2 1.4 9.2 6.1 9.2 11.2C25.2 25.8 21.2 29.2 16 29.2S6.8 25.8 6.8 19.2C6.8 14.1 9.8 9.4 16 8z"/>
+  <path fill="#07090c" d="M14.5 12.2h3V25.6h-3z"/>
+  <circle cx="23.2" cy="21.6" r="3.4" fill="#ff2d3a"/>
+</svg>

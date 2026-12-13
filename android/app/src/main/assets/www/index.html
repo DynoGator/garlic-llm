@@ -1,0 +1,819 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Garlic LLM Fork</title>
+  <style>
+    :root {
+      --bg: #07090c;
+      --surface: #101418;
+      --surface-2: #171d22;
+      --fg: #e7fff2;
+      --muted: #8b9690;
+      --primary: #39f58a;
+      --accent: #ff2d3a;
+      --line: #24302a;
+      color-scheme: dark;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); font-family: system-ui, sans-serif; }
+    button, input, textarea { font: inherit; color: inherit; }
+    button { cursor: pointer; }
+    body { display: flex; flex-direction: column; height: 100dvh; }
+    header, nav, .composer { padding-left: 12px; padding-right: 12px; }
+    header {
+      display: flex; align-items: center; gap: 8px;
+      border-bottom: 1px solid var(--line);
+      padding-top: max(8px, env(safe-area-inset-top));
+      padding-bottom: 8px;
+    }
+    .seal { width: 36px; height: 36px; border-radius: 8px; object-fit: cover; object-position: center 46%; border: 1px solid var(--line); flex: none; }
+    .titles { min-width: 0; flex: 1; }
+    h1 { font-size: 16px; margin: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .sub { margin: 1px 0 0; color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .iconbtn, .pill {
+      min-height: 36px; border-radius: 999px; border: 1px solid var(--line);
+      background: var(--surface); color: var(--fg); padding: 0 12px; flex: none;
+    }
+    .pill { font-family: ui-monospace, monospace; font-size: 11px; color: var(--muted); }
+    .pill.live { color: var(--primary); border-color: var(--primary); }
+    .pill.auth { color: var(--accent); border-color: var(--accent); }
+    main { flex: 1; min-height: 0; overflow: auto; padding: 12px 12px 8px; }
+    .empty { margin-top: 18vh; text-align: center; color: var(--muted); }
+    .empty strong { display: block; color: var(--fg); font-size: 20px; margin-bottom: 6px; }
+    .msg { margin: 14px 0; display: flex; flex-direction: column; }
+    .msg.you { align-items: flex-end; }
+    .who { font-size: 11px; letter-spacing: 0.08em; color: var(--muted); margin-bottom: 4px; }
+    .bubble {
+      max-width: 100%; border: 1px solid var(--line); background: var(--surface-2);
+      border-radius: 14px; padding: 10px 12px; line-height: 1.45; font-size: 16px; white-space: pre-wrap;
+    }
+    .msg.you .bubble { max-width: 86%; background: #1a1214; border-color: #6e2430; }
+    details.fold { margin: 0 0 6px; max-width: 100%; }
+    details.fold summary {
+      font-size: 13px; color: var(--muted); cursor: pointer; min-height: 32px; display: flex; align-items: center;
+    }
+    details.fold .reason-body, details.fold .tool-body {
+      border-left: 2px solid var(--line); padding: 4px 0 8px 10px; color: var(--muted);
+      white-space: pre-wrap; font-size: 14px; line-height: 1.4;
+    }
+    pre { overflow: auto; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 8px; color: var(--primary); font-size: 13px; }
+    .caret { color: var(--primary); }
+    .composer { border-top: 1px solid var(--line); padding-top: 8px; padding-bottom: 8px; }
+    .chips { display: flex; gap: 8px; overflow: auto; margin-bottom: 8px; }
+    .chip, .btn, .navbtn {
+      min-height: 40px; border-radius: 999px; border: 1px solid var(--line); background: var(--surface); color: var(--muted); padding: 0 12px;
+    }
+    .chip.on { background: var(--primary); color: #07090c; border-color: var(--primary); }
+    .chip.hot { background: var(--accent); color: #07090c; border-color: var(--accent); }
+    .row { display: flex; gap: 8px; align-items: flex-end; }
+    textarea, input {
+      width: 100%; min-height: 44px; border-radius: 12px; border: 1px solid var(--line);
+      background: var(--surface); padding: 10px 12px; font-size: 16px;
+    }
+    textarea { resize: none; max-height: 120px; }
+    .send { width: 64px; min-width: 64px; height: 44px; border-radius: 12px; border: 0; background: var(--primary); color: #07090c; font-weight: 650; }
+    .listen {
+      width: 100%; min-height: 76px; margin-top: 8px; border-radius: 16px;
+      border: 1px solid var(--primary); background: #0c1611; color: var(--primary);
+      font-size: 18px; font-weight: 700; letter-spacing: 0.02em;
+    }
+    .listen.rec { background: var(--accent); color: #07090c; border-color: var(--accent); }
+    .listen.busy { opacity: 0.7; }
+    nav {
+      display: grid; grid-template-columns: repeat(3, 1fr); border-top: 1px solid var(--line);
+      padding-bottom: max(4px, env(safe-area-inset-bottom));
+    }
+    .navbtn { border: 0; border-radius: 0; background: transparent; min-height: 52px; }
+    .navbtn.on { color: var(--primary); }
+    .card { border: 1px solid var(--line); background: var(--surface-2); border-radius: 12px; padding: 12px; margin: 10px 0; }
+    .kicker { font-family: ui-monospace, monospace; font-size: 11px; color: var(--muted); }
+    .hint { color: var(--muted); font-size: 13px; }
+    label { display: block; margin: 10px 0 4px; font-size: 14px; }
+    .err { color: var(--accent); font-size: 13px; margin: 0 0 8px; }
+    h2 { font-size: 20px; margin: 8px 0; }
+    .cover { width: 100%; height: 140px; object-fit: cover; object-position: center 40%; border-radius: 12px; border: 1px solid var(--line); display: block; }
+    #sheet { position: fixed; inset: 0; background: rgba(0,0,0,.62); z-index: 8; display: flex; align-items: flex-end; }
+    #sheet[hidden] { display: none; }
+    .sheet {
+      width: 100%; max-height: 88dvh; overflow: auto; background: var(--bg);
+      border-top: 1px solid var(--line); border-radius: 18px 18px 0 0;
+      padding: 8px 12px calc(16px + env(safe-area-inset-bottom));
+    }
+    .grab { width: 42px; height: 4px; border-radius: 4px; background: var(--line); margin: 4px auto 10px; }
+    .sheet-head { display: flex; align-items: center; gap: 8px; }
+    .sheet-head h2 { flex: 1; margin: 0; }
+    .thread {
+      width: 100%; display: flex; gap: 8px; align-items: center; text-align: left;
+      background: var(--surface); border: 1px solid var(--line); border-radius: 12px;
+      padding: 12px; margin-top: 8px; min-height: 64px;
+    }
+    .thread.on { border-color: var(--primary); }
+    .thread .meta { min-width: 0; flex: 1; }
+    .thread strong { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .thread span { color: var(--muted); font-size: 12px; }
+    .trash { min-width: 44px; min-height: 44px; border-radius: 10px; border: 1px solid var(--line); background: transparent; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <header>
+    <img class="seal" src="cover.jpg" alt="" />
+    <div class="titles">
+      <h1 id="thread-title">New conversation</h1>
+      <p class="sub" id="thread-sub">On device</p>
+    </div>
+    <button class="iconbtn" id="open-threads" type="button">Threads</button>
+    <button class="iconbtn" id="new-chat" type="button">New</button>
+    <div class="pill" id="pill">BENCH</div>
+  </header>
+  <main id="main"></main>
+  <div class="composer" id="composer"></div>
+  <nav>
+    <button class="navbtn" data-tab="chat" type="button">Chat</button>
+    <button class="navbtn" data-tab="memory" type="button">Memory</button>
+    <button class="navbtn" data-tab="link" type="button">Link</button>
+  </nav>
+  <div id="sheet" hidden>
+    <div class="sheet" role="dialog" aria-label="Conversations">
+      <div class="grab"></div>
+      <div class="sheet-head">
+        <h2>Conversations</h2>
+        <button class="btn" id="sheet-new" type="button">New</button>
+        <button class="btn" id="sheet-close" type="button">Close</button>
+      </div>
+      <p class="hint" id="sheet-note"></p>
+      <div id="sheet-list"></div>
+    </div>
+  </div>
+  <script>
+    const KEY = "garlic-apk-v2";
+    const pending = {};
+    const state = load();
+    let streamId = null;
+    let mic = "idle";
+    let micGen = 0;
+    let raf = 0;
+
+    function load() {
+      const fresh = () => ({
+        baseUrl: "http://192.168.8.10:8787",
+        token: "",
+        tab: "chat",
+        link: "bench",
+        error: "",
+        mode: "chat",
+        tools: true,
+        think: true,
+        speak: false,
+        draft: "",
+        busy: false,
+        boot: null,
+        models: [],
+        activeId: "",
+        notes: [],
+        hits: [],
+        sessions: []
+      });
+      let raw = null;
+      try { raw = JSON.parse(localStorage.getItem(KEY) || "null"); } catch (e) {}
+      if (!raw) {
+        try { raw = JSON.parse(localStorage.getItem("garlic-apk-v1") || "null"); } catch (e) {}
+      }
+      const next = fresh();
+      if (raw && typeof raw === "object") {
+        next.baseUrl = raw.baseUrl || next.baseUrl;
+        next.token = raw.token || "";
+        next.tab = raw.tab === "nodes" ? "link" : (raw.tab || "chat");
+        next.mode = raw.mode === "forge_code" ? "forge_code" : "chat";
+        next.tools = raw.tools !== false;
+        next.think = raw.think !== false;
+        next.speak = !!raw.speak;
+        next.draft = raw.draft || "";
+        next.notes = Array.isArray(raw.notes) ? raw.notes : [];
+        next.sessions = Array.isArray(raw.sessions) ? raw.sessions.map(normalizeSession).filter(Boolean) : [];
+        next.activeId = raw.activeId || "";
+      }
+      if (!next.sessions.length) next.sessions.push(blankSession());
+      if (!next.sessions.some((item) => item.id === next.activeId)) next.activeId = next.sessions[0].id;
+      return next;
+    }
+    function blankSession() {
+      return { id: "phone-" + Date.now().toString(36) + Math.random().toString(36).slice(2, 5), title: "New conversation", source: "phone", updated: Date.now(), messages: [] };
+    }
+    function normalizeSession(item) {
+      if (!item || !item.id) return null;
+      return {
+        id: String(item.id),
+        title: item.title || "Conversation",
+        source: item.source === "hub" ? "hub" : "phone",
+        updated: Number(item.updated || item.updated_at || Date.now()),
+        messages: Array.isArray(item.messages) ? item.messages.map((message) => ({
+          role: message.role === "user" ? "user" : "assistant",
+          content: String(message.content || ""),
+          reasoning: message.reasoning || message.reasoning_content || "",
+          tools: Array.isArray(message.tools) ? message.tools : []
+        })) : []
+      };
+    }
+    function save() {
+      const payload = {
+        baseUrl: state.baseUrl,
+        token: state.token,
+        tab: state.tab,
+        mode: state.mode,
+        tools: state.tools,
+        think: state.think,
+        speak: state.speak,
+        draft: state.draft,
+        activeId: state.activeId,
+        notes: state.notes.slice(0, 40),
+        sessions: ordered().slice(0, 30).map((item) => ({
+          id: item.id,
+          title: item.title,
+          source: item.source,
+          updated: item.updated,
+          messages: (item.messages || []).slice(-50).map((message) => ({
+            role: message.role,
+            content: String(message.content || "").slice(0, 24000),
+            reasoning: String(message.reasoning || "").slice(0, 24000),
+            tools: (message.tools || []).slice(-8)
+          }))
+        }))
+      };
+      localStorage.setItem(KEY, JSON.stringify(payload));
+    }
+    function ordered() {
+      return state.sessions.slice().sort((a, b) => (b.updated || 0) - (a.updated || 0));
+    }
+    function session() {
+      return state.sessions.find((item) => item.id === state.activeId) || state.sessions[0];
+    }
+    window.garlicResult = function (id, ok, payload) {
+      const item = pending[id];
+      if (!item) return;
+      delete pending[id];
+      let value = payload;
+      if (typeof payload === "string") {
+        try { value = JSON.parse(payload); } catch (e) { value = payload; }
+      }
+      if (ok) item.resolve(value);
+      else item.reject(new Error(typeof value === "string" ? value : "Hub call failed"));
+    };
+    window.garlicChunk = function (id, line) {
+      const item = pending[id];
+      if (item && item.onChunk) item.onChunk(line);
+    };
+    function nativeCall(kind, payload, onChunk) {
+      const id = Math.random().toString(36).slice(2);
+      if (kind === "sse") streamId = id;
+      return new Promise((resolve, reject) => {
+        pending[id] = { resolve, reject, onChunk };
+        if (!window.GarlicNative || !GarlicNative.request) {
+          delete pending[id];
+          reject(new Error("LAN bridge missing. This screen only runs inside the Garlic APK."));
+          return;
+        }
+        GarlicNative.request(id, kind, JSON.stringify(payload || {}));
+      });
+    }
+    function base() { return String(state.baseUrl || "").replace(/\/+$/, ""); }
+    async function hub(method, path, body, timeoutMs) {
+      const result = await nativeCall("http", {
+        method: method,
+        url: base() + path,
+        token: state.token || "",
+        body: body == null ? null : JSON.stringify(body),
+        timeoutMs: timeoutMs || 12000
+      });
+      let json = null;
+      try { json = result.body ? JSON.parse(result.body) : null; } catch (e) { json = { detail: result.body }; }
+      if (result.status === 401) {
+        state.link = "auth";
+        throw new Error((json && (json.detail || json.message)) || "LAN token required");
+      }
+      if (!result.status || result.status >= 400) {
+        throw new Error((json && (json.detail || json.message)) || ("Hub returned " + result.status));
+      }
+      return json;
+    }
+    function fieldAnswer(query) {
+      const text = query.toLowerCase();
+      const hits = [];
+      if (/ps4|8080|27b|9b|model|switch/.test(text)) hits.push("The PS4 Pro infers at 192.168.8.50:8080. This phone never calls it. Load 9B or 27B from Link.");
+      if (/hub|nuc|8787|pi\b|router/.test(text)) hits.push("NucBox is http://192.168.8.10:8787. Pi 5 is http://192.168.8.11:8787. Probe on Link once you are on the travel router.");
+      if (/voice|mic|listen|piper|tts/.test(text)) hits.push("Tap Listen to start. Tap again to stop and send. The hub runs Parakeet, then the reply can be spoken with Piper.");
+      if (/thread|conversation|session|memory|rag/.test(text)) hits.push("New starts a fresh context. Threads keeps this phone's history and pulls hub sessions when the link is live.");
+      if (!hits.length) hits.push("Bench only. The stack did not see that. Probe the hub on Link.");
+      return hits.join("\n\n");
+    }
+    function esc(text) {
+      return String(text || "").replace(/[&<>]/g, (ch) => ({ "&": "&", "<": "<", ">": ">" }[ch]));
+    }
+    function renderBody(text) {
+      const parts = String(text || "").split("```");
+      return parts.map((part, index) => index % 2 ? "<pre>" + esc(part.replace(/^\w*\n/, "")) + "</pre>" : esc(part)).join("");
+    }
+    function when(ts) {
+      const delta = Date.now() - Number(ts || 0);
+      if (!ts || delta < 0) return "";
+      const min = Math.round(delta / 60000);
+      if (min < 1) return "now";
+      if (min < 60) return min + "m";
+      const hr = Math.round(min / 60);
+      if (hr < 36) return hr + "h";
+      return Math.round(hr / 24) + "d";
+    }
+    function paintChrome() {
+      const doc = session();
+      document.getElementById("thread-title").textContent = doc ? doc.title : "Garlic";
+      document.getElementById("thread-sub").textContent = state.link === "live" ? "Live on the hub" : state.link === "auth" ? "Token required" : state.link === "probing" ? "Probing the hub" : "On device";
+      const pill = document.getElementById("pill");
+      pill.textContent = state.link === "live" ? "LIVE" : state.link === "auth" ? "TOKEN" : state.link === "probing" ? "…" : "BENCH";
+      pill.className = "pill" + (state.link === "live" ? " live" : state.link === "auth" ? " auth" : "");
+      document.querySelectorAll(".navbtn").forEach((button) => button.classList.toggle("on", button.dataset.tab === state.tab));
+    }
+    function paint() {
+      paintChrome();
+      const main = document.getElementById("main");
+      const composer = document.getElementById("composer");
+      if (state.tab === "chat") paintChat(main, composer);
+      else if (state.tab === "memory") paintMemory(main, composer);
+      else paintLink(main, composer);
+      save();
+    }
+    function messageHtml(message, you) {
+      const reason = message.reasoning
+        ? "<details class='fold reason'><summary>Reasoning</summary><div class='reason-body'></div></details>"
+        : "";
+      const tools = (message.tools || []).length
+        ? "<details class='fold tools'><summary>Tools</summary><div class='tool-body'></div></details>"
+        : "";
+      const body = message.content ? renderBody(message.content) : (message.pending ? "<span class='caret'>…</span>" : "");
+      return "<article class='msg" + (you ? " you" : "") + "'><div class='who'>" + (you ? "You" : "Stack") + "</div>" + (you ? "" : reason + tools) + "<div class='bubble'>" + body + "</div></article>";
+    }
+    function fillFolds(article, message) {
+      const reason = article.querySelector(".reason-body");
+      if (reason) reason.textContent = message.reasoning || "";
+      const tools = article.querySelector(".tool-body");
+      if (tools) {
+        tools.textContent = (message.tools || []).map((tool) => (tool.name || "tool") + (tool.done ? "" : " …") + (tool.result ? "\n" + tool.result : "")).join("\n\n");
+      }
+    }
+    function paintChat(main, composer) {
+      const doc = session();
+      const messages = doc.messages || [];
+      if (!messages.length) {
+        main.innerHTML = "<div class='empty'><strong>New conversation</strong>Context starts here. Threads keeps the old ones.</div>";
+      } else {
+        main.innerHTML = "<div id='transcript'>" + messages.map((message) => messageHtml(message, message.role === "user")).join("") + "</div>";
+        const articles = main.querySelectorAll("article");
+        messages.forEach((message, index) => fillFolds(articles[index], message));
+        main.scrollTop = main.scrollHeight;
+      }
+      composer.hidden = false;
+      composer.innerHTML =
+        "<div class='chips'>" +
+        chip("Forge", state.mode === "forge_code", "hot", "forge") +
+        chip("Tools", state.tools, "", "tools") +
+        chip("Think", state.think, "", "think") +
+        chip(state.speak ? "Speak on" : "Speak", state.speak, "", "speak") +
+        "</div>" +
+        (state.error ? "<p class='err'>" + esc(state.error) + "</p>" : "") +
+        "<div class='row'><textarea id='draft' rows='1' enterkeyhint='send' placeholder='Message'>" + esc(state.draft) + "</textarea>" +
+        "<button class='send' id='send' type='button'>" + (state.busy ? "Stop" : "Send") + "</button></div>" +
+        "<button class='listen" + (mic === "rec" ? " rec" : mic === "busy" ? " busy" : "") + "' id='listen' type='button'>" + listenLabel() + "</button>";
+      const draft = document.getElementById("draft");
+      draft.addEventListener("input", () => { state.draft = draft.value; });
+      draft.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); if (!state.busy) send(draft.value); }
+      });
+      document.getElementById("send").onclick = () => state.busy ? stop() : send(draft.value);
+      document.getElementById("listen").onclick = () => toggleMic();
+      composer.querySelectorAll("[data-act]").forEach((button) => {
+        button.onclick = () => {
+          const act = button.dataset.act;
+          if (act === "forge") state.mode = state.mode === "forge_code" ? "chat" : "forge_code";
+          if (act === "tools") state.tools = !state.tools;
+          if (act === "think") state.think = !state.think;
+          if (act === "speak") state.speak = !state.speak;
+          paint();
+        };
+      });
+    }
+    function listenLabel() {
+      if (mic === "rec") return "Listening — tap to end";
+      if (mic === "busy") return "Transcribing…";
+      return "Tap to listen";
+    }
+    function paintListen() {
+      const button = document.getElementById("listen");
+      if (!button) return;
+      button.className = "listen" + (mic === "rec" ? " rec" : mic === "busy" ? " busy" : "");
+      button.textContent = listenLabel();
+    }
+    function chip(label, on, hot, act) {
+      return "<button class='chip" + (on ? (hot ? " hot" : " on") : "") + "' data-act='" + act + "' type='button'>" + label + "</button>";
+    }
+    function paintMemory(main, composer) {
+      composer.hidden = true;
+      const rows = (state.hits.length ? state.hits : state.notes.map((note) => ({ source: "phone", title: "note", snippet: note.text }))).map((hit) =>
+        "<article class='card'><div class='kicker'>" + esc(hit.source || "phone") + "</div><p>" + esc(hit.snippet || hit.text || "") + "</p></article>"
+      ).join("");
+      main.innerHTML = "<h2>Memory</h2><p class='hint'>Search the hub. Notes you add offline stay on the phone.</p>" +
+        "<form id='find'><div class='row'><input id='q' placeholder='Search' /><button class='btn' type='submit'>Search</button></div></form>" +
+        (rows || "<p class='hint'>No notes yet.</p>") +
+        "<form id='add'><label for='note'>Note</label><textarea id='note' placeholder='Field note'></textarea><p><button class='btn' type='submit'>Keep</button></p></form>" +
+        (state.error ? "<p class='err'>" + esc(state.error) + "</p>" : "");
+      document.getElementById("find").onsubmit = async (event) => {
+        event.preventDefault();
+        const q = document.getElementById("q").value.trim();
+        const local = state.notes.filter((note) => !q || note.text.toLowerCase().includes(q.toLowerCase())).map((note) => ({ source: "phone", snippet: note.text }));
+        let remote = [];
+        state.error = "";
+        if (state.link === "live" && q) {
+          try {
+            const body = await hub("GET", "/api/memory/search?q=" + encodeURIComponent(q) + "&limit=8");
+            remote = (body.results || []).map((row) => ({ source: "hub", snippet: row.snippet || row.text || row.content || "" }));
+          } catch (error) { state.error = error.message; }
+        }
+        state.hits = remote.concat(local);
+        paint();
+      };
+      document.getElementById("add").onsubmit = async (event) => {
+        event.preventDefault();
+        const text = document.getElementById("note").value.trim();
+        if (!text) return;
+        state.notes.unshift({ id: String(Date.now()), text: text });
+        state.hits = [];
+        if (state.link === "live") {
+          try { await hub("POST", "/api/memory/add", { text: text, category: "note", tags: "phone" }); }
+          catch (error) { state.error = error.message; }
+        }
+        paint();
+      };
+    }
+    function paintLink(main, composer) {
+      composer.hidden = true;
+      const ps4 = (state.boot && state.boot.ps4) || {};
+      const models = state.models.length ? state.models : (ps4.standby_models || []).map((id) => ({ id: id }));
+      const active = ps4.active_model_id || "";
+      main.innerHTML = "<img class='cover' src='cover.jpg' alt='Garlic LLM Fork cover' />" +
+        "<h2>Link</h2><p class='hint'>No internet after install. Join the travel router, then probe.</p>" +
+        "<div class='chips'><button class='chip" + (state.baseUrl === "http://192.168.8.10:8787" ? " on" : "") + "' data-url='http://192.168.8.10:8787' type='button'>NucBox</button>" +
+        "<button class='chip" + (state.baseUrl === "http://192.168.8.11:8787" ? " on" : "") + "' data-url='http://192.168.8.11:8787' type='button'>Pi 5</button></div>" +
+        "<label for='url'>Hub</label><input id='url' value='" + esc(state.baseUrl) + "' autocapitalize='off' autocorrect='off' spellcheck='false' />" +
+        "<label for='token'>Token</label><input id='token' value='" + esc(state.token) + "' placeholder='Empty if the hub is open' autocapitalize='off' autocorrect='off' spellcheck='false' />" +
+        "<p><button class='btn' id='probe' type='button'>" + (state.link === "probing" ? "Probing…" : "Probe hub") + "</button></p>" +
+        (state.link === "live" && models.length ? "<p class='kicker'>MODEL</p><div class='chips'>" + models.map((model) => "<button class='chip" + (model.id === active || model.loaded ? " on" : "") + "' data-model='" + esc(model.id) + "' type='button'>" + esc(model.id) + "</button>").join("") + "</div>" : "") +
+        (state.error ? "<p class='err'>" + esc(state.error) + "</p>" : "");
+      main.querySelectorAll("[data-url]").forEach((button) => {
+        button.onclick = () => { state.baseUrl = button.dataset.url; paint(); };
+      });
+      document.getElementById("url").onchange = (event) => { state.baseUrl = event.target.value.trim(); };
+      document.getElementById("token").onchange = (event) => { state.token = event.target.value; };
+      document.getElementById("probe").onclick = () => probe();
+      main.querySelectorAll("[data-model]").forEach((button) => {
+        button.onclick = () => switchModel(button.dataset.model);
+      });
+    }
+    async function switchModel(model) {
+      const active = state.boot && state.boot.ps4 && state.boot.ps4.active_model_id;
+      if (!model || model === active || state.link !== "live") return;
+      state.error = "";
+      paint();
+      try {
+        await hub("POST", "/api/ps4/switch", { model: model }, 20000);
+        for (let i = 0; i < 20; i++) {
+          await new Promise((resolve) => setTimeout(resolve, 2500));
+          const status = await hub("GET", "/api/ps4/status");
+          const next = status.ps4 || status;
+          if (!state.boot) state.boot = {};
+          state.boot.ps4 = next;
+          if (next.active_model_id === model && !next.switching_to) break;
+        }
+        await refreshModels();
+        state.error = "";
+      } catch (error) {
+        state.error = error.message;
+      }
+      paint();
+    }
+    async function probe() {
+      const url = document.getElementById("url");
+      const token = document.getElementById("token");
+      if (url) state.baseUrl = url.value.trim();
+      if (token) state.token = token.value;
+      state.link = "probing";
+      state.error = "";
+      paintChrome();
+      const probeBtn = document.getElementById("probe");
+      if (probeBtn) probeBtn.textContent = "Probing…";
+      try {
+        await hub("GET", "/api/health", null, 5000);
+        state.boot = await hub("GET", "/api/mobile/bootstrap", null, 8000);
+        state.link = "live";
+        state.error = "";
+        await refreshModels();
+      } catch (error) {
+        if (state.link !== "auth") state.link = "bench";
+        state.error = error.message || "Hub did not answer. Are you on the travel router?";
+      }
+      paint();
+    }
+    async function refreshModels() {
+      try {
+        const body = await hub("GET", "/api/models");
+        state.models = body.data || [];
+        if (body.active_model_id) {
+          if (!state.boot) state.boot = {};
+          state.boot.ps4 = Object.assign({}, state.boot.ps4 || {}, { active_model_id: body.active_model_id, online: body.online !== false });
+        }
+      } catch (e) { state.models = state.models || []; }
+    }
+    function stop() {
+      if (streamId && window.GarlicNative && GarlicNative.cancel) GarlicNative.cancel(streamId);
+      state.busy = false;
+      const doc = session();
+      const last = doc.messages[doc.messages.length - 1];
+      if (last) last.pending = false;
+      paint();
+    }
+    function schedulePatch() {
+      if (raf) return;
+      raf = requestAnimationFrame(() => { raf = 0; patchLast(); });
+    }
+    function patchLast() {
+      const doc = session();
+      const message = doc.messages[doc.messages.length - 1];
+      const article = document.querySelector("#transcript article:last-child");
+      if (!message || !article || message.role === "user") return;
+      let reason = article.querySelector(".reason");
+      if (message.reasoning) {
+        if (!reason) {
+          reason = document.createElement("details");
+          reason.className = "fold reason";
+          reason.innerHTML = "<summary>Reasoning</summary><div class='reason-body'></div>";
+          article.insertBefore(reason, article.querySelector(".bubble"));
+        }
+        const body = reason.querySelector(".reason-body");
+        if (body) body.textContent = message.reasoning;
+      }
+      let tools = article.querySelector(".tools");
+      if ((message.tools || []).length) {
+        if (!tools) {
+          tools = document.createElement("details");
+          tools.className = "fold tools";
+          tools.innerHTML = "<summary>Tools</summary><div class='tool-body'></div>";
+          article.insertBefore(tools, article.querySelector(".bubble"));
+        }
+        const body = tools.querySelector(".tool-body");
+        if (body) body.textContent = message.tools.map((tool) => (tool.name || "tool") + (tool.result ? "\n" + tool.result : "")).join("\n\n");
+      }
+      const bubble = article.querySelector(".bubble");
+      if (bubble) bubble.innerHTML = message.content ? renderBody(message.content) : (message.pending ? "<span class='caret'>…</span>" : "");
+      const scroller = document.getElementById("main");
+      if (scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 120) scroller.scrollTop = scroller.scrollHeight;
+    }
+    async function send(raw) {
+      const text = String(raw || "").trim();
+      if (!text || state.busy) return;
+      state.draft = "";
+      state.error = "";
+      const doc = session();
+      doc.updated = Date.now();
+      doc.messages.push({ role: "user", content: text });
+      if (!doc.title || doc.title === "New conversation" || doc.title === "FIELD MANUAL") {
+        const users = doc.messages.filter((message) => message.role === "user");
+        if (users.length === 1) doc.title = text.replace(/\s+/g, " ").slice(0, 48);
+      }
+      const assistant = { role: "assistant", content: "", reasoning: "", pending: true, tools: [] };
+      doc.messages.push(assistant);
+      state.busy = true;
+      const forge = state.mode === "forge_code" || /^(\/forge\b|forge mode\b)/i.test(text);
+      paint();
+      try {
+        if (state.link !== "live") {
+          assistant.content = fieldAnswer(text);
+        } else {
+          const history = doc.messages.filter((message) => message !== assistant && message.content).slice(-16).map((message) => ({ role: message.role === "user" ? "user" : "assistant", content: message.content }));
+          await nativeCall("sse", {
+            method: "POST",
+            url: base() + "/api/chat/stream",
+            token: state.token || "",
+            body: JSON.stringify({
+              thread_id: doc.source === "hub" ? doc.id : undefined,
+              title: doc.title,
+              messages: history,
+              mode: forge ? "forge_code" : "chat",
+              tools_enabled: state.tools,
+              thinking_enabled: state.think
+            }),
+            timeoutMs: 300000
+          }, (line) => {
+            const trimmed = String(line || "").trim();
+            if (!trimmed.startsWith("data:")) return;
+            let event;
+            try { event = JSON.parse(trimmed.slice(5).trim()); } catch (e) { return; }
+            if (!event || !event.type) return;
+            if (event.type === "content_delta") assistant.content += event.text || "";
+            if (event.type === "reasoning_delta") assistant.reasoning += event.text || "";
+            if (event.type === "tool_start") assistant.tools.push({ name: event.name || "tool", result: "", done: false });
+            if (event.type === "tool_end") {
+              const tool = assistant.tools.slice().reverse().find((item) => !item.done);
+              if (tool) { tool.done = true; tool.result = typeof event.result === "string" ? event.result : JSON.stringify(event.result || ""); }
+            }
+            if (event.type === "error") state.error = event.message || "Turn failed";
+            if (event.type === "session_saved" && event.session && event.session.id) {
+              doc.id = event.session.id;
+              doc.source = "hub";
+              doc.title = event.session.title || doc.title;
+              state.activeId = doc.id;
+            }
+            schedulePatch();
+          });
+          if (state.speak && assistant.content) {
+            nativeCall("speak", { url: base(), token: state.token || "", text: assistant.content.slice(0, 500), voice: (state.boot && state.boot.voice && state.boot.voice.default_voice) || "piper:auto_bilingual" }).catch(() => {});
+          }
+        }
+      } catch (error) {
+        if (!assistant.content) assistant.content = error.message || "Turn failed";
+        state.error = error.message || "";
+        if (/token/i.test(state.error)) state.link = "auth";
+      } finally {
+        assistant.pending = false;
+        state.busy = false;
+        streamId = null;
+        paint();
+      }
+    }
+    async function toggleMic() {
+      if (mic === "busy") return;
+      if (mic === "rec") {
+        const gen = ++micGen;
+        mic = "busy";
+        paintListen();
+        try {
+          const result = await nativeCall("micStop", { url: base(), token: state.token || "" });
+          if (gen !== micGen) return;
+          mic = "idle";
+          const text = (result && result.text || "").trim();
+          if (!text) { state.error = "Nothing heard."; paint(); return; }
+          state.error = "";
+          if (state.busy) { state.draft = text; paint(); }
+          else send(text);
+        } catch (error) {
+          mic = "idle";
+          state.error = error.message;
+          paint();
+        }
+        return;
+      }
+      if (state.link !== "live") {
+        state.error = "Listen needs the hub. Probe on Link first.";
+        paint();
+        return;
+      }
+      const gen = ++micGen;
+      mic = "rec";
+      state.error = "";
+      paintListen();
+      try {
+        await nativeCall("micStart", {});
+        if (gen !== micGen && mic !== "rec") return;
+      } catch (error) {
+        if (gen !== micGen) return;
+        mic = "idle";
+        state.error = error.message || "Mic failed. Allow the microphone.";
+        paint();
+      }
+    }
+    function newConversation() {
+      const current = session();
+      const empty = current && !(current.messages || []).some((message) => message.role === "user");
+      if (!empty) {
+        const next = blankSession();
+        state.sessions.unshift(next);
+        state.activeId = next.id;
+      }
+      state.tab = "chat";
+      state.draft = "";
+      state.error = "";
+      closeSheet();
+      paint();
+    }
+    function closeSheet() {
+      document.getElementById("sheet").hidden = true;
+    }
+    async function openSheet() {
+      const sheet = document.getElementById("sheet");
+      const list = document.getElementById("sheet-list");
+      const note = document.getElementById("sheet-note");
+      sheet.hidden = false;
+      note.textContent = state.link === "live" ? "Pulling hub threads…" : "On this phone. Probe the hub to pull its threads too.";
+      renderSheet();
+      if (state.link !== "live") return;
+      try {
+        const body = await hub("GET", "/api/sessions");
+        const remote = (body.sessions || body || []);
+        const rows = Array.isArray(remote) ? remote : [];
+        rows.forEach((row) => {
+          if (!row || !row.id) return;
+          const existing = state.sessions.find((item) => item.id === row.id);
+          const updated = Number(row.updated_at || 0);
+          const stamp = updated > 1e12 ? updated : updated > 0 ? updated * 1000 : Date.now();
+          if (existing) {
+            existing.title = row.title || existing.title;
+            existing.source = "hub";
+            if (stamp) existing.updated = Math.max(existing.updated || 0, stamp);
+          } else {
+            state.sessions.push({ id: String(row.id), title: row.title || "Conversation", source: "hub", updated: stamp, messages: [] });
+          }
+        });
+        note.textContent = rows.length ? "Hub threads and phone threads." : "No hub threads yet.";
+        save();
+      } catch (error) {
+        note.textContent = error.message;
+      }
+      renderSheet();
+    }
+    function renderSheet() {
+      const list = document.getElementById("sheet-list");
+      if (!list) return;
+      const rows = ordered();
+      list.innerHTML = rows.map((item) => {
+        const preview = ((item.messages || []).slice().reverse().find((message) => message.content) || {}).content || (item.source === "hub" && !(item.messages || []).length ? "Tap to load" : "Empty");
+        return "<div class='thread" + (item.id === state.activeId ? " on" : "") + "' data-open='" + esc(item.id) + "'><div class='meta'><strong>" + esc(item.title) + "</strong><span>" + esc(when(item.updated)) + " · " + esc(preview.replace(/\s+/g, " ").slice(0, 72)) + "</span></div><button class='trash' data-del='" + esc(item.id) + "' type='button'>Del</button></div>";
+      }).join("");
+      list.querySelectorAll("[data-open]").forEach((row) => {
+        row.onclick = (event) => {
+          if (event.target.closest("[data-del]")) return;
+          openThread(row.dataset.open);
+        };
+      });
+      list.querySelectorAll("[data-del]").forEach((button) => {
+        button.onclick = (event) => {
+          event.stopPropagation();
+          removeThread(button.dataset.del);
+        };
+      });
+    }
+    async function openThread(id) {
+      let doc = state.sessions.find((item) => item.id === id);
+      if (!doc) return;
+      state.activeId = id;
+      state.tab = "chat";
+      state.error = "";
+      if (doc.source === "hub" && state.link === "live" && !(doc.messages || []).length) {
+        closeSheet();
+        paint();
+        try {
+          const body = await hub("GET", "/api/sessions/" + encodeURIComponent(id));
+          const messages = (body.messages || []).map((row) => ({
+            role: row.role === "user" ? "user" : "assistant",
+            content: typeof row.content === "string" ? row.content : "",
+            reasoning: typeof row.reasoning_content === "string" ? row.reasoning_content : (row.reasoning || ""),
+            tools: []
+          })).filter((row) => row.role === "user" || row.content || row.reasoning);
+          doc = state.sessions.find((item) => item.id === id) || doc;
+          doc.messages = messages;
+          doc.title = body.title || doc.title;
+          doc.source = "hub";
+          doc.updated = Date.now();
+        } catch (error) {
+          state.error = error.message;
+        }
+      }
+      closeSheet();
+      paint();
+    }
+    async function removeThread(id) {
+      const doc = state.sessions.find((item) => item.id === id);
+      if (!doc) return;
+      if (doc.source === "hub" && state.link === "live") {
+        try { await hub("DELETE", "/api/sessions/" + encodeURIComponent(id)); } catch (error) { state.error = error.message; }
+      }
+      state.sessions = state.sessions.filter((item) => item.id !== id);
+      if (!state.sessions.length) state.sessions.push(blankSession());
+      if (!state.sessions.some((item) => item.id === state.activeId)) state.activeId = ordered()[0].id;
+      save();
+      renderSheet();
+      paint();
+    }
+    document.getElementById("open-threads").onclick = () => openSheet();
+    document.getElementById("new-chat").onclick = () => newConversation();
+    document.getElementById("sheet-new").onclick = () => newConversation();
+    document.getElementById("sheet-close").onclick = () => closeSheet();
+    document.getElementById("sheet").onclick = (event) => { if (event.target.id === "sheet") closeSheet(); };
+    document.querySelectorAll(".navbtn").forEach((button) => {
+      button.onclick = () => {
+        if (mic === "rec") toggleMic();
+        state.tab = button.dataset.tab;
+        paint();
+      };
+    });
+    paint();
+    if (state.baseUrl) probe();
+  </script>
+</body>
+</html>
