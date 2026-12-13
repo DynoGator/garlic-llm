@@ -133,6 +133,13 @@ flowchart LR
   - Full guide: [**docs/ARM64_PI5_PORT.md**](docs/ARM64_PI5_PORT.md).
 - **Mobile-Ready Backend & Contract:** Configurable CORS (`[server] cors_origins`, `X-Garlic-Token` header + `OPTIONS` preflight support), new **`GET /api/mobile/bootstrap`** (active PS4 model, `chat`/`forge_code` modes, voice readiness, hub version, endpoint map) and **`GET /api/models`**, plus documented SSE event schemas and the Voice-to-FORGE flow in [**docs/ANDROID_API_CONTRACT.md**](docs/ANDROID_API_CONTRACT.md).
 
+### 10. 3-Tier Working Memory, Auto-Compaction & Auto-Context Refresh (v1.4.0)
+
+- **KV-Cache-Locked 3-Zone Prompt Layout (fixes 52s TTFT / `cached_tokens: 0` sessions):** Zone 0 (immutable static system prefix, byte-identical every turn) + Zone 1 (`<WORKING_MEMORY_STATE_VECTOR epoch="N">`, epoch-pinned and frozen between rollovers) + Zone 2 (append-only turns since the epoch anchor + deterministic per-turn `<STATE_DELTA>` tails). Verified live on the 27B: turn 2+ keeps 1333/1397 prefix tokens and drops TTFT from **22.3s → 1.1-2.9s (~19x)**.
+- **Dual-Watermark Context Governor:** soft compaction at 60% and hard State-Vector rollover at 78% of the **KV-safe budget** — `min(max_context_budget, PS4 27B GDN park floor 16384 − generation reserve)`, the only envelope in which the PS4 keeps its cross-request KV state copy (`chat/api_run.inc`).
+- **Deterministic NucBox-Side Fact Extractor (zero PS4 tokens):** every tool result is parsed into `[VERIFIED]` SQLite facts — endpoints, HTTP states, JSON schemas, code/class definitions, voice IDs, errors/ruled-out dead ends, spool pointers — with log-spam line collapsing in tool caps. **Anti-thrash guard:** reasoning-only stalls get a single-shot recovery nudge instead of dropping the task.
+- **Auto-Context Refresh:** atomic JSON+MD checkpoints in `~/Desktop/memory/state_vectors/`, hybrid Stage A (deterministic) / Stage B (bounded 25s PS4 semantic pass, seamless fallback) compiler, `/refresh` + `/compact` commands, `scripts/context_refresh.py inspect|refresh|handoff` CLI, `GET/POST /api/sessions/{id}/memory|compact|refresh-context|memory/promote`, and a UI WM pill with KV hit-ratio badge. Full guide: [**docs/WORKING_MEMORY.md**](docs/WORKING_MEMORY.md).
+
 ---
 
 ## Quickstart (Debian 13 Trixie x86_64)

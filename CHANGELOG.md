@@ -3,6 +3,32 @@
 All notable changes to the **Garlic LLM Host Control Plane** (`DynoGator/garlic-llm`) are documented here.
 Upstream PS4 console inference engine changes are tracked separately in [`docs/UPSTREAM_PS4_CONSOLE.md`](docs/UPSTREAM_PS4_CONSOLE.md).
 
+## [1.4.0] - 2026-12-13
+
+### Added
+- **3-Tier Persistent Working Memory Engine** (`src/garlic_hub/working_memory.py`):
+  - **L1 Hot State Vector** (`<WORKING_MEMORY_STATE_VECTOR epoch="N">`, ≤1200 tokens): OBJECTIVE, salience-ranked `[VERIFIED]` facts, FILES_AND_ARTIFACTS, RULED_OUT, DECISIONS_LOCKED, NEXT_STEP_CURSOR. Epoch-pinned: byte-identical between rollovers so the PS4 KV prefix cache stays hot.
+  - **L2 Warm Episodes** in `~/Desktop/memory/working_memory.db` (SQLite WAL + FTS5): compacted turn bundles & tool digests with <15 ms surgical snippet recall.
+  - **L3 Cold Promotion** to `rag.db`: durable verified facts exported to `technical_docs/auto_learned/` and re-indexed via the `mem.py`-compatible ingest — `rag.db` integrity preserved.
+  - Deterministic NucBox-side fact extractor (endpoints, HTTP states, JSON/Pydantic schemas, code defs incl. `grep -n` output, voice IDs, systemd states, errors, spool pointers) at zero PS4 token cost.
+  - Smart tool-output hygiene: repetitive log lines collapse (`[... N similar lines collapsed ...]`) before word/char caps; high-entropy lines preserved; full raw spool retained.
+- **Dual-Watermark Context Governor & Auto-Context Refresh** (`src/garlic_hub/context_refresh.py`):
+  - KV-safe effective budget = `min(max_context_budget, kv_park_floor 16384 − output_reserve 3584) = 12800`; soft compaction at 60%, hard State-Vector rollover at 78%; `/refresh` + `/compact` chat commands.
+  - Atomic JSON + Markdown checkpoints in `~/Desktop/memory/state_vectors/`; hybrid compiler: Stage A deterministic (<50 ms) + Stage B bounded PS4 semantic pass (temp 0.1, 450 tokens, 25 s timeout) with seamless fallback.
+  - Append-only Zone 2 windows (KV-cache-safe), anti-thrash single-shot recovery nudge.
+- **CLI:** `scripts/context_refresh.py inspect|refresh|handoff` (env `GARLIC_HUB_URL`, `GARLIC_HUB_TOKEN`).
+- **API:** `GET /api/sessions/{id}/memory`, `POST …/compact`, `POST …/refresh-context`, `POST …/memory/promote`; `working_memory` block in `/api/health`; `working_memory` SSE events; UI WM pill (epoch · facts · KV ratio) + Refresh/L3 buttons.
+- **Tests:** `tests/control_plane/test_working_memory.py` (23 tests) — extraction, dedup caps, Zone byte-stability, compaction/rollover persistence, CLI, L2/L3, anti-thrash fallback.
+- **Docs:** [`docs/WORKING_MEMORY.md`](docs/WORKING_MEMORY.md) full architecture & usage guide.
+- **Imported private-fork content** (sanitized): `android/` WebView+HubBridge client and `contrib/grok-app-builder/` workspace (see `contrib/IMPORTED-FROM.md`).
+
+### Changed
+- Hub version → **1.4.0** (`pyproject.toml` sync).
+- `nucbox-voice` `SpeechRequest` (live file at `~/nucbox-voice/voice_server.py`, backup `*.bak-20261213`) gained a backward-compatible Pydantic v2 `model_validator(mode="before")` mapping legacy `text` → OpenAI-spec `input` (422 fix).
+
+### Fixed
+- 52s TTFT / zero KV-cache-hit sessions: prompts are now held inside the 27B GDN park floor envelope and Zone 0+1 are byte-locked — live PS4 log shows turn 2/3 keeping 1333/1397 prefix tokens at 1.14 s / 2.92 s prefill (vs 22.3 s cold).
+
 ## [1.3.0] - 2026-12-11
 
 ### Added

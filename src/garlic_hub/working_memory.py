@@ -378,13 +378,16 @@ def extract_tool_facts(
     for unit, state in SYSTEMD_STATE_RE.findall(text):
         add(FACT_TYPE_SERVICE, unit, f"systemd state: {state}", src)
 
-    # 6. Code & schema discoveries.
-    for m_def in PY_DEF_RE.finditer(text):
+    # 6. Code & schema discoveries. `grep -n` style output gets its
+    #    line-number prefixes stripped first so class/def/field patterns match
+    #    (the lookahead keeps the line's own indentation intact).
+    norm_text = re.sub(r"(?m)^\s*\d+[:-](?=\s*\S)", "", text)
+    for m_def in PY_DEF_RE.finditer(norm_text):
         kind = "class" if "class" in m_def.group(0) else "def"
         add(FACT_TYPE_CODE_DEF, f"{kind} {m_def.group(1)}", f"{kind} `{m_def.group(1)}` defined (from {tool_name} output)", src)
-    fields = PY_FIELD_RE.findall(text)
-    if fields and "class" in text:
-        cls = PY_DEF_RE.search(text)
+    fields = PY_FIELD_RE.findall(norm_text)
+    if fields and "class" in norm_text:
+        cls = PY_DEF_RE.search(norm_text)
         cls_name = cls.group(1) if cls else "?"
         field_desc = ", ".join(f"{n}: {t.strip()}" for n, t in fields[:8])
         add(FACT_TYPE_SCHEMA, f"pydantic:{cls_name}", f"fields: {field_desc}", src)

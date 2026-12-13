@@ -74,6 +74,19 @@ def test_extract_speech_request_schema_and_fields() -> None:
     assert any("/home/dynogator/nucbox-voice/voice_server.py" == f["key"] for f in by_type.get("file", []))
 
 
+def test_extract_grep_numbered_output() -> None:
+    """grep -n line prefixes must not block class/field extraction."""
+    grep_out = (
+        "237:class SpeechRequest(BaseModel):\n"
+        "238-    input: str = Field(..., min_length=1)\n"
+        "239-    voice: str = Field(default=\"default\")\n"
+    )
+    facts = extract_tool_facts("run_shell", {"command": "grep -n -A6 'class SpeechRequest' /x/voice_server.py"}, grep_out, 0)
+    assert any(f["fact_type"] == "code_def" and "SpeechRequest" in f["key"] for f in facts)
+    schema = [f for f in facts if f["fact_type"] == "schema" and f["key"] == "pydantic:SpeechRequest"]
+    assert schema and "input: str" in schema[0]["value"] and "voice: str" in schema[0]["value"]
+
+
 def test_extract_voice_registry_ids() -> None:
     payload = json.dumps(
         {

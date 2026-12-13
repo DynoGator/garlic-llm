@@ -99,19 +99,76 @@ def cmd_refresh(args: argparse.Namespace) -> int:
     if args.inject_continuation:
         cont = result.get("continuation") or {}
         cursor = (cont.get("message") or "").replace("Continuation queued: ", "")
-        chat = _http_json(
-            "POST",
-            f"{args.hub}/api/chat/stream",
-            args.token,
+        print("\n--- continuation turn via /api/chat/stream (streaming) ---")
+        return _stream_continuation(args, cursor or "Continue the pending next step.")
+    return 0
+
+
+def _stream_continuation(args: argparse.Namespace, message: str) -> None:
+    """Fire the continuation turn and stream progress lines (never goes silent)."""
+    import urllib.request
+
+    req = urllib.request.Request(
+        f"{args.hub}/api/chat/stream",
+        data=json.dumps(
             {
                 "thread_id": args.session,
-                "messages": [{"role": "user", "content": cursor or "Continue the pending next step."}],
+                "messages": [{"role": "user", "content": message}],
                 "title": f"Continuation ({args.session})",
-            },
-            timeout=600.0,
-        )
-        print("\n--- continuation turn queued via /api/chat/stream ---")
-        _print_json({"queued": chat.get("ok", True), "detail": chat})
+            }
+        ).encode("utf-8"),
+        method="POST",
+    )
+    req.add_header("Content-Type", "application/json")
+    req.add_header("Accept", "text/event-stream")
+    if args.token:
+        req.add_header("X-Garlic-Token", args.token)
+    t0 = time.time()
+    deltas = 0
+    final_metrics: dict = {}
+    try:
+        with urllib.request.urlopen(req, timeout=600) as resp:  # noqa: S310 (trusted local hub)
+            buf = b""
+            while True:
+                chunk = resp.readline()
+                if not chunk:
+                    break
+                buf += chunk
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    line = line.decode("utf-8", errors="replace").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    payload = line[5:].strip()
+                    if not payload:
+                        continue
+                    try:
+                        evt = json.loads(payload)
+                    except Exception:
+                        continue
+                    et = evt.get("type")
+                    if et == "content_delta":
+                        deltas += 1
+                        if deltas == 1 or deltas % 25 == 0:
+                            print(f"  [continuation +{time.time() - t0:5.1f}s] {deltas} content delta(s)...", flush=True)
+                    elif et == "metrics":
+                        final_metrics = evt
+                        print(
+                            f"  [continuation done +{time.time() - t0:5.1f}s] prompt={evt.get('prompt_tokens')} "
+                            f"cached={evt.get('cached_tokens')} ttft={evt.get('ttft_ms')}ms",
+                            flush=True,
+                        )
+                    elif et == "working_memory":
+                        print(f"  [wm:{evt.get('event')}] {json.dumps(evt.get('detail'))[:160]}", flush=True)
+                    elif et == "error":
+                        print(f"  [error] {str(evt.get('message'))[:200]}", flush=True)
+                    if time.time() - t0 - (getattr(_stream_continuation, "_last_beat", 0) or 0) >= 30:
+                        _stream_continuation._last_beat = time.time() - t0
+                        print(f"  [continuation +{time.time() - t0:5.1f}s] waiting (reasoning/prefill)...", flush=True)
+    except Exception as exc:
+        print(f"  [continuation stream ended] {exc}")
+    print(f"continuation summary: {deltas} delta(s), {time.time() - t0:.1f}s, metrics={bool(final_metrics)}")
+    return 0
     return 0
 
 
