@@ -110,7 +110,10 @@ HTTP_STATUS_RE = re.compile(r"\bHTTP[/ ]?(?:\d(?:\.\d)?\s+)?(\d{3})\b", re.IGNOR
 HTTP_LINE_STATUS_RE = re.compile(r"\bHTTP[/ ][\d.]+[\"']?\s+(\d{3})\b")
 JSON_KEYS_RE = re.compile(r'"([A-Za-z_][A-Za-z0-9_]{1,40})"\s*:')
 PY_DEF_RE = re.compile(r"^\s*(?:class|def|async\s+def)\s+([A-Za-z_][A-Za-z0-9_]*)", re.MULTILINE)
-PY_FIELD_RE = re.compile(r"^\s{4,}([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([A-Za-z0-9_\[\]| .,]+?)(?:\s*=|$)", re.MULTILINE)
+PY_FIELD_RE = re.compile(
+    r"^\s{4,}([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([A-Za-z0-9_\[\]| .,]+?)(?:\s*=\s*(.+?))?\s*$",
+    re.MULTILINE,
+)
 GIT_HASH_RE = re.compile(r"\b[0-9a-f]{7,40}\b")
 SYSTEMD_STATE_RE = re.compile(r"^([A-Za-z0-9_.@\-]+\.(?:service|socket|timer|target|mount))\s*[─\-]?\s*([a-z]+)", re.MULTILINE)
 TRACEBACK_RE = re.compile(r"^(?:Traceback|(?:\w+\.)*\w+(?:Error|Exception|Warning)\b[:\s])", re.MULTILINE)
@@ -389,8 +392,14 @@ def extract_tool_facts(
     if fields and "class" in norm_text:
         cls = PY_DEF_RE.search(norm_text)
         cls_name = cls.group(1) if cls else "?"
-        field_desc = ", ".join(f"{n}: {t.strip()}" for n, t in fields[:8])
-        add(FACT_TYPE_SCHEMA, f"pydantic:{cls_name}", f"fields: {field_desc}", src)
+        parts: list[str] = []
+        for name, type_name, default in fields[:8]:
+            type_name = type_name.strip()
+            default = (default or "").strip().rstrip(",")
+            if len(default) > 64:
+                default = default[:61] + "..."
+            parts.append(f"{name}: {type_name} = {default}" if default else f"{name}: {type_name}")
+        add(FACT_TYPE_SCHEMA, f"pydantic:{cls_name}", f"fields: {', '.join(parts)}", src)
     paths_text = URL_RE.sub(" ", text)
     paths_args = URL_RE.sub(" ", arg_str)
     for path in dict.fromkeys(PATH_RE.findall(paths_args) + PATH_RE.findall(paths_text)):

@@ -74,7 +74,8 @@ source_ref, confidence='verified', salience_score, created_at)`:
 - **Endpoints & HTTP states** — URLs, ports, status codes (incl. combined-log
   `"HTTP/1.1" 200` lines), 4xx/5xx auto-tagged as ruled-out errors.
 - **Code & schema discoveries** — `class`/`def` definitions, Pydantic fields
-  (`pydantic:SpeechRequest → fields: input: str, voice: str …`), file paths
+  with defaults and `Field(...)` constraints
+  (`pydantic:SpeechRequest → fields: input: str = Field(..., min_length=1), voice: str = Field(default="default") …`), file paths
   with line ranges and content hashes, git commits — including `grep -n`
   numbered output.
 - **Voice / service registries** — exact voice IDs from

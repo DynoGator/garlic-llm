@@ -35,6 +35,22 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any
 
+
+def coerce_speech_payload(data: Any) -> Any:
+    """Map a legacy ``text`` field onto OpenAI-spec ``input`` when ``input`` is empty.
+
+    ``input`` stays primary. Extra keys such as ``format`` are left in place so
+    Pydantic ignores them. This helper sits above the heavy ML imports so tests
+    can load it without starting the voice runtime.
+    """
+    if isinstance(data, dict):
+        text_val = data.get("text")
+        if text_val is not None and not str(data.get("input") or "").strip():
+            data = dict(data)
+            data["input"] = text_val
+    return data
+
+
 # Configure CPU thread pools before importing numpy / torch / onnxruntime
 _CORES = os.cpu_count() or 4
 _IS_ARM64 = platform.machine().lower() in ("aarch64", "arm64")
@@ -61,7 +77,7 @@ from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
 from fastapi.responses import Response  # noqa: E402
 from kokoro_onnx import Kokoro  # noqa: E402
 from piper_tts import PiperVoice  # noqa: E402
-from pydantic import BaseModel, Field  # noqa: E402
+from pydantic import BaseModel, Field, model_validator  # noqa: E402
 
 torch.set_num_threads(CPU_THREADS)
 try:
@@ -245,6 +261,11 @@ class SpeechRequest(BaseModel):
     speed: float = Field(default=1.0, ge=0.65, le=1.45)
     exaggeration: float = Field(default=0.5, ge=0.1, le=1.0)
     cfg_weight: float = Field(default=0.5, ge=0.1, le=1.0)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _map_legacy_text_field(cls, data: Any) -> Any:
+        return coerce_speech_payload(data)
 
 
 class NeuralVoiceRuntime:

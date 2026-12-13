@@ -194,6 +194,9 @@ def test_resolve_chat_mode_sticky_and_explicit_override() -> None:
         "mv ~/garlic-llm/models /tmp/stolen-models",
         "cp /tmp/evil.onnx ~/garlic-llm/models/evil.onnx",
         "sqlite3 ~/Desktop/memory/rag.db 'DROP TABLE chunks;'",
+        "rm -f ~/Desktop/memory/working_memory.db",
+        "rm -f ~/Desktop/memory/working_memory.db-wal",
+        "sqlite3 ~/Desktop/memory/working_memory.db 'DROP TABLE wm_facts;'",
         "tee /etc/cron.d/evil < /tmp/payload",
     ],
 )
@@ -212,6 +215,7 @@ def test_shell_guard_blocks_protected_path_destruction(cmd: str) -> None:
         "python3 /home/dynogator/Desktop/memory/mem.py stats",
         "python3 /home/dynogator/Desktop/memory/prune_tmp.py --dry-run",
         "sqlite3 ~/Desktop/memory/rag.db 'SELECT count(*) FROM chunks;'",
+        "sqlite3 ~/Desktop/memory/working_memory.db 'PRAGMA integrity_check;'",
         "ls -lh ~/garlic-llm/models",
     ],
 )
@@ -230,15 +234,22 @@ async def test_write_file_blocks_protected_targets(tmp_path: Path, monkeypatch: 
     tools = app.state.tools
 
     db_path = llm_home / "rag.db"
-    db_header_before = db_path.read_bytes()[:16] if db_path.exists() else None
-    for target in ("/etc/garlic-test.conf", str(db_path), "/home/dynogator/garlic-llm/models/bad.gguf"):
+    wm_path = llm_home / "working_memory.db"
+    before = {
+        path: path.read_bytes() if path.exists() else None
+        for path in (db_path, wm_path)
+    }
+    for target in ("/etc/garlic-test.conf", str(db_path), str(wm_path), "/home/dynogator/garlic-llm/models/bad.gguf"):
         assert path_is_protected_write(Path(target), llm_home=llm_home)
         out = await tools.execute("write_file", {"path": target, "content": "corrupt"}, word_cap=200)
         assert "blocked by safety guard" in out
-        if target != str(db_path):
+        if target not in (str(db_path), str(wm_path)):
             assert not Path(target).exists()
-    if db_header_before is not None:
-        assert db_path.read_bytes()[:16] == db_header_before
+    for path, snapshot in before.items():
+        if snapshot is None:
+            assert not path.exists()
+        else:
+            assert path.read_bytes() == snapshot
 
     ok_out = await tools.execute("write_file", {"path": str(tmp_path / "ok.py"), "content": "print(1)\n"}, word_cap=200)
     assert ok_out.startswith("Wrote ")

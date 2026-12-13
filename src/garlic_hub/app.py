@@ -55,6 +55,7 @@ from .memory_rag import MemoryRAGService
 from .model_catalog import ModelCatalogService
 from .ps4_adapter import PS4Adapter
 from .sessions import SessionManager, is_valid_thread_id
+from .speech_compat import coerce_speech_payload
 from .telemetry import TelemetryManager
 from .tools import ALLOWED_TOOL_NAMES, OPENAI_TOOLS_SCHEMA, ToolDispatcher
 from .working_memory import WorkingMemoryConfig, WorkingMemoryService
@@ -1121,6 +1122,7 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
             body = await request.json()
         except Exception as exc:
             raise HTTPException(status_code=400, detail="Expected JSON body for /v1/audio/speech") from exc
+        body = coerce_speech_payload(body)
         if not isinstance(body, dict) or not str(body.get("input") or "").strip():
             raise HTTPException(status_code=400, detail="Non-empty 'input' field is required")
 

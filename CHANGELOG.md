@@ -3,6 +3,13 @@
 All notable changes to the **Garlic LLM Host Control Plane** (`DynoGator/garlic-llm`) are documented here.
 Upstream PS4 console inference engine changes are tracked separately in [`docs/UPSTREAM_PS4_CONSOLE.md`](docs/UPSTREAM_PS4_CONSOLE.md).
 
+## [1.4.1] - 2026-12-13
+
+### Fixed
+- **Voice source of truth:** `scripts/voice/voice_server.py` now carries the live `SpeechRequest` validator that maps legacy `text` → OpenAI-spec `input` (unknown keys such as `format` stay ignored). The hub proxy `POST /v1/audio/speech` applies the same map before it forwards, so phones and the Android client can send either key. The ARM64 / Pi 5 thread budget stays in that same voice file, so `scripts/setup_nucbox_voice.sh` no longer overwrites the compat fix or the Pi thread cap.
+- **Schema facts keep constraints:** the working-memory extractor records Pydantic defaults and `Field(...)` constraints (for example `speed: float = 1.0`, `input: str = Field(..., min_length=1)`), not only names and types.
+- **Memory DB guards:** destructive `run_shell` / `write_file` paths now protect `~/Desktop/memory/working_memory.db` (and its `-wal`/`-shm`/`-journal` sidecars) the same way they protect `rag.db`. Read-only `sqlite3` queries and `mem.py` stay allowed.
+
 ## [1.4.0] - 2026-12-13
 
 ### Added

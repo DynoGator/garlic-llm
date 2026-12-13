@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import re
 import sqlite3
 import subprocess
 import sys
@@ -32,10 +31,8 @@ from garlic_hub.context_refresh import (
 )
 from garlic_hub.working_memory import (
     WorkingMemoryConfig,
-    WorkingMemoryDB,
     WorkingMemoryService,
     collapse_repeated_lines,
-    compile_state_vector,
     extract_tool_facts,
 )
 
@@ -69,7 +66,7 @@ def test_extract_speech_request_schema_and_fields() -> None:
     assert any("SpeechRequest" in f["key"] for f in by_type.get("code_def", []))
     schema = [f for f in by_type.get("schema", []) if f["key"] == "pydantic:SpeechRequest"]
     assert schema, f"missing pydantic schema fact: {facts}"
-    for field in ("input: str", "voice: str", "response_format: str"):
+    for field in ("input: str", 'voice: str = "piper:en_lessac"', "response_format: str = \"wav\"", "speed: float = 1.0"):
         assert field in schema[0]["value"]
     assert any("/home/dynogator/nucbox-voice/voice_server.py" == f["key"] for f in by_type.get("file", []))
 
@@ -84,7 +81,8 @@ def test_extract_grep_numbered_output() -> None:
     facts = extract_tool_facts("run_shell", {"command": "grep -n -A6 'class SpeechRequest' /x/voice_server.py"}, grep_out, 0)
     assert any(f["fact_type"] == "code_def" and "SpeechRequest" in f["key"] for f in facts)
     schema = [f for f in facts if f["fact_type"] == "schema" and f["key"] == "pydantic:SpeechRequest"]
-    assert schema and "input: str" in schema[0]["value"] and "voice: str" in schema[0]["value"]
+    assert schema and "input: str = Field(..., min_length=1)" in schema[0]["value"]
+    assert "voice: str = Field(default=\"default\")" in schema[0]["value"]
 
 
 def test_extract_voice_registry_ids() -> None:

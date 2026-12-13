@@ -288,7 +288,7 @@ _SQLITE_WRITE_RE = re.compile(r"\b(?:drop|delete|update|insert|alter|vacuum|repl
 
 
 def _is_protected_path_token(raw: str, repo_cwd: bool = False) -> bool:
-    """True when a shell token targets /etc, /var/cache/debconf, garlic-llm/models, or rag.db."""
+    """True when a shell token targets /etc, /var/cache/debconf, garlic-llm/models, or a memory DB."""
     tok = raw.strip("\"'` \t")
     if "=" in tok and tok.split("=", 1)[0].lower() in ("of", "target", "dest", "destination"):
         tok = tok.split("=", 1)[1].strip("\"'`")
@@ -313,7 +313,12 @@ def _is_protected_path_token(raw: str, repo_cwd: bool = False) -> bool:
         return True
     if repo_cwd and (norm == "models" or norm.startswith("models/")):
         return True
-    return bool(re.search(r"(?:^|/)Desktop/memory/rag\.db(?:-(?:wal|shm|journal))?$", norm))
+    return bool(
+        re.search(
+            r"(?:^|/)Desktop/memory/(?:rag|working_memory)\.db(?:-(?:wal|shm|journal))?$",
+            norm,
+        )
+    )
 
 
 def _segment_mutates_protected_path(segment: str, repo_cwd: bool = False) -> bool:
@@ -369,7 +374,7 @@ def shell_command_blocked_reason(command: str) -> str | None:
         if _segment_mutates_protected_path(stripped, repo_cwd=repo_cwd):
             return (
                 "destructive write/delete on a protected path "
-                "(/etc, /var/cache/debconf, garlic-llm/models, or Desktop/memory/rag.db)"
+                "(/etc, /var/cache/debconf, garlic-llm/models, or Desktop/memory rag.db / working_memory.db)"
             )
     return None
 
@@ -380,7 +385,7 @@ def path_is_sensitive(target: Path) -> bool:
 
 
 def path_is_protected_write(target: Path, llm_home: Path | None = None) -> bool:
-    """True for system/model-weight paths and the live SQLite RAG DB that write_file must not overwrite."""
+    """True for system/model-weight paths and the live memory DBs that write_file must not overwrite."""
     raw = str(target).replace("\\", "/")
     if raw == "/etc" or raw.startswith("/etc/"):
         return True
@@ -388,12 +393,13 @@ def path_is_protected_write(target: Path, llm_home: Path | None = None) -> bool:
         return True
     if re.search(r"(?:^|/)garlic-llm/models(?:/|$)", raw):
         return True
-    if re.search(r"(?:^|/)Desktop/memory/rag\.db(?:-(?:wal|shm|journal))?$", raw):
+    if re.search(r"(?:^|/)Desktop/memory/(?:rag|working_memory)\.db(?:-(?:wal|shm|journal))?$", raw):
         return True
     if llm_home is not None:
-        db_base = str(llm_home / "rag.db")
-        if raw in (db_base, f"{db_base}-wal", f"{db_base}-shm", f"{db_base}-journal"):
-            return True
+        for name in ("rag.db", "working_memory.db"):
+            db_base = str(llm_home / name)
+            if raw in (db_base, f"{db_base}-wal", f"{db_base}-shm", f"{db_base}-journal"):
+                return True
     return False
 
 
