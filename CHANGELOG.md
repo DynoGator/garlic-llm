@@ -3,6 +3,28 @@
 All notable changes to the **Garlic LLM Host Control Plane** (`DynoGator/garlic-llm`) are documented here.
 Upstream PS4 console inference engine changes are tracked separately in [`docs/UPSTREAM_PS4_CONSOLE.md`](docs/UPSTREAM_PS4_CONSOLE.md).
 
+## [1.4.2] - 2026-12-16
+
+### Added
+- **LAN fleet probe** (`src/garlic_hub/lan_fleet.py`) — live, measured-only readings from the travel-router LAN: NucBox hub services, Pi 5 Picto-Sight bridge (`hackrf_info` / `hailortcli` identity, systemd units, listen ports), Pixel 9 Pro DSLV telemetry/C2/receiver, PS4 inference + FTP, and the GL-AR750S router. Operator SSH password stays in `<config_dir>/lan-secrets.toml` (env `GARLIC_LAN_SSH_PASS` override) and is scrubbed from every payload by `public_fleet`. API: `GET /api/lan/fleet`, `POST /api/lan/pi5/action` (hardware/realscan/doctor/tune), `POST /api/lan/exec`. Hub UI gained a Travel-router LAN panel with the same controls.
+- **Cross-platform radio probe** (`src/garlic_hub/radio_platform.py`) — `GET /api/radio/platform` reports only what sysfs / `hackrf_info` / `iio_info` / a TCP check actually saw on the NucBox and the Pi (HackRF One, AD9363-rev5 / LibreSDR / Pluto, Leo Bodnar LBE-1421, u-blox, DSLV-ZPDI). Hailo-8 stays on the Pi. No tune, scan, or transmit; Picto-Sight is never imported.
+- **Model tools `hackrf` and `radio`** — the hub LLM can read HackRF identity/tune/scan/doctor on the Pi and probe radios on both hosts. `hackrf command` is allowlisted to `hackrf_*` binaries with firmware writers (`hackrf_spiflash`, `hackrf_cpldjtag`) refused and no shell operators.
+- **Streaming repetition watchdog** (`RepetitionWatchdog` in `src/garlic_hub/budget.py`) — detects a short n-gram repeating consecutively in the PS4 stream (the "FXBRL, FXBRL, …" sampler-degeneration failure), aborts the round, strips the loop from the persisted transcript, and reports `watchdog_tripped` in metrics.
+- **Search hygiene** (`src/garlic_hub/tools.py`) — bare year/number tokens no longer qualify a hit (Bank of Canada CSV links), e-commerce hosts drop unless the query shows shopping intent, Bing RSS/HTML backends get a strict 2-token relevance gate, and `sanitize_search_snippet` strips CSV dumps / number lists / repeated-token runs before they reach the model context.
+- **Repetition controls on every chat payload** — `repeat_penalty` / `repeat_last_n` (+ `presence_penalty` / `frequency_penalty` when non-zero) from `config/models.toml` (defaults 1.13 / 192; the three 27B profiles 1.15 / 256). The PS4 garlic-llm C parser whitelists its own fields and ignores them; llama.cpp-compatible backends apply them.
+- **`[lan]` config section** (`config/default.toml`) — measured fleet addresses, consumed by `lan_settings()` with the same fallbacks.
+
+### Changed
+- **Measured LAN addressing everywhere** — the retired `192.168.8.11:8787` "Pi 5 hub" is gone from the Android client (with a localStorage migration shim), `docs/ANDROID_API_CONTRACT.md`, `docs/ARM64_PI5_PORT.md`, and `contrib/grok-app-builder/`. The NucBox at `192.168.8.10:8787` is the only hub; the Pi 5 is Picto-Sight at `192.168.8.186:8765`; Pixel DSLV telemetry is `192.168.8.179:8777`; the router is `192.168.8.1`. `picto_ctl.py` reads the operator SSH password from `lan-secrets.toml` with env override.
+- **Findings-report contract is forge/diagnostic-only** — normal chat close-round asks for a direct answer and, on an empty tool-only answer, persists an honest short note instead of the mechanical findings template. The diagnostic "one tool batch, then write the findings" rule moved into the forge-mode system suffix.
+- **Default voice → Kokoro `am_michael`** — `NUCBOX_VOICE_DEFAULT` override in `scripts/setup_nucbox_voice.sh`, natural-voice preference in `voice_server.py`, and matching UI prefs. Voice catalog now groups natural neural voices vs. legacy synthetic.
+- **Pi 5 edge serial honesty** — the Picto-Sight bridge serial is no longer reported as "verified"; `hackrf_info` on the Pi is the check.
+- Hub version → **1.4.2** (`pyproject.toml` + `src/garlic_hub/__init__.py` sync).
+
+### Fixed
+- **Bing HTML backend silently disabled** — the captcha-marker gate (reCAPTCHA/hcaptcha scripts load on ordinary Bing result pages) now only applies when no organic results parsed.
+- **Poisoned-context loop end-to-end** — the 2026-12-16 thread where a Bing CSV dump triggered "FXBRL" repetition is covered by `tests/control_plane/test_repetition_and_search_hygiene.py`; fleet/radio coverage in `test_lan_fleet.py` + `test_radio_platform.py` (190 control-plane tests green).
+
 ## [1.4.1] - 2026-12-13
 
 ### Added

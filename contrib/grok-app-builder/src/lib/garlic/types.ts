@@ -178,6 +178,5 @@ export const THEMES: { id: ThemeName; label: string }[] = [
 ];
 
 export const HUB_PRESETS = [
-  { id: "nuc", label: "NucBox G2", url: "http://192.168.8.10:8787" },
-  { id: "pi", label: "Pi 5", url: "http://192.168.8.11:8787" },
+  { id: "nuc", label: "NucBox hub", url: "http://192.168.8.10:8787" },
 ] as const;

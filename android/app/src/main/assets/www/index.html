@@ -177,6 +177,9 @@
       });
       let raw = null;
       try { raw = JSON.parse(localStorage.getItem(KEY) || "null"); } catch (e) {}
+      if (raw && typeof raw.baseUrl === "string" && raw.baseUrl.indexOf("192.168.8.11") !== -1) {
+        raw.baseUrl = "http://192.168.8.10:8787";
+      }
       if (!raw) {
         try { raw = JSON.parse(localStorage.getItem("garlic-apk-v1") || "null"); } catch (e) {}
       }
@@ -301,7 +304,7 @@
       const text = query.toLowerCase();
       const hits = [];
       if (/ps4|8080|27b|9b|model|switch/.test(text)) hits.push("The PS4 Pro infers at 192.168.8.50:8080. This phone never calls it. Load 9B or 27B from Link.");
-      if (/hub|nuc|8787|pi\b|router/.test(text)) hits.push("NucBox is http://192.168.8.10:8787. Pi 5 is http://192.168.8.11:8787. Probe on Link once you are on the travel router.");
+      if (/hub|nuc|8787|pi\b|router|picto|dslv|pixel/.test(text)) hits.push("NucBox hub is http://192.168.8.10:8787. Picto-Sight on the Pi 5 is http://192.168.8.186:8765. Pixel 9 Pro DSLV telemetry is http://192.168.8.179:8777/telemetry. Travel router is http://192.168.8.1. PS4 inference is http://192.168.8.50:8080.");
       if (/voice|mic|listen|piper|tts/.test(text)) hits.push("Tap Listen to start. Tap again to stop and send. The hub runs Parakeet, then the reply can be spoken with Piper.");
       if (/thread|conversation|session|memory|rag/.test(text)) hits.push("New starts a fresh context. Threads keeps this phone's history and pulls hub sessions when the link is live.");
       if (!hits.length) hits.push("Bench only. The stack did not see that. Probe the hub on Link.");
@@ -459,9 +462,8 @@
       const models = state.models.length ? state.models : (ps4.standby_models || []).map((id) => ({ id: id }));
       const active = ps4.active_model_id || "";
       main.innerHTML = "<img class='cover' src='cover.jpg' alt='Garlic LLM Fork cover' />" +
-        "<h2>Link</h2><p class='hint'>No internet after install. Join the travel router, then probe.</p>" +
-        "<div class='chips'><button class='chip" + (state.baseUrl === "http://192.168.8.10:8787" ? " on" : "") + "' data-url='http://192.168.8.10:8787' type='button'>NucBox</button>" +
-        "<button class='chip" + (state.baseUrl === "http://192.168.8.11:8787" ? " on" : "") + "' data-url='http://192.168.8.11:8787' type='button'>Pi 5</button></div>" +
+        "<h2>Link</h2><p class='hint'>Hub is the NucBox at http://192.168.8.10:8787. Picto-Sight is http://192.168.8.186:8765 on the Pi. DSLV on the Pixel 9 Pro is http://192.168.8.179:8777/telemetry.</p>" +
+        "<div class='chips'><button class='chip" + (state.baseUrl === "http://192.168.8.10:8787" ? " on" : "") + "' data-url='http://192.168.8.10:8787' type='button'>NucBox hub</button></div>" +
         "<label for='url'>Hub</label><input id='url' value='" + esc(state.baseUrl) + "' autocapitalize='off' autocorrect='off' spellcheck='false' />" +
         "<label for='token'>Token</label><input id='token' value='" + esc(state.token) + "' placeholder='Empty if the hub is open' autocapitalize='off' autocorrect='off' spellcheck='false' />" +
         "<p><button class='btn' id='probe' type='button'>" + (state.link === "probing" ? "Probing…" : "Probe hub") + "</button></p>" +

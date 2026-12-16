@@ -31,7 +31,7 @@ export function fieldAnswer(query: string): string {
   }
   if (/hub|nuc|8787|pi\b|router|link|port/.test(text)) {
     hits.push(
-      "Primary hub is the NucBox on Debian 13 at http://192.168.8.10:8787. Pi 5 is the drop-in at http://192.168.8.11:8787. GET /api/health is open. Everything else takes X-Garlic-Token when the hub is armed.",
+      "The NucBox on Debian 13 is the only hub: http://192.168.8.10:8787. The Pi 5 runs Picto-Sight at http://192.168.8.186:8765 (not a second hub). Pixel 9 Pro DSLV telemetry is http://192.168.8.179:8777/telemetry. The travel router is http://192.168.8.1. GET /api/health is open. Everything else takes X-Garlic-Token when the hub is armed.",
     );
   }
   if (/voice|ptt|tts|stt|piper|kokoro|chatter|mic|speak/.test(text)) {

@@ -22,7 +22,9 @@ from .agy_bridge import AgyBridge
 from .browser_escalation import BrowserEscalationService
 from .budget import cap_tool_output
 from .config import ConfigManager, expand_path
+from .lan_fleet import model_hackrf
 from .memory_rag import MemoryRAGService
+from .radio_platform import model_radio
 from .telemetry import TelemetryManager
 
 OPENAI_TOOLS_SCHEMA: list[dict[str, Any]] = [
@@ -214,6 +216,66 @@ OPENAI_TOOLS_SCHEMA: list[dict[str, Any]] = [
                     "prompt": {"type": "string", "description": "Self-contained prompt to send."},
                 },
                 "required": ["provider", "prompt"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "hackrf",
+            "description": (
+                "Read and control the HackRF One attached to the Raspberry Pi 5. "
+                "status runs hackrf_info on the Pi and returns the live board, firmware, revision, and serial. "
+                "tune sets the live receiver frequency in MHz. "
+                "scan runs the real HackRF + Hailo pipeline (quick, deep, or custom), not the Picto-Sight bridge demo sweep. "
+                "command runs one hackrf_* program on the Pi: hackrf_info, hackrf_sweep, hackrf_transfer, hackrf_debug, hackrf_clock, or hackrf_operacake."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["status", "tune", "scan", "doctor", "command"],
+                    },
+                    "mhz": {"type": "number", "description": "Frequency in MHz for action=tune."},
+                    "mode": {
+                        "type": "string",
+                        "enum": ["quick", "deep", "custom"],
+                        "description": "Scan mode for action=scan.",
+                    },
+                    "command": {
+                        "type": "string",
+                        "description": "One hackrf_* command for action=command. No pipes, semicolons, or other shell operators.",
+                    },
+                    "sudo": {"type": "boolean", "description": "Run action=command as root on the Pi. Default false."},
+                    "timeout_sec": {"type": "integer", "description": "Timeout for action=command. Default 25, max 90."},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "radio",
+            "description": (
+                "Probe Picto-Sight radios on the NucBox and the Raspberry Pi 5. "
+                "HackRF One, the AD9363 rev 5 / LibreSDR / Pluto profile, the Leo Bodnar LBE-1421 GPSDO, "
+                "and DSLV-ZPDI are cross-platform. Hailo-8 stays on the Pi. "
+                "status only reads what is attached. It does not tune, scan, or transmit. "
+                "Report only the devices and features the tool returns."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["status"]},
+                    "host": {
+                        "type": "string",
+                        "enum": ["local", "pi5", "nucbox", "both"],
+                        "description": "Which host to probe. Default both.",
+                    },
+                },
+                "required": ["action"],
             },
         },
     },
@@ -465,6 +527,32 @@ _PORTAL_HOSTS = frozenset(
         "accounts.google.com",
     }
 )
+# E-commerce / shopping-guide hosts: dropped unless the query shows shopping intent.
+_SHOPPING_HOSTS = frozenset(
+    {
+        "amazon.com",
+        "walmart.com",
+        "wayfair.com",
+        "bestbuy.com",
+        "target.com",
+        "costco.com",
+        "homedepot.com",
+        "lowes.com",
+        "ikea.com",
+        "overstock.com",
+        "macys.com",
+        "kohls.com",
+        "aliexpress.com",
+        "ebay.com",
+        "etsy.com",
+        "goodhousekeeping.com",
+        "consumerreports.org",
+    }
+)
+_SHOPPING_INTENT_TOKENS = frozenset(
+    "buy price prices deal deals sale cheap cheaper shop shopping coupon discount vs compare "
+    "review reviews best".split()
+)
 
 
 def _query_tokens(query: str) -> list[str]:
@@ -475,6 +563,15 @@ def _query_tokens(query: str) -> list[str]:
         if len(tok) >= 3 and tok not in _SEARCH_STOPWORDS and tok not in out:
             out.append(tok)
     return out
+
+
+def _is_coded_token(tok: str) -> bool:
+    """Product/model-code token (hailo-8, pi5, q4) — but never a bare year/number.
+
+    Pure-digit tokens such as 2024/2025 match any URL that happens to contain a year,
+    which is how Bank of Canada CSV links used to qualify as 'relevant'.
+    """
+    return ("-" in tok or any(ch.isdigit() for ch in tok)) and not tok.isdigit()
 
 
 def _token_matches(blob: str, token: str) -> bool:
@@ -490,7 +587,7 @@ def _token_matches(blob: str, token: str) -> bool:
 def _anchor_query(query: str) -> str:
     """Shorter retry query when a backend ignores the full string and returns a portal feed."""
     tokens = _query_tokens(query)
-    coded = [tok for tok in tokens if "-" in tok or any(ch.isdigit() for ch in tok)]
+    coded = [tok for tok in tokens if _is_coded_token(tok)]
     if coded:
         return max(coded, key=len)
     specific = [tok for tok in tokens if tok not in _SEARCH_GENERIC]
@@ -519,23 +616,92 @@ def _is_portal_url(url: str) -> bool:
     return "login" in stripped or stripped.startswith("email")
 
 
+def _hit_host(url: str) -> str:
+    try:
+        host = (urlparse(url).netloc or "").lower().split(":")[0]
+    except Exception:
+        return ""
+    return host[4:] if host.startswith("www.") else host
+
+
+def _is_shopping_hit(query: str, hit: dict[str, str]) -> bool:
+    """True for e-commerce/shopping-guide hits when the query has no shopping intent."""
+    if _hit_host(hit.get("url", "")) not in _SHOPPING_HOSTS:
+        return False
+    q_tokens = set(_query_tokens(query))
+    return not (q_tokens & _SHOPPING_INTENT_TOKENS)
+
+
 def _filter_search_hits(query: str, hits: list[dict[str, str]]) -> list[dict[str, str]]:
-    """Drop portal homepages and hits that share no significant token with the query."""
+    """Drop portal homepages, off-intent shopping pages, and hits that share no significant token with the query.
+
+    Pure-year/number tokens never qualify a hit on their own: '2024' matching a Bank of
+    Canada CSV URL is not relevance.
+    """
     tokens = _query_tokens(query)
     kept: list[dict[str, str]] = []
     for hit in hits:
         url = hit.get("url", "")
         if _is_portal_url(url):
             continue
+        if _is_shopping_hit(query, hit):
+            continue
         if not tokens:
             kept.append(hit)
             continue
         blob = " ".join((hit.get("title", ""), url, hit.get("snippet", ""))).lower()
-        coded = [tok for tok in tokens if "-" in tok or any(ch.isdigit() for ch in tok)]
-        needed = coded or tokens
+        coded = [tok for tok in tokens if _is_coded_token(tok)]
+        alpha = [tok for tok in tokens if not tok.isdigit()]
+        needed = coded or alpha or tokens
         if any(_token_matches(blob, tok) for tok in needed):
             kept.append(hit)
     return kept
+
+
+def _strict_relevance_hits(query: str, hits: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Extra relevance gate for the Bing backends (RSS and HTML).
+
+    Bing ignores long technical queries and returns portal, shopping, and dictionary
+    disambiguation noise. For queries with 3+ significant tokens, require at least 2
+    distinct token matches (or one coded-token match such as hailo-8).
+    """
+    tokens = _query_tokens(query)
+    alpha = [tok for tok in tokens if not tok.isdigit()]
+    if len(alpha) < 3:
+        return hits
+    coded = [tok for tok in alpha if _is_coded_token(tok)]
+    out: list[dict[str, str]] = []
+    for hit in hits:
+        if _is_shopping_hit(query, hit):
+            continue
+        blob = " ".join((hit.get("title", ""), hit.get("url", ""), hit.get("snippet", ""))).lower()
+        matches = sum(1 for tok in alpha if _token_matches(blob, tok))
+        if matches >= 2 or (coded and any(_token_matches(blob, c) for c in coded)):
+            out.append(hit)
+    return out
+
+
+_QUOTED_CSV_RE = re.compile(r'"[^"]*"(?:\s*,\s*"[^"]*"){3,}')
+_NUM_LIST_RE = re.compile(r'\b\d+(?:\.\d+)?(?:[,\t]\s*"?-?\d+(?:\.\d+)?"?){5,}')
+_REPEAT_TOKEN_RE = re.compile(r"(\b\S+\b)(?:[,\s]+\1\b){7,}")
+
+
+def sanitize_search_snippet(text: str, max_chars: int = 480) -> str:
+    """Clean search snippets before they reach the model context.
+
+    Strips raw CSV dumps (e.g. Bank of Canada valet rows), long comma-separated number
+    lists, and pathological repeated-token runs, so malformed search output cannot
+    poison the context or trigger sampler repetition loops.
+    """
+    if not text:
+        return ""
+    txt = _QUOTED_CSV_RE.sub(" ", str(text))
+    txt = _NUM_LIST_RE.sub(" ", txt)
+    txt = _REPEAT_TOKEN_RE.sub(r"\1", txt)
+    txt = re.sub(r"\s+", " ", txt).strip()
+    if len(txt) > max_chars:
+        txt = txt[:max_chars].rsplit(" ", 1)[0].rstrip(",;") + "…"
+    return txt
 
 
 def compact_github_api_json(url: str, content_type: str, raw_text: str) -> str | None:
@@ -789,6 +955,12 @@ class ToolDispatcher:
                 return f"[{res.get('label', res['provider'])} Response]\n{res['summary']}"
             return f"[delegate_llm ({args.get('provider')}) unavailable]: {res.get('error')}"
 
+        if name == "hackrf":
+            return await asyncio.to_thread(model_hackrf, self.cfg, args)
+
+        if name == "radio":
+            return await asyncio.to_thread(model_radio, self.cfg, args)
+
         if name == "delegate_agy":
             res = await self.agy.delegate(
                 task=str(args.get("task", "")),
@@ -843,7 +1015,7 @@ class ToolDispatcher:
             for idx, item in enumerate(hits[:lim], 1):
                 t_str = item.get("title", "").strip() or "(untitled)"
                 u_str = item.get("url", "").strip()
-                s_str = item.get("snippet", "").strip()
+                s_str = sanitize_search_snippet(item.get("snippet", ""))
                 entry = f"[{idx}] {t_str}\n    URL: {u_str}"
                 if s_str:
                     entry += f"\n    {s_str}"
@@ -884,9 +1056,6 @@ class ToolDispatcher:
             )
             if resp.status_code != 200:
                 return []
-            low = resp.text.lower()
-            if "cf-turnstile" in low or "g-recaptcha" in low or "hcaptcha" in low:
-                return []
             soup = BeautifulSoup(resp.text, "html.parser")
             out: list[dict[str, str]] = []
             seen: set[str] = set()
@@ -904,7 +1073,16 @@ class ToolDispatcher:
                 out.append({"title": title, "url": href, "snippet": snippet})
                 if len(out) >= lim:
                     break
-            return out
+            if out:
+                return out
+            # No organic results: only then interpret captcha markers as a challenge
+            # block. Bing loads reCAPTCHA/hcaptcha scripts on ordinary result pages,
+            # so the markers alone are not evidence of a block (that gate used to
+            # silently disable this backend on every request).
+            low = resp.text.lower()
+            if "cf-turnstile" in low or "g-recaptcha" in low or "hcaptcha" in low:
+                return []
+            return []
 
         async def _try_ddg_http(client: httpx.AsyncClient) -> list[dict[str, str]]:
             for endpoint, sel_item, sel_link, sel_snip in (
@@ -1058,6 +1236,8 @@ class ToolDispatcher:
                     self.telemetry.append_log(job.job_id, f"[TRY] {backend_name} for {q!r}")
                     try:
                         hits = _filter_search_hits(q, await fn(client))
+                        if backend_name in ("tier1:bing_rss", "tier1:bing_html"):
+                            hits = _strict_relevance_hits(q, hits)
                     except Exception as exc:
                         errors.append(f"{backend_name}: {exc}")
                         self.telemetry.append_log(job.job_id, f"[ERR] {backend_name}: {exc}")
@@ -1068,6 +1248,8 @@ class ToolDispatcher:
                         self.telemetry.append_log(job.job_id, f"[RETRY] {backend_name} anchor {anchor!r}")
                         try:
                             hits = _filter_search_hits(q, await fn(client))
+                            if backend_name in ("tier1:bing_rss", "tier1:bing_html"):
+                                hits = _strict_relevance_hits(q, hits)
                         except Exception as exc:
                             errors.append(f"{backend_name} anchor: {exc}")
                             self.telemetry.append_log(job.job_id, f"[ERR] {backend_name} anchor: {exc}")

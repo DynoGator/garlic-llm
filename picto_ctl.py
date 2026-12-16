@@ -43,8 +43,22 @@ PORT = int(os.environ.get("PICTO_PORT", "8765"))
 TOKEN = os.environ.get("PICTO_TOKEN", "pictosight")
 PATH = "/telemetry"
 
+def _ssh_password() -> str:
+    env = os.environ.get("PICTO_SSH_PASS", "")
+    if env:
+        return env
+    path = os.path.expanduser("~/.config/garlic-hub/lan-secrets.toml")
+    try:
+        import tomllib
+        with open(path, "rb") as handle:
+            raw = tomllib.load(handle)
+        return str((raw or {}).get("ssh_password") or "")
+    except (OSError, ValueError):
+        return ""
+
+
 SSH_USER = os.environ.get("PICTO_SSH_USER", "dynogator")
-SSH_PASS = os.environ.get("PICTO_SSH_PASS", "")
+SSH_PASS = _ssh_password()
 SSH_HOST = os.environ.get("PICTO_SSH_HOST", HOST)
 PI_DIR = "/home/dynogator/ai-rf-smart-scanner"
 PI_VENV_PY = f"{PI_DIR}/.venv/bin/python"

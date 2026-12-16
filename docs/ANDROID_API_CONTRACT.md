@@ -11,15 +11,17 @@ All inference runs on the **PS4 Pro**; the **Control Plane host** (NucBox x86_64
 | Role | Bind / Address | Reachable from Android? | Notes |
 | :--- | :--- | :--- | :--- |
 | **Travel Router (GL-AR750S-EXT)** | `192.168.8.1` | Gateway / DHCP | PS4 WAN is firewalled (air-gap); LAN clients reach internet via router uplink |
-| **Control Plane Hub (NucBox)** | `http://192.168.8.10:8787` | **Yes — primary base URL** | `garlic-ps4-hub.service` (`0.0.0.0:8787`) |
-| **Control Plane Hub (Pi 5)** | `http://192.168.8.11:8787` | **Yes — drop-in base URL** | Same API contract; see [`ARM64_PI5_PORT.md`](ARM64_PI5_PORT.md) |
+| **Control Plane Hub (NucBox)** | `http://192.168.8.10:8787` | **Yes — the only hub base URL** | `garlic-ps4-hub.service` (`0.0.0.0:8787`). The Pi does not run this hub. |
+| **Picto-Sight H8 (Pi 5)** | `http://192.168.8.186:8765` | Deck / bridge, not the hub API | `picto-sight-bridge.service`. Hailo-8 and HackRF One live here. Agent studio is `:8800`, Ollama is `:11434`. |
+| **DSLV-ZPDI (Pixel 9 Pro XL)** | `http://192.168.8.179:8777/telemetry` | Yes, DSLV HTTP | C2 `:8444` (`/api/v1/status`, `/cli/exec`). Receiver health `:5775/health`. |
+| **Travel router (GL-AR750S)** | `http://192.168.8.1` | Admin panel | Model string from `/api/router/model` is `ar750s`. |
 | **NucBox Neural Voice** | `127.0.0.1:8788` on hub host | **Via Hub proxy only** | Hub reverse-proxies `/v1/audio/*` and `/api/voice/health` |
 | **PS4 Pro Garlic LLM** | `http://192.168.8.50:8080` | Optional (normally via Hub) | Pure Vulkan inference (`/health`, `/v1/models`, `/v1/chat/completions`) |
 | **PS4 GoldHEN FTP** | `192.168.8.50:2121` | No (host-side ops) | Model package staging only |
 | **Afterglow Exploit Host** | `http://192.168.8.10:8000` | Browser only | Serves PS4 GoldHEN jailbreak; do not send API traffic here |
 
 ### Android cleartext & timeout configuration
-- The hub serves **HTTP** on the private LAN. In `AndroidManifest.xml`, set `android:usesCleartextTraffic="true"` (or scope a `network_security_config.xml` domain rule to `192.168.8.10` / `192.168.8.11`).
+- The hub serves **HTTP** on the private LAN. In `AndroidManifest.xml`, set `android:usesCleartextTraffic="true"` (or scope a `network_security_config.xml` domain rule to `192.168.8.10`).
 - **SSE timeouts:** `/api/chat/stream` and `/api/telemetry/stream` are long-lived. Use OkHttp `readTimeout(0, TimeUnit.MILLISECONDS)` (or `>= 300s`) for the streaming client, and a standard `10s` connect/read timeout for REST/STT/TTS calls.
 - **Runtime permission:** `android.permission.INTERNET` and `android.permission.RECORD_AUDIO` (request mic permission at runtime before PTT).
 
@@ -319,6 +321,6 @@ val sseClient = OkHttpClient.Builder()
 //    dispatch on obj.getString("type"), stop on "done" or stream EOF.
 ```
 
-- **Offline resilience:** If `/api/health` fails, surface "Hub unreachable on 192.168.8.x" and offer a base-URL switcher (`192.168.8.10:8787` NucBox ↔ `192.168.8.11:8787` Pi 5).
+- **Offline resilience:** If `/api/health` fails, surface "Hub unreachable on 192.168.8.10:8787". The Pi 5 is Picto-Sight at `192.168.8.186:8765`, not a second hub.
 - **PS4 busy (`503` / `switching_to`):** If `ps4.switching_to != null`, show "Switching to `<model>` (~`<switch_eta_sec>`s)" and poll `/api/ps4/status` every 3s until `online && active_model_id == switching_to`.
 - **Security:** Never hardcode the LAN token in source; store it in Android `EncryptedSharedPreferences` / Keystore.

@@ -94,7 +94,7 @@ DEFAULT_UI_PREFS: dict[str, Any] = {
     "compact_density": False,
     "low_resource_mode": False,
     "telemetry_enabled": True,
-    "tts_voice": "piper:auto_bilingual",
+    "tts_voice": "kokoro:am_michael",
     "tts_buffer_pct": 75,
     "ptt_auto_send": False,
     "chat_mode": "chat",
@@ -331,6 +331,18 @@ class ConfigManager:
         ratio = min(0.96, max(0.5, float(prof.get("context_safety_ratio", 0.88))))
         budget_units = int(ctx_len * ratio)
 
+        # Repetition controls: explicit defaults, never zeroed. Sent on every chat payload;
+        # the PS4 garlic-llm C parser whitelists its own fields and ignores the rest, while
+        # llama.cpp-compatible backends apply them directly.
+        if prof.get("repeat_penalty") is None:
+            prof["repeat_penalty"] = float(defaults.get("repeat_penalty", 1.13))
+        if prof.get("repeat_last_n") is None:
+            prof["repeat_last_n"] = int(defaults.get("repeat_last_n", 192))
+        if prof.get("presence_penalty") is None:
+            prof["presence_penalty"] = float(defaults.get("presence_penalty", 0.0))
+        if prof.get("frequency_penalty") is None:
+            prof["frequency_penalty"] = float(defaults.get("frequency_penalty", 0.0))
+
         min_words = int(defaults.get("min_tool_word_cap", 200))
         max_words = int(defaults.get("max_tool_word_cap", 520))
         word_ratio = float(defaults.get("tool_word_ratio", 0.02442))
@@ -357,6 +369,10 @@ class ConfigManager:
             "max_output",
             "tool_word_cap",
             "supports_thinking_kwarg",
+            "repeat_penalty",
+            "repeat_last_n",
+            "presence_penalty",
+            "frequency_penalty",
         }
         for k, v in patch.items():
             if k in allowed:

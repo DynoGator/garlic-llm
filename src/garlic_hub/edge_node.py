@@ -1,8 +1,9 @@
-"""Read-only status for the Raspberry Pi 5 edge node on the travel LAN.
+"""Status read of the Raspberry Pi 5 Picto-Sight bridge on the travel LAN.
 
-The Pi runs the Picto-Sight deck (Hailo-8 advertisement + HackRF / LibreSDR
-bridge) at ``http://<host>:8765``. This module checks that the deck is up and
-reads one telemetry frame. It does not send tune, scan, or SDR-select commands.
+The live bridge is ``pi_remote_bridge.py`` on the port in ``[edge.pi5]``
+(measured on this LAN as 8765). This module checks that port and reads one
+telemetry frame. It does not send tune, scan, or SDR-select commands.
+Hardware identity comes from ``hackrf_info`` / ``hailortcli`` in ``lan_fleet``.
 """
 from __future__ import annotations
 
@@ -15,8 +16,6 @@ import struct
 import time
 from typing import Any
 
-# The Picto-Sight bridge returns this serial when hackrf_info and sysfs both fail.
-HACKRF_SERIAL_SENTINEL = "0000000000000000010961dc2a7c5f4f"
 _WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 _CACHE: dict[str, Any] = {"at": 0.0, "payload": None}
 _CACHE_TTL_SEC = 8.0
@@ -45,13 +44,14 @@ def summarize_telemetry(frame: dict[str, Any] | None) -> dict[str, Any]:
     if not isinstance(frame, dict):
         return {}
     serial = str(frame.get("sdrSerial") or frame.get("serial") or "")
-    verified = bool(serial) and serial != HACKRF_SERIAL_SENTINEL
     return {
         "active_sdr": frame.get("activeSdr") or "",
         "sdr_model": frame.get("sdrModel") or "",
         "hackrf_reported": bool(frame.get("hackrfOnline")),
-        "hackrf_serial_tail": serial[-8:] if verified else "",
-        "hackrf_serial_verified": verified,
+        "hackrf_serial": serial,
+        "hackrf_serial_tail": serial[-8:] if serial else "",
+        # The bridge serial is not proof. hackrf_info on the Pi is the check.
+        "hackrf_serial_verified": False,
         "pluto_online": bool(frame.get("plutoOnline")),
         "hailo_advertised_tops": frame.get("hailoTops"),
         "gqrx": frame.get("gqrx") or "",

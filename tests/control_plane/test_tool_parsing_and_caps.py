@@ -692,7 +692,8 @@ async def test_native_openai_tool_calls_and_models_toml_max_tokens_override(
             ]
             assert any(e["type"] == "tool_start" and e["name"] == "rag_search" for e in evts)
             assert any(e["type"] == "tool_end" and "native_probe_token" in e.get("result", "") for e in evts)
-            assert any(e["type"] == "content_delta" and "Native tool call succeeded." in e["text"] for e in evts)
+            streamed_text = "".join(e.get("text", "") for e in evts if e["type"] == "content_delta")
+            assert "Native tool call succeeded." in streamed_text
             assert requests[0]["max_tokens"] == 3584
     finally:
         uv_srv.should_exit = True
@@ -814,6 +815,7 @@ async def _post_report_chat(
     monkeypatch: pytest.MonkeyPatch,
     *,
     user_text: str,
+    mode: str | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], str]:
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.bind(("127.0.0.1", 0))
@@ -831,11 +833,11 @@ async def _post_report_chat(
         app.state.memory.add_note("systems_check_marker is on disk", category="technical_docs", tags="check")
         await app.state.ps4.probe(force=True)
         transport = httpx.ASGITransport(app=app)
+        body: dict[str, Any] = {"messages": [{"role": "user", "content": user_text}]}
+        if mode is not None:
+            body["mode"] = mode
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-            resp = await client.post(
-                "/api/chat/stream",
-                json={"messages": [{"role": "user", "content": user_text}]},
-            )
+            resp = await client.post("/api/chat/stream", json=body)
         assert resp.status_code == 200
         evts = [
             json.loads(ln[5:].strip())
@@ -852,7 +854,7 @@ async def _post_report_chat(
 
 
 @pytest.mark.asyncio
-async def test_chat_stream_forces_a_findings_report_after_tool_rounds(
+async def test_chat_stream_answers_directly_after_tool_rounds(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     state: dict[str, Any] = {"model_id": "Bonsai-2.5-27B-Mock", "context_length": 32768, "requests": []}
@@ -871,6 +873,9 @@ async def test_chat_stream_forces_a_findings_report_after_tool_rounds(
     assert answer_req["messages"][0]["content"] == state["requests"][0]["messages"][0]["content"]
     assert "Tool use is closed" not in answer_req["messages"][0]["content"]
     assert "Tool use is closed" in json.dumps(answer_req["messages"][1:])
+    # Normal chat: the close instruction asks for a direct answer, never a findings template.
+    assert "write the findings report" not in json.dumps(answer_req["messages"][1:]).lower()
+    assert "write the findings" not in answer_req["messages"][0]["content"].lower()
     assert "systemctl --user" in state["requests"][0]["messages"][0]["content"]
     assert [e["name"] for e in evts if e["type"] == "tool_start"] == ["rag_search"] * MAX_TOOL_ROUNDS
     assert report in streamed
@@ -885,7 +890,32 @@ async def test_chat_stream_forces_a_findings_report_after_tool_rounds(
 
 
 @pytest.mark.asyncio
-async def test_chat_stream_tool_only_answer_round_still_saves_a_findings_report(
+async def test_forge_mode_forces_a_findings_report_after_tool_rounds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Diagnostic/FORGE-CODE mode keeps the strict findings-report contract."""
+    state: dict[str, Any] = {"model_id": "Bonsai-2.5-27B-Mock", "context_length": 32768, "requests": []}
+    mock = _report_loop_mock(state, answer_status=400, answer_pieces=[])
+    saved, evts, streamed = await _post_report_chat(
+        mock,
+        tmp_path,
+        monkeypatch,
+        user_text="do a systems check and report the findings",
+        mode="forge_code",
+    )
+    assert len(state["requests"]) == MAX_TOOL_ROUNDS + 1
+    answer_req = state["requests"][-1]
+    assert "write the findings report" in json.dumps(answer_req["messages"][1:]).lower()
+    assert "DIAGNOSTIC TOOL RULES" in answer_req["messages"][0]["content"]
+    assert FINDINGS_FALLBACK_PREFIX in streamed
+    assert "systems_check_marker is on disk" in streamed
+    assert "PS4 HTTP 400" in streamed
+    assert saved is not None
+    assert FINDINGS_FALLBACK_PREFIX in saved["messages"][-1]["content"]
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_tool_only_answer_round_saves_a_short_note_not_tool_dumps(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     state: dict[str, Any] = {"model_id": "Bonsai-2.5-27B-Mock", "context_length": 32768, "requests": []}
@@ -900,13 +930,15 @@ async def test_chat_stream_tool_only_answer_round_still_saves_a_findings_report(
     assert json.dumps(state["requests"][-1].get("tools")) == json.dumps(state["requests"][0].get("tools"))
     assert "Tool use is closed" not in state["requests"][-1]["messages"][0]["content"]
     assert len([e for e in evts if e["type"] == "tool_start"]) == MAX_TOOL_ROUNDS
-    assert FINDINGS_FALLBACK_PREFIX in streamed
-    assert "systems_check_marker is on disk" in streamed
+    # Normal chat never sprays the mechanical findings report or raw tool dumps.
+    assert FINDINGS_FALLBACK_PREFIX not in streamed
+    assert "systems_check_marker is on disk" not in streamed
     assert "PS4 HTTP 400" in streamed
     assert "<tool_call" not in streamed
     assert saved is not None
     assert saved["messages"][-1]["role"] == "assistant"
-    assert FINDINGS_FALLBACK_PREFIX in saved["messages"][-1]["content"]
+    assert FINDINGS_FALLBACK_PREFIX not in saved["messages"][-1]["content"]
+    assert "systems_check_marker is on disk" not in saved["messages"][-1]["content"]
 
 
 @pytest.mark.asyncio
@@ -923,9 +955,10 @@ async def test_chat_stream_strips_tool_xml_on_the_closed_answer_round(
     )
     assert len(state["requests"]) == MAX_TOOL_ROUNDS + 1
     assert len([e for e in evts if e["type"] == "tool_start"]) == MAX_TOOL_ROUNDS
-    assert FINDINGS_FALLBACK_PREFIX in streamed
+    # Chat mode: tool-only answer round ends with an honest short note, not a findings dump.
+    assert FINDINGS_FALLBACK_PREFIX not in streamed
     assert "<tool_call" not in streamed
     assert "<function=" not in streamed
     assert saved is not None
     assert "<tool_call" not in saved["messages"][-1]["content"]
-    assert "systems_check_marker is on disk" in saved["messages"][-1]["content"]
+    assert "systems_check_marker is on disk" not in saved["messages"][-1]["content"]

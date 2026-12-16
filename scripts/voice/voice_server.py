@@ -427,6 +427,7 @@ class NeuralVoiceRuntime:
                             "name": p_spec["name"],
                             "engine": "piper",
                             "realtime": True,
+                            "natural": False,
                             "languages": ["en", "es"],
                             # Realtime engines synthesize faster than playback: start after ~1 chunk.
                             "recommended_buffer_pct": 25,
@@ -445,6 +446,7 @@ class NeuralVoiceRuntime:
                             # Measured ~0.5x realtime on the 4-core N100 (INT8 autoregressive
                             # decode): treated like the cloner (large pre-buffer), not realtime.
                             "realtime": False,
+                            "natural": True,
                             "languages": ["en", "es"],
                             "recommended_buffer_pct": 75,
                         }
@@ -456,6 +458,7 @@ class NeuralVoiceRuntime:
                 "name": "Chatterbox Default — Zero-Shot Neural Clone (23 Langs • CPU 75% Buf)",
                 "engine": "chatterbox",
                 "realtime": False,
+                "natural": True,
                 "reference_wav": None,
                 "languages": ["en", "es"],
                 "recommended_buffer_pct": 75,
@@ -471,18 +474,28 @@ class NeuralVoiceRuntime:
                     "name": f"{pretty} — Chatterbox Cloned WAV ({wav_file.name})",
                     "engine": "chatterbox",
                     "realtime": False,
+                    "natural": True,
                     "reference_wav": wav_file.name,
                     "languages": ["en", "es"],
                     "recommended_buffer_pct": 75,
                 }
             )
 
-        if self.piper_models:
-            default_voice = "piper:auto_bilingual"
-        elif self.kokoro_model is not None:
-            default_voice = "kokoro:af_heart"
+        # Default voice: NUCBOX_VOICE_DEFAULT override -> natural studio voices first
+        # (Kokoro), Chatterbox clones next, synthetic Piper only as last resort.
+        preferred = os.environ.get("NUCBOX_VOICE_DEFAULT", "").strip()
+        if preferred and any(v["id"] == preferred for v in voices):
+            default_voice = preferred
         else:
-            default_voice = "default"
+            natural_ids = [v["id"] for v in voices if v.get("natural")]
+            if "kokoro:am_michael" in natural_ids:
+                default_voice = "kokoro:am_michael"
+            elif natural_ids:
+                default_voice = natural_ids[0]
+            elif voices:
+                default_voice = voices[0]["id"]
+            else:
+                default_voice = "default"
 
         return {
             "default_voice": default_voice,

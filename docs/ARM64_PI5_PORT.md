@@ -2,6 +2,8 @@
 
 The **x86_64 Debian 13 (NucBox)** remains the primary development target, but the Control Plane is fully architecture-aware so a **16 GB Raspberry Pi 5 running Raspberry Pi OS Trixie (`aarch64`)** can drop in as the always-on host control plane with **zero changes to the PS4 Pro** or the Android client contract.
 
+The NucBox at `http://192.168.8.10:8787` stays the primary hub. This Pi is `raspberrypi` at `192.168.8.186` on `wlan0` (not `192.168.8.11`). It serves Picto-Sight on port **8765** and can also run this control plane on port **8787**. Hailo-8 stays on the Pi. HackRF One, the AD9363 rev 5 profile, the Leo Bodnar LBE-1421, and DSLV-ZPDI are probed on both hosts by `GET /api/radio/platform`.
+
 ---
 
 ## 1. Architecture Audit Summary (v1.3.0)
@@ -120,7 +122,7 @@ If you prefer the Pi 5 to handle only orchestration/RAG while the NucBox handles
    host = "192.168.8.10"
    port = 8788
    ```
-   Android clients still talk **only** to `http://192.168.8.11:8787` — no client-side changes required.
+   After this move, Android clients talk only to the Pi hub URL you assigned. The example address is `http://192.168.8.11:8787`. Until the hub actually moves, they stay on `http://192.168.8.10:8787`.
 
 ---
 
@@ -155,7 +157,7 @@ Unit files live in `~/.config/systemd/user/`:
 **Stays identical:**
 - Every `/api/*` and `/v1/audio/*` route, `X-Garlic-Token` auth, CORS policy, and SSE event schema (`context_meter`, `content_delta`, `reasoning_delta`, `tool_start`, `tool_end`, `metrics`, `session_saved`, `done`, `error`).
 - `FORGE-CODE` mode (`mode: "forge_code"`, `/forge`, voice `"forge mode"`), `run_shell` echo cap, protected-path safety guards, `rag.db` FTS5 RAG, and session naming/autosave.
-- Android APK / PWA client configuration — only the hub base URL changes (`http://192.168.8.11:8787`).
+- Android APK / PWA client configuration. The hub base URL changes only after the hub itself moves (example `http://192.168.8.11:8787`). The live hub is `http://192.168.8.10:8787`.
 
 **Adapts automatically:**
 - `platform_adapters.normalize_arch()` -> `aarch64`.

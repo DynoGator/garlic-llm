@@ -36,12 +36,35 @@ hailo_enabled = false
 hailo_device = "/dev/hailo0"
 
 [edge.pi5]
-# Satellite Raspberry Pi 5 on the travel-router Wi-Fi (GL-AR750). The NucBox stays
-# the control plane. This node serves the Picto-Sight deck (Hailo-8 + HackRF).
+# Satellite Raspberry Pi 5 on the travel-router LAN (GL-AR750S, 192.168.8.1).
+# The NucBox (192.168.8.10:8787) stays the control plane. Picto-Sight is the
+# bridge process on this host, measured listening on 8765. It is not the hub port.
 enabled = true
 host = "192.168.8.186"
 port = 8765
 name = "raspberrypi"
+
+[lan]
+ssh_user = "dynogator"
+
+[lan.pi5]
+host = "192.168.8.186"
+picto_port = 8765
+agent_port = 8800
+ollama_port = 11434
+scanner_dir = "/home/dynogator/ai-rf-smart-scanner"
+
+[lan.pixel]
+host = "192.168.8.179"
+telemetry_port = 8777
+c2_port = 8444
+receiver_port = 5775
+
+[lan.router]
+host = "192.168.8.1"
+
+[lan.nucbox]
+host = "192.168.8.10"
 
 [voice]
 # Local NucBox Neural Voice Backend (Parakeet TDT 0.6B v3 INT8 STT + Kokoro ONNX Fast CPU TTS + Chatterbox Multilingual TTS)

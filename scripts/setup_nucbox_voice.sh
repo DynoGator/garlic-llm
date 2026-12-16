@@ -144,6 +144,7 @@ Environment="PATH=${VOICE_VENV}/bin:${HOME}/.local/bin:/usr/local/bin:/usr/bin:/
 Environment=NUCBOX_VOICE_HOST=${VOICE_HOST}
 Environment=NUCBOX_VOICE_PORT=${VOICE_PORT}
 Environment=NUCBOX_VOICE_CPU_THREADS=${VOICE_CPU_THREADS}
+Environment=NUCBOX_VOICE_DEFAULT=${NUCBOX_VOICE_DEFAULT:-kokoro:am_michael}
 ExecStart=${VOICE_VENV}/bin/uvicorn voice_server:app --host ${VOICE_HOST} --port ${VOICE_PORT} --log-level info
 Restart=always
 RestartSec=3

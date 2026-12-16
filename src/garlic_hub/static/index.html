@@ -511,13 +511,30 @@
             </div>
           </div>
 
-          <div class="glass-panel panel-card">
+          <div class="glass-panel panel-card" id="lan-fleet-panel">
             <h3 class="panel-title">
-              <span>Raspberry Pi 5 edge · Hailo-8 + HackRF</span>
-              <a class="crt-btn small primary" id="edge-pi5-link" href="http://192.168.8.186:8765/" target="_blank" rel="noopener">Open Picto-Sight deck</a>
+              <span>Travel-router LAN</span>
+              <button type="button" class="crt-btn small" id="btn-lan-refresh">Refresh</button>
             </h3>
-            <div class="stat-metric" id="edge-pi5-state">CHECKING LAN...</div>
-            <span class="muted-label" id="edge-pi5-detail">Wi-Fi node on the travel router. Status is read from the deck. Scan and tune stay on the Pi.</span>
+            <div class="console-box" id="lan-fleet-box">Reading live devices...</div>
+            <div class="inline-row">
+              <a class="crt-btn small primary" id="edge-pi5-link" href="http://192.168.8.186:8765/" target="_blank" rel="noopener">Open Picto-Sight deck</a>
+              <button type="button" class="crt-btn small primary" id="btn-pi5-realscan">HackRF + Hailo scan</button>
+              <button type="button" class="crt-btn small" id="btn-pi5-doctor">Pi doctor</button>
+              <button type="button" class="crt-btn small" id="btn-radio-platform">Radio platform</button>
+            </div>
+            <div class="console-box" id="radio-platform-box" hidden></div>
+            <div class="inline-row">
+              <select id="lan-exec-device" class="crt-select">
+                <option value="pi5">Pi 5</option>
+                <option value="nucbox">NucBox</option>
+                <option value="pixel9">Pixel 9 Pro</option>
+              </select>
+              <label class="muted-label"><input type="checkbox" id="lan-exec-sudo" /> sudo</label>
+              <input type="text" id="lan-exec-cmd" class="crt-input" placeholder="Command on the selected device" style="flex:1;" />
+              <button type="button" class="crt-btn small" id="btn-lan-exec">Run</button>
+            </div>
+            <div class="console-box" id="lan-exec-out"></div>
           </div>
 
           <div class="grid-2">

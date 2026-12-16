@@ -798,3 +798,94 @@ class ToolCallStreamFilter:
         rem = self._buf
         self._buf = ""
         return rem
+
+
+class RepetitionWatchdog:
+    """
+    Streaming degeneration guard: detects one short n-gram repeating consecutively
+    (e.g. "FXBRL, FXBRL, FXBRL, ..." from a poisoned context) and aborts the round.
+
+    Feed every emitted text piece through ``feed()``; it returns the text that is
+    still safe to emit/persist. Once ``aborted`` is set, stop reading the upstream
+    stream: everything from the start of the detected loop is stripped from the
+    returned text, so the assembled transcript stays clean even though a few loop
+    words may have reached the live SSE client before detection.
+    """
+
+    _WORD_RE = re.compile(r"\S+")
+
+    def __init__(self, max_period: int = 8, max_repeats: int = 12) -> None:
+        self.max_period = max(1, int(max_period))
+        self.max_repeats = max(2, int(max_repeats))
+        self.aborted = False
+        self.loop_unit: tuple[str, ...] = ()
+        self.loop_count = 0
+        # (whitespace immediately before the word, word) for every word seen, across
+        # all stream kinds in arrival order (loop detection is order-sensitive).
+        self._entries: list[tuple[str, str]] = []
+        self._returned = 0  # how many entries have been handed back to the caller
+        self._sep_carry = ""  # trailing whitespace carried into the next piece
+
+    @property
+    def _words(self) -> list[str]:
+        return [w for _, w in self._entries]
+
+    def _detect(self) -> tuple[int, int] | None:
+        """Return (start_index, period) of a repeated tail, or None."""
+        words = self._words
+        n = len(words)
+        if n < (self.max_repeats + 2):
+            return None
+        for period in range(1, self.max_period + 1):
+            unit = words[-period:]
+            if not any(unit):  # all-empty unit can't be a meaningful loop
+                continue
+            repeats = 0
+            while (n // period) - 1 > repeats:
+                start = n - period * (repeats + 2)
+                if words[start : start + period] == unit:
+                    repeats += 1
+                else:
+                    break
+            if repeats > self.max_repeats:
+                return n - period * (repeats + 1), period
+        return None
+
+    def feed(self, piece: str, kind: str = "content") -> str:
+        """Accept a streamed piece; return the text safe to emit (loop stripped).
+
+        Upstream deltas are token-complete (the PS4 detokenizes whole tokens per delta),
+        so words are appended directly. ``kind`` is accepted for API clarity; detection
+        runs over all kinds in arrival order, which is what loop detection needs.
+        """
+        if self.aborted or not piece:
+            return ""
+        text = self._sep_carry + piece
+        self._sep_carry = ""
+        pos = 0
+        for match in self._WORD_RE.finditer(text):
+            self._entries.append((text[pos : match.start()], match.group(0)))
+            pos = match.end()
+        self._sep_carry = text[pos:]
+        hit = self._detect()
+        if hit is not None:
+            cut, period = hit
+            self.aborted = True
+            self.loop_unit = tuple(self._words[cut : cut + period])
+            self.loop_count = (len(self._words) - cut) // max(1, period)
+        else:
+            cut = None
+        hi = cut if cut is not None else len(self._entries)
+        if hi <= self._returned:
+            return ""
+        chunk = self._entries[self._returned : hi]
+        self._returned = hi
+        return "".join(sep + word for sep, word in chunk)
+
+    def flush(self) -> str:
+        """End of stream: return the trailing whitespace carried past the last word."""
+        if self.aborted:
+            return ""
+        tail = self._sep_carry
+        self._sep_carry = ""
+        return tail

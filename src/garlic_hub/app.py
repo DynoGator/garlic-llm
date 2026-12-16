@@ -31,6 +31,7 @@ from .browser_escalation import BrowserEscalationService
 from .budget import (
     TRUNCATED_TOOL_CALL_NOTICE,
     ReasoningStreamParser,
+    RepetitionWatchdog,
     ToolCallStreamFilter,
     build_json_fallback_tool_prompt,
     cap_tool_output,
@@ -40,7 +41,6 @@ from .budget import (
     trim_conversation_to_budget,
 )
 from .config import ConfigManager, expand_path
-from .edge_node import probe_pi5_edge
 from .context_refresh import (
     CONTINUATION_FRAMING,
     AntiThrashGuard,
@@ -51,10 +51,13 @@ from .context_refresh import (
     split_turns,
     strip_refresh_command,
 )
+from .edge_node import probe_pi5_edge
+from .lan_fleet import endpoint_map, exec_device, pi5_action, probe_fleet, public_fleet
 from .lifecycle import LifecycleService
 from .memory_rag import MemoryRAGService
 from .model_catalog import ModelCatalogService
 from .ps4_adapter import PS4Adapter
+from .radio_platform import probe_radio_platform
 from .sessions import SessionManager, is_valid_thread_id
 from .speech_compat import coerce_speech_payload
 from .telemetry import TelemetryManager
@@ -79,8 +82,17 @@ logging.getLogger("uvicorn.access").addFilter(_StatusPollAccessFilter())
 MAX_TOOL_ROUNDS = 2
 FINDINGS_FALLBACK_PREFIX = "Findings collected from the tool results in this turn:"
 ANSWER_ROUND_INSTRUCTION = (
+    "Tool use is closed for this turn. Answer the user's latest message directly using the tool "
+    "results already in the conversation. Do not emit tool calls, XML tags, or further commands."
+)
+FINDINGS_ROUND_INSTRUCTION = (
     "Tool use is closed for this turn. Write the findings report now from the tool results already "
     "in the conversation. Be specific. Do not emit tool calls, XML tags, or further diagnostic commands."
+)
+DIAGNOSTIC_TOOL_RULE_SUFFIX = (
+    "\n\n## DIAGNOSTIC TOOL RULES\n"
+    "After at most one diagnostic tool batch, stop calling tools and write the findings. "
+    "A request to check or report is read-only: do not change files."
 )
 CHAT_MODES = ("chat", "forge_code")
 FORGE_MODE_PREFIXES = ("/forge", "forge mode")
@@ -494,7 +506,36 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
                 "edge_pi5": "/api/edge/pi5",
             },
             "edge": {"pi5": probe_pi5_edge(cfg.data)},
+            "lan": endpoint_map(cfg.data),
         }
+
+    @app.get("/api/lan/fleet")
+    async def api_lan_fleet(refresh: bool = Query(default=False)) -> dict[str, Any]:
+        """Live readings from the travel-router LAN. No placeholder devices."""
+        payload = await asyncio.to_thread(probe_fleet, cfg, refresh=refresh)
+        return public_fleet(payload)
+
+    @app.post("/api/lan/pi5/action")
+    async def api_lan_pi5_action(request: Request) -> dict[str, Any]:
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="Expected JSON object")
+        return await asyncio.to_thread(pi5_action, cfg, body)
+
+    @app.post("/api/lan/exec")
+    async def api_lan_exec(request: Request) -> dict[str, Any]:
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="Expected JSON object")
+        return await asyncio.to_thread(exec_device, cfg, body)
+
+    @app.get("/api/radio/platform")
+    async def api_radio_platform(host: str = Query(default="both")) -> dict[str, Any]:
+        """Live radio and Picto-Sight feature probe. Does not tune, scan, or transmit."""
+        if host not in {"local", "pi5", "nucbox", "both"}:
+            raise HTTPException(status_code=400, detail="host must be local, pi5, nucbox, or both")
+        payload = await asyncio.to_thread(probe_radio_platform, cfg, host)
+        return public_fleet(payload)
 
     @app.get("/api/edge/pi5")
     async def api_edge_pi5() -> dict[str, Any]:
@@ -1227,17 +1268,24 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
             f"(local-web-8000.service). "
             f"PS4 inference {cfg.ps4_root_url} "
             f"(GET /health, GET /v1/models, POST /v1/chat/completions). "
-            f"Use only these endpoints. Do not probe other hosts or ports.\n"
+            f"Travel-router LAN, measured hosts only: "
+            + ", ".join(f"{key} {url}" for key, url in endpoint_map(cfg.data).items())
+            + ". Picto-Sight is the Pi bridge port in that map, not the hub port. "
+            "Live device readings are GET /api/lan/fleet. "
+            "Do not invent hosts, ports, or sensor values. "
+            "The bridge START_SCAN sweep is not the HackRF + Hailo pipeline. "
+            "To read or control the Pi 5 HackRF One, call the hackrf tool. "
+            "Report only the board, firmware, revision, serial, and frequency that the tool returns. "
+            "To see which radios and Picto-Sight features are present on the NucBox and the Pi, call the radio tool. "
+            "HackRF One, AD9363 rev 5, the Leo Bodnar LBE-1421, and DSLV-ZPDI are cross-platform. "
+            "Hailo-8 stays on the Pi. Report only the devices the radio tool returns.\n"
         )
         if str(cfg.data.get("server", {}).get("auth_token") or "").strip():
             header += (
                 "This hub enforces its LAN auth token. When calling hub endpoints from run_shell, "
                 "pass header `X-Garlic-Token: $GARLIC_HUB_TOKEN` (exported in the run_shell environment).\n"
             )
-        header += (
-            "After at most one diagnostic tool batch, stop calling tools and write the findings. "
-            "A request to check or report is read-only: do not change files."
-        )
+        header += "A request to check or report is read-only: do not change files.\n"
         if json_fallback:
             header += "\n\n" + build_json_fallback_tool_prompt(OPENAI_TOOLS_SCHEMA)
         return header
@@ -1339,6 +1387,13 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
             use_json_fallback = effective_tool_mode == "json_fallback"
             temperature = float(req_temp if req_temp is not None else profile.get("temperature", 0.6))
             max_out = int(req_max_tokens if req_max_tokens is not None else profile.get("max_output", 2048))
+            # Repetition controls: explicit, never zeroed. The PS4 garlic-llm C parser
+            # whitelists only known fields (temperature, max_tokens, seed, ...), so these
+            # ride along harmlessly there and take effect on llama.cpp-compatible backends.
+            repeat_penalty = float(profile.get("repeat_penalty", 1.13))
+            repeat_last_n = int(profile.get("repeat_last_n", 192))
+            presence_penalty = float(profile.get("presence_penalty", 0.0))
+            frequency_penalty = float(profile.get("frequency_penalty", 0.0))
             word_cap = int(profile.get("tool_word_cap", 400))
             reasoning_mode = str(profile.get("reasoning_tag", "auto"))
 
@@ -1538,13 +1593,16 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
                         json_fallback=use_json_fallback,
                     )
                     if forge_mode:
-                        sys_prompt += FORGE_CODE_SYSTEM_SUFFIX
+                        sys_prompt += FORGE_CODE_SYSTEM_SUFFIX + DIAGNOSTIC_TOOL_RULE_SUFFIX
                     if zone1_text:
                         # Zone 1: epoch-pinned state vector; byte-identical between rollovers.
                         sys_prompt = sys_prompt + "\n\n" + zone1_text
                     conv_msgs = [m for m in working_msgs if m.get("role") != "system"]
                     if close_tools:
-                        conv_msgs = _append_unprefixed_instruction(conv_msgs, ANSWER_ROUND_INSTRUCTION)
+                        close_instruction = (
+                            FINDINGS_ROUND_INSTRUCTION if forge_mode else ANSWER_ROUND_INSTRUCTION
+                        )
+                        conv_msgs = _append_unprefixed_instruction(conv_msgs, close_instruction)
                     full_api_msgs = [{"role": "system", "content": sys_prompt}] + conv_msgs
                     # Keep the tool schema on every round, including the answer round.
                     # Dropping it changes the PS4 token prefix and misses KV cache.
@@ -1580,9 +1638,15 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
                         "temperature": 0.15 if forge_mode else temperature,
                         "top_p": 0.85 if forge_mode else float(profile.get("top_p", 0.95)),
                         "max_tokens": max_out,
+                        "repeat_penalty": repeat_penalty,
+                        "repeat_last_n": repeat_last_n,
                         # Ignored by garlic-llm's C parser. Prefix reuse is exact token match.
                         "cache_prompt": True,
                     }
+                    if presence_penalty:
+                        payload["presence_penalty"] = presence_penalty
+                    if frequency_penalty:
+                        payload["frequency_penalty"] = frequency_penalty
                     if active_tools:
                         payload["tools"] = active_tools
                         payload["tool_choice"] = "auto"
@@ -1602,6 +1666,8 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
                     t_first_token: float | None = None
                     ttft_ms: int | None = None
                     retry_in_fallback = False
+                    watchdog = RepetitionWatchdog()
+                    watchdog_tripped = False
 
                     try:
                         client = ps4.get_http_client()
@@ -1691,22 +1757,39 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
                                     rc_piece = delta.get("reasoning_content")
                                     if isinstance(rc_piece, str) and rc_piece:
                                         chunk_count += 1
-                                        reasoning_parts.append(rc_piece)
-                                        yield _sse_pack({"type": "reasoning_delta", "text": rc_piece})
+                                        safe_piece = watchdog.feed(rc_piece)
+                                        if watchdog.aborted:
+                                            watchdog_tripped = True
+                                            break
+                                        if safe_piece:
+                                            reasoning_parts.append(safe_piece)
+                                            yield _sse_pack({"type": "reasoning_delta", "text": safe_piece})
 
                                     # 2. Content delta routed through configurable <think>/<thought> tag parser
                                     c_piece = delta.get("content")
-                                    if isinstance(c_piece, str) and c_piece:
+                                    if isinstance(c_piece, str) and c_piece and not watchdog.aborted:
                                         chunk_count += 1
                                         for evt_kind, piece_txt in parser.feed(c_piece):
                                             if evt_kind == "reasoning":
-                                                reasoning_parts.append(piece_txt)
-                                                yield _sse_pack({"type": "reasoning_delta", "text": piece_txt})
+                                                safe_piece = watchdog.feed(piece_txt)
+                                                if watchdog.aborted:
+                                                    watchdog_tripped = True
+                                                    break
+                                                if safe_piece:
+                                                    reasoning_parts.append(safe_piece)
+                                                    yield _sse_pack({"type": "reasoning_delta", "text": safe_piece})
                                             else:
                                                 emit_txt = tool_filter.feed(piece_txt) if tool_filter else piece_txt
                                                 if emit_txt:
-                                                    visible_parts.append(emit_txt)
-                                                    yield _sse_pack({"type": "content_delta", "text": emit_txt})
+                                                    safe_piece = watchdog.feed(emit_txt)
+                                                    if watchdog.aborted:
+                                                        watchdog_tripped = True
+                                                        break
+                                                    if safe_piece:
+                                                        visible_parts.append(safe_piece)
+                                                        yield _sse_pack({"type": "content_delta", "text": safe_piece})
+                                        if watchdog_tripped:
+                                            break
 
                                     # 3. Native OpenAI streamed tool_calls
                                     tcs = delta.get("tool_calls")
@@ -1743,19 +1826,37 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
 
                     for evt_kind, piece_txt in parser.flush():
                         if evt_kind == "reasoning":
-                            reasoning_parts.append(piece_txt)
-                            yield _sse_pack({"type": "reasoning_delta", "text": piece_txt})
+                            safe_piece = watchdog.feed(piece_txt)
+                            if safe_piece:
+                                reasoning_parts.append(safe_piece)
+                                yield _sse_pack({"type": "reasoning_delta", "text": safe_piece})
                         else:
                             emit_txt = tool_filter.feed(piece_txt) if tool_filter else piece_txt
                             if emit_txt:
-                                visible_parts.append(emit_txt)
-                                yield _sse_pack({"type": "content_delta", "text": emit_txt})
+                                safe_piece = watchdog.feed(emit_txt)
+                                if safe_piece:
+                                    visible_parts.append(safe_piece)
+                                    yield _sse_pack({"type": "content_delta", "text": safe_piece})
 
                     if tool_filter:
                         tail_txt = tool_filter.flush()
                         if tail_txt:
-                            visible_parts.append(tail_txt)
-                            yield _sse_pack({"type": "content_delta", "text": tail_txt})
+                            safe_piece = watchdog.feed(tail_txt)
+                            if safe_piece:
+                                visible_parts.append(safe_piece)
+                                yield _sse_pack({"type": "content_delta", "text": safe_piece})
+
+                    wd_tail = watchdog.flush()  # trailing whitespace carried past the last word
+                    if wd_tail:
+                        visible_parts.append(wd_tail)
+
+                    if watchdog_tripped:
+                        log.warning(
+                            "repetition watchdog aborted round %s: unit=%r repeated %sx; tail stripped",
+                            _round_idx,
+                            " ".join(watchdog.loop_unit) or "?",
+                            watchdog.loop_count,
+                        )
 
                     t_end = time.perf_counter()
                     decode_tokens = usage_completion_tokens if usage_completion_tokens > 0 else chunk_count
@@ -1790,6 +1891,7 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
                             "context_used": reported_ctx_used,
                             "context_budget": profile["max_context_budget"],
                             "model": active_model,
+                            "watchdog_tripped": watchdog_tripped,
                         }
                     )
 
@@ -1969,17 +2071,33 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
                 and not _assistant_prose_is_thin(str(last_message.get("content") or ""))
             )
             if report_missing and not transcript_has_report and not client_left:
-                report = findings_from_tool_results(persisted_messages, stream_error)
-                log.warning(
-                    "chat turn ended without a model report after tool use: %s",
-                    stream_error or "empty answer",
-                )
-                yield _sse_pack({"type": "content_delta", "text": report})
-                if last_message is not None and last_message.get("role") == "assistant":
-                    last_message["content"] = report
-                    last_message.pop("tool_calls", None)
+                if forge_mode:
+                    report = findings_from_tool_results(persisted_messages, stream_error)
+                    log.warning(
+                        "chat turn ended without a model report after tool use: %s",
+                        stream_error or "empty answer",
+                    )
+                    yield _sse_pack({"type": "content_delta", "text": report})
+                    if last_message is not None and last_message.get("role") == "assistant":
+                        last_message["content"] = report
+                        last_message.pop("tool_calls", None)
+                    else:
+                        persisted_messages.append({"role": "assistant", "content": report, "model": active_model})
                 else:
-                    persisted_messages.append({"role": "assistant", "content": report, "model": active_model})
+                    # Normal chat never gets the mechanical findings template: keep the
+                    # turn honest and short instead of spraying raw tool dumps.
+                    note = (
+                        f"(Reply interrupted: {stream_error})"
+                        if stream_error
+                        else "(The model returned an empty reply after tool use.)"
+                    )
+                    log.warning("chat turn ended without a model answer after tool use: %s", stream_error or "empty answer")
+                    yield _sse_pack({"type": "content_delta", "text": note})
+                    if last_message is not None and last_message.get("role") == "assistant":
+                        last_message["content"] = note
+                        last_message.pop("tool_calls", None)
+                    else:
+                        persisted_messages.append({"role": "assistant", "content": note, "model": active_model})
 
             # Automatic Per-Turn Session Autosave (.json + .md + async FTS5 index)
             saved_doc = sessions.save_session(

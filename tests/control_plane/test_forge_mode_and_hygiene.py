@@ -147,14 +147,21 @@ async def test_forge_code_triggers_and_sampling_override(
 
     assert len(ps4_payloads) == 1
     payload = ps4_payloads[0]
+    # Repetition controls are explicit on every payload and never zeroed/no-op'd.
+    assert payload["repeat_penalty"] == pytest.approx(1.13)
+    assert payload["repeat_last_n"] == 192
     if expected_forge:
         assert payload["temperature"] == 0.15
         assert payload["top_p"] == 0.85
         assert "## FORGE-CODE MODE (STRICT)" in payload["messages"][0]["content"]
+        assert "DIAGNOSTIC TOOL RULES" in payload["messages"][0]["content"]
     else:
         assert payload["temperature"] == pytest.approx(0.6)
         assert payload["top_p"] == pytest.approx(0.95)
         assert "## FORGE-CODE MODE (STRICT)" not in payload["messages"][0]["content"]
+        # The diagnostic findings-report rule is scoped out of normal chat turns.
+        assert "DIAGNOSTIC TOOL RULES" not in payload["messages"][0]["content"]
+        assert "write the findings" not in payload["messages"][0]["content"].lower()
 
 
 def test_resolve_chat_mode_sticky_and_explicit_override() -> None:

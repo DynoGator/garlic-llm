@@ -66,7 +66,7 @@
     compact_density: false,
     low_resource_mode: false,
     telemetry_enabled: true,
-    tts_voice: "piper:auto_bilingual",
+    tts_voice: "kokoro:am_michael",
     tts_buffer_pct: 75,
     ptt_auto_send: false,
     chat_mode: "chat",
@@ -110,7 +110,7 @@
       chunks: [],
       currentIndex: 0,
       startIndex: 0,
-      voice: "piper:auto_bilingual",
+      voice: "kokoro:am_michael",
       bufferRatio: 0.75,
       bufferPctTarget: 75,
       bufferedPct: 0,
@@ -1689,26 +1689,7 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
       if ($("#srv-arch-label")) {
         $("#srv-arch-label").textContent = `${st.platform.arch} :: ${st.platform.accelerator}`;
       }
-      const edge = st.edge?.pi5;
-      if (edge && $("#edge-pi5-state")) {
-        const tel = edge.telemetry || {};
-        const sdr = tel.active_sdr || "no telemetry";
-        const hailo = tel.hailo_advertised_tops ? `Hailo-8 ${tel.hailo_advertised_tops} TOPS advertised` : "Hailo not advertised";
-        const hackrf = tel.hackrf_serial_verified
-          ? `HackRF serial …${tel.hackrf_serial_tail}`
-          : tel.hackrf_reported
-            ? "HackRF reported by the bridge (USB serial not verified)"
-            : "HackRF not reported";
-        $("#edge-pi5-state").textContent = edge.online
-          ? `ONLINE ${edge.host}:${edge.port} · ${sdr}`
-          : `OFFLINE ${edge.host}:${edge.port}`;
-        if ($("#edge-pi5-detail")) {
-          $("#edge-pi5-detail").textContent = edge.online
-            ? `${hailo} · ${hackrf} · Pluto ${tel.pluto_online ? "online" : "offline"} · Gqrx ${tel.gqrx || "n/a"}`
-            : (edge.error || "Deck did not answer");
-        }
-        if ($("#edge-pi5-link") && edge.deck_url) $("#edge-pi5-link").href = edge.deck_url;
-      }
+      await refreshLanFleet();
       if ($("#srv-res-label")) {
         const r = st.resources;
         $("#srv-res-label").textContent = `RAM ${r.ram_used_mb}/${r.ram_total_mb} MB | Disk Free ${r.disk_free_gb} GB | Load ${r.load_avg.join(", ")}`;
@@ -2114,6 +2095,140 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
     });
     $("#btn-srv-restart-afterglow")?.addEventListener("click", () => controlService("restart-afterglow"));
     $("#btn-srv-restart-hub")?.addEventListener("click", () => controlService("restart-hub"));
+    $("#btn-lan-refresh")?.addEventListener("click", () => refreshLanFleet(true));
+    $("#btn-pi5-realscan")?.addEventListener("click", () => runPi5Action({ action: "realscan", mode: "quick" }));
+    $("#btn-pi5-doctor")?.addEventListener("click", () => runPi5Action({ action: "doctor" }));
+    $("#btn-radio-platform")?.addEventListener("click", loadRadioPlatform);
+    $("#btn-lan-exec")?.addEventListener("click", runLanExec);
+    $("#lan-exec-cmd")?.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") runLanExec();
+    });
+  }
+
+  function formatLanFleet(data) {
+    const lines = [];
+    for (const dev of data.devices || []) {
+      const state = dev.online ? "ONLINE" : "OFFLINE";
+      lines.push(`${dev.name || dev.id}  ${dev.host || ""}  ${state}  ${dev.role || ""}`);
+      if (dev.id === "nucbox") {
+        for (const svc of dev.services || []) {
+          const proc = svc.process ? ` (${svc.process})` : "";
+          lines.push(`  :${svc.port} ${svc.name}${proc}`);
+        }
+      }
+      if (dev.id === "pi5") {
+        const picto = dev.picto || {};
+        const listen = picto.listen_port == null ? "not seen in ss" : String(picto.listen_port);
+        lines.push(`  picto-sight listen ${listen}  configured ${picto.configured_port}  match ${picto.port_matches_listener ? "yes" : "no"}`);
+        if (picto.deck_reported_port) lines.push(`  deck page reports port ${picto.deck_reported_port}`);
+        const hack = dev.hackrf || {};
+        if (hack.present) {
+          const bits = ["HackRF"];
+          if (hack.board_id) bits.push(hack.board_id);
+          if (hack.revision) bits.push(`rev ${hack.revision}`);
+          if (hack.firmware) bits.push(`fw ${hack.firmware}`);
+          lines.push(`  ${bits.join("  ")}`);
+          if (hack.serial) lines.push(`  serial ${hack.serial}  source ${hack.source || "hackrf_info"}`);
+          if (hack.open_error) lines.push(`  ${hack.open_error}`);
+        } else if (dev.ssh && dev.ssh.ok) {
+          lines.push("  hackrf_info did not find a HackRF");
+        }
+        const hailo = dev.hailo || {};
+        if (hailo.present) {
+          lines.push(`  ${hailo.board || "Hailo"}  ${hailo.architecture || ""}  fw ${hailo.firmware || ""}`);
+        }
+        const bridge = picto.bridge || {};
+        if (Object.keys(bridge).length) {
+          lines.push(`  bridge sdr ${bridge.active_sdr || ""}  gqrx ${bridge.gqrx || ""}  scanning ${bridge.scanning ? "yes" : "no"}`);
+          if (bridge.hackrf_serial) lines.push(`  bridge serial ${bridge.hackrf_serial}`);
+        }
+        const units = dev.systemd || {};
+        if (units["picto-sight-bridge.service"]) lines.push(`  picto-sight-bridge.service ${units["picto-sight-bridge.service"]}`);
+        if (units["hailort.service"]) lines.push(`  hailort.service ${units["hailort.service"]}`);
+        if (dev.ssh && dev.ssh.error) lines.push(`  ssh ${dev.ssh.error}`);
+      }
+      if (dev.id === "pixel9") {
+        const tel = dev.telemetry || {};
+        const c2 = dev.c2 || {};
+        lines.push(`  DSLV ${c2.version || tel.version || ""}  ${c2.model || tel.node_id || ""}  node ${tel.node_id || c2.node_id || ""}`);
+        lines.push(`  ports telemetry ${dev.ports?.telemetry}  c2 ${dev.ports?.c2}  receiver ${dev.ports?.receiver} (${dev.receiver_health_online ? "up" : "down"})`);
+        if (tel.front_end) lines.push(`  front_end label ${tel.front_end}`);
+        const sdr = tel.sdr || {};
+        if (Object.keys(sdr).length) {
+          lines.push(`  sdr open ${sdr.open ? "yes" : "no"}  rx ${sdr.rx ? "yes" : "no"}  kind ${sdr.kind || ""}  board ${sdr.board || ""}`);
+        }
+        const pipe = tel.pipeline || {};
+        if (Object.keys(pipe).length) {
+          lines.push(`  pipeline running ${pipe.running ? "yes" : "no"}  route ${pipe.route || ""}  primary ${pipe.primaryWritten ?? ""}`);
+        }
+        if (tel.baro_hpa != null) lines.push(`  baro ${tel.baro_hpa} hPa  heading ${tel.heading_deg}`);
+        if (tel.gps) lines.push(`  gps ${JSON.stringify(tel.gps)}`);
+      }
+      if (dev.id === "ps4") {
+        const health = dev.health || {};
+        lines.push(`  inference :${dev.port} ${health.status || (dev.online ? "up" : "down")}  busy ${health.busy === true ? "yes" : "no"}  ftp :${dev.ftp_port} ${dev.ftp_open ? "open" : "closed"}`);
+      }
+      if (dev.id === "router") {
+        lines.push(`  model ${dev.model || ""}  http ${dev.http ? "up" : "down"}  ssh ${dev.ssh?.ok ? "authenticated" : dev.ssh?.auth_failed ? "password rejected" : "not checked"}`);
+      }
+      lines.push("");
+    }
+    return lines.join("\n").trim();
+  }
+
+  async function refreshLanFleet(force) {
+    const box = $("#lan-fleet-box");
+    if (box && force) box.textContent = "Reading live devices...";
+    try {
+      const data = await apiJson("/api/lan/fleet" + (force ? "?refresh=true" : ""));
+      if (box) box.textContent = formatLanFleet(data) || "No devices answered.";
+      const pi = (data.devices || []).find((dev) => dev.id === "pi5");
+      const link = $("#edge-pi5-link");
+      if (link && pi?.picto?.deck_url) link.href = pi.picto.deck_url;
+    } catch (err) {
+      if (box) box.textContent = `LAN read failed: ${err.message}`;
+    }
+  }
+
+  async function loadRadioPlatform() {
+    const box = $("#radio-platform-box");
+    if (box) {
+      box.hidden = false;
+      box.textContent = "Probing radios...";
+    }
+    try {
+      const data = await apiJson("/api/radio/platform?host=both");
+      if (box) box.textContent = data.summary || "Radio probe returned no summary.";
+    } catch (err) {
+      if (box) box.textContent = `Radio probe failed: ${err.message}`;
+    }
+  }
+
+  async function runPi5Action(body) {
+    const out = $("#lan-exec-out");
+    if (out) out.textContent = `Pi 5 ${body.action}...`;
+    try {
+      const res = await apiJson("/api/lan/pi5/action", { method: "POST", body });
+      if (out) out.textContent = res.output || res.error || JSON.stringify(res.device?.hackrf || res, null, 2);
+      if (body.action === "hardware") await refreshLanFleet(true);
+    } catch (err) {
+      if (out) out.textContent = err.message;
+    }
+  }
+
+  async function runLanExec() {
+    const out = $("#lan-exec-out");
+    const command = ($("#lan-exec-cmd")?.value || "").trim();
+    if (!command) return;
+    const device = $("#lan-exec-device")?.value || "pi5";
+    const sudo = Boolean($("#lan-exec-sudo")?.checked);
+    if (out) out.textContent = `Running on ${device}...`;
+    try {
+      const res = await apiJson("/api/lan/exec", { method: "POST", body: { device, command, sudo } });
+      if (out) out.textContent = res.output || res.error || JSON.stringify(res);
+    } catch (err) {
+      if (out) out.textContent = err.message;
+    }
   }
 
   // =========================================================================
@@ -2199,7 +2314,7 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
     const sel = $("#sel-tts-voice");
     if (!sel) return;
 
-    let savedVoice = state.prefs.tts_voice || "piper:auto_bilingual";
+    let savedVoice = state.prefs.tts_voice || "kokoro:am_michael";
     try {
       savedVoice = localStorage.getItem(VOICE_STORAGE_KEY) || savedVoice;
     } catch (_e) {
@@ -2212,32 +2327,32 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
       if (!voices.length) return;
       state.voiceCatalog = voices;
 
-      const fastVoices = voices.filter((v) => v.realtime);
-      const clonedVoices = voices.filter((v) => !v.realtime);
+      const naturalVoices = voices.filter((v) => v.natural !== false);
+      const synthVoices = voices.filter((v) => v.natural === false);
       sel.innerHTML = "";
 
-      if (fastVoices.length) {
-        const grpFast = document.createElement("optgroup");
-        grpFast.label = "Fast Real-Time CPU Voices (EN / ES)";
-        for (const v of fastVoices) {
+      if (naturalVoices.length) {
+        const grpNatural = document.createElement("optgroup");
+        grpNatural.label = "Natural Neural Voices (Kokoro / Chatterbox • 75% Pre-Buffer)";
+        for (const v of naturalVoices) {
           const opt = document.createElement("option");
           opt.value = v.id;
           opt.textContent = v.name;
-          grpFast.appendChild(opt);
+          grpNatural.appendChild(opt);
         }
-        sel.appendChild(grpFast);
+        sel.appendChild(grpNatural);
       }
 
-      if (clonedVoices.length) {
-        const grpClone = document.createElement("optgroup");
-        grpClone.label = "Chatterbox Neural Voice Clones (75% Pre-Buffer)";
-        for (const v of clonedVoices) {
+      if (synthVoices.length) {
+        const grpSynth = document.createElement("optgroup");
+        grpSynth.label = "Legacy Synthetic CPU Voices (Instant • Non-Natural)";
+        for (const v of synthVoices) {
           const opt = document.createElement("option");
           opt.value = v.id;
           opt.textContent = v.name;
-          grpClone.appendChild(opt);
+          grpSynth.appendChild(opt);
         }
-        sel.appendChild(grpClone);
+        sel.appendChild(grpSynth);
       }
 
       const validIds = new Set(voices.map((v) => v.id));
@@ -2491,7 +2606,7 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
     }
 
     const startIdx = Math.max(0, Math.min(prebuiltChunks.length - 1, Number(opts.startIndex || 0)));
-    const voiceId = opts.voice || $("#sel-tts-voice")?.value || state.tts.voice || "piper:auto_bilingual";
+    const voiceId = opts.voice || $("#sel-tts-voice")?.value || state.tts.voice || "kokoro:am_michael";
     const msgId = opts.messageId ?? null;
 
     // Stop any previous run cleanly without wiping our new state

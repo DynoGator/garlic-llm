@@ -52,7 +52,7 @@ const seedNotes: Note[] = [
   },
   {
     id: "note-hub",
-    text: "NucBox hub http://192.168.8.10:8787. Pi 5 drop-in http://192.168.8.11:8787. Auth header X-Garlic-Token.",
+    text: "NucBox is the only hub: http://192.168.8.10:8787. Pi 5 is Picto-Sight at http://192.168.8.186:8765. Pixel 9 Pro DSLV telemetry is http://192.168.8.179:8777/telemetry. Travel router is http://192.168.8.1. Auth header X-Garlic-Token.",
     category: "field",
     tags: "hub,lan",
     at: SEED_AT * 1000,

@@ -16,6 +16,13 @@ default_temperature = 0.6
 default_top_p = 0.95
 default_max_output = 2048
 supports_thinking_kwarg = true
+# Repetition controls: sent on every chat payload. The PS4 garlic-llm C parser
+# whitelists only its own fields (temperature, max_tokens, seed) and ignores these;
+# llama.cpp-compatible backends apply them directly. Never set to 0/1.0 no-ops here.
+repeat_penalty = 1.13
+repeat_last_n = 192
+presence_penalty = 0.0
+frequency_penalty = 0.0
 
 [profiles]
 # Per-model overrides are keyed by the dynamic model ID returned by the PS4 Pro's /v1/models endpoint.
@@ -95,6 +102,8 @@ temperature = 0.6
 top_p = 0.95
 max_output = 3072
 supports_thinking_kwarg = true
+repeat_penalty = 1.15
+repeat_last_n = 256
 
 # isichan-ai Unlock PTQ1_0. Same 27B plan as the loaded uncensored Bonsai.
 # Higher measured correctness and fewer refusals than AtomicChat's bake.
@@ -107,6 +116,8 @@ temperature = 0.6
 top_p = 0.95
 max_output = 3072
 supports_thinking_kwarg = true
+repeat_penalty = 1.15
+repeat_last_n = 256
 
 # OS-Software Heretic fork bake (OT-Ridge edit on layers 27-62 + refusal-direction
 # removal, written into the ternary weights). Third uncensoring technique in the zoo;
@@ -119,3 +130,5 @@ temperature = 0.6
 top_p = 0.95
 max_output = 3072
 supports_thinking_kwarg = true
+repeat_penalty = 1.15
+repeat_last_n = 256
