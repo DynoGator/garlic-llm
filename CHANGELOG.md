@@ -3,6 +3,17 @@
 All notable changes to the **Garlic LLM Host Control Plane** (`DynoGator/garlic-llm`) are documented here.
 Upstream PS4 console inference engine changes are tracked separately in [`docs/UPSTREAM_PS4_CONSOLE.md`](docs/UPSTREAM_PS4_CONSOLE.md).
 
+## [1.5.1] - 2026-12-18
+
+### Changed
+- **Default voice is now conversational Edge neural speech** (`edge:en-US-AndrewMultilingualNeural`). Web+LAN Fast TTS and Read Aloud are on by default. Local Kokoro fallback prefers `af_heart`, then `af_bella`. Saved profiles that still pointed at Piper Lessac are promoted on load.
+- **Faster speech path.** Distributed synthesis forces IPv4 to Edge neural TTS and does not reuse sockets, because a stale websocket was adding about 12 seconds. It speaks native MP3 when the UI asks for it (no ffmpeg transcode, much smaller payload), trims dead air on WAV, and starts a web synthesis race when a LAN node is still going after 240 ms. Prosody cleanup turns markdown tables, units, and hashes into spoken phrases before they hit the voice. The Pi 5 worker reuses one TLS connector and returns MP3 directly when asked.
+
+### Fixed
+- Choosing a local or cloned voice (Kokoro, Piper, Chatterbox) uses that engine and its buffer setting even when the Web+LAN toggle was on. The previous path replaced the selection with the network default.
+- `POST /v1/audio/speech` honors `response_format`. Omitting it still returns WAV.
+- A `/health` probe no longer clears a speech-failure circuit. The live Pi 5 answers health while `POST /v1/audio/speech` returns HTTP 500, and the next utterance was being sent back to that worker. The Pi worker also catches an espeak or cache-metadata failure and returns emergency audio instead of HTTP 500. SSH to the Pi closed before the banner, so this worker update is in the repo and not yet installed on the device.
+
 ## [1.5.0] - 2026-12-18
 
 ### Added

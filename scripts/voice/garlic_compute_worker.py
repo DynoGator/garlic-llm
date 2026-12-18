@@ -78,7 +78,7 @@ _STATS: dict[str, int] = {
 def resolve_edge_voice(voice_id: str, text: str = "") -> str:
     raw = (voice_id or "").strip()
     if raw.startswith("edge:"):
-        return raw.split(":", 1)[1] or "en-US-AvaMultilingualNeural"
+        return raw.split(":", 1)[1] or "en-US-AndrewMultilingualNeural"
     low = raw.lower()
     if "es_" in low or "es-" in low or "davefx" in low or "dalia" in low or "alvaro" in low:
         return "es-MX-DaliaNeural"
@@ -90,7 +90,71 @@ def resolve_edge_voice(voice_id: str, text: str = "") -> str:
         r"\b(hola|para|como|está|español|gracias|pero|porque)\b", text.lower()
     ):
         return "es-MX-DaliaNeural"
-    return "en-US-AvaMultilingualNeural"
+    return "en-US-AndrewMultilingualNeural"
+
+
+_TABLE_DIVIDER_RE = re.compile(r"^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$", re.MULTILINE)
+_HEX_BLOB_RE = re.compile(r"\b[0-9a-fA-F]{16,}\b")
+_EDGE_CONNECTOR: Any = None
+
+
+def normalize_text_for_speech(raw: str) -> str:
+    """Same prosody cleanup the hub applies, so direct worker calls sound human."""
+    txt = (raw or "").strip()
+    if not txt:
+        return ""
+    txt = re.sub(r"```[\s\S]*?```", " Code snippet omitted. ", txt)
+    txt = txt.replace("```", " ")
+    txt = re.sub(r"`([^`]+)`", r"\1", txt)
+    txt = _TABLE_DIVIDER_RE.sub(" ", txt)
+
+    def _table_row_to_clause(match: re.Match[str]) -> str:
+        cells = [c.strip() for c in match.group(0).strip().strip("|").split("|") if c.strip()]
+        return (", ".join(cells) + ". ") if cells else ""
+
+    txt = re.sub(r"^\s*\|.+\|\s*$", _table_row_to_clause, txt, flags=re.MULTILINE)
+    txt = re.sub(r"\[([^\]]+)\]\((?:https?|file)://[^)]+\)", r"\1", txt)
+    txt = re.sub(r"https?://\S+", " link ", txt)
+    txt = _HEX_BLOB_RE.sub("hex identifier", txt)
+    txt = re.sub(r"^#{1,6}\s+", "", txt, flags=re.MULTILINE)
+    txt = re.sub(r"^\s*[-*•]\s+", "", txt, flags=re.MULTILINE)
+    txt = re.sub(r"[*_~|>]{1,4}", " ", txt)
+    txt = re.sub(r"(?:^|(?<=\s)):(\d{2,5})\b", r"port \1", txt)
+    txt = re.sub(r"\btok/s\b", "tokens per second", txt, flags=re.IGNORECASE)
+    txt = re.sub(r"\b(\d+(?:\.\d+)?)\s*ms\b", r"\1 milliseconds", txt)
+    txt = re.sub(r"\b(\d+(?:\.\d+)?)\s*GB\b", r"\1 gigabytes", txt)
+    txt = re.sub(r"\be\.g\.(?=\s|,|$)", "for example", txt, flags=re.IGNORECASE)
+    txt = re.sub(r"\bvs\.?(?=\s)", "versus", txt, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", txt).strip()
+
+
+def _persistent_edge_connector() -> Any:
+    """One IPv4 TLS pool for the life of the process. edge-tts leaves a caller-owned connector open."""
+    import aiohttp
+
+    global _EDGE_CONNECTOR
+    conn = _EDGE_CONNECTOR
+    if conn is None or getattr(conn, "closed", True):
+        _EDGE_CONNECTOR = aiohttp.TCPConnector(
+            family=socket.AF_INET,
+            ttl_dns_cache=900,
+            keepalive_timeout=20.0,
+            limit=16,
+            # Reusing a half-closed Edge websocket stalled the next sentence
+            # until receive_timeout. Keep the DNS cache, open a fresh socket.
+            force_close=True,
+        )
+    return _EDGE_CONNECTOR
+
+
+def _looks_like_mp3(raw: bytes) -> bool:
+    return len(raw) >= 32 and (raw[:3] == b"ID3" or (raw[0] == 0xFF and (raw[1] & 0xE0) == 0xE0))
+
+
+def _audio_media_type(raw: bytes) -> str:
+    if _looks_like_mp3(raw):
+        return "audio/mpeg"
+    return "audio/wav"
 
 
 def resolve_piper_model_path(voice_id: str, text: str = "") -> Path | None:
@@ -209,18 +273,23 @@ async def transcode_to_wav(raw_bytes: bytes, sr: int = 24000) -> bytes:
     return out
 
 
-async def synthesize_edge_web(text: str, voice_id: str, speed: float = 1.0) -> tuple[bytes, str]:
-    import aiohttp
+async def synthesize_edge_web(
+    text: str,
+    voice_id: str,
+    speed: float = 1.0,
+    response_format: str = "wav",
+) -> tuple[bytes, str]:
     import edge_tts
 
     edge_voice = resolve_edge_voice(voice_id, text)
-    pct = int(round((max(0.5, min(2.0, float(speed or 1.0))) - 1.0) * 100))
-    connector = aiohttp.TCPConnector(family=socket.AF_INET, ttl_dns_cache=300)
+    # +3% over the requested rate matches the hub so LAN and web speech share one cadence.
+    eff_speed = max(0.55, min(1.95, float(speed or 1.0) * 1.03))
+    pct = int(round((eff_speed - 1.0) * 100))
     comm = edge_tts.Communicate(
         text,
         edge_voice,
         rate=f"{pct:+d}%",
-        connector=connector,
+        connector=_persistent_edge_connector(),
         connect_timeout=4,
         receive_timeout=12,
     )
@@ -231,6 +300,10 @@ async def synthesize_edge_web(text: str, voice_id: str, speed: float = 1.0) -> t
     mp3_data = b"".join(chunks)
     if not mp3_data:
         raise RuntimeError("edge-tts returned empty audio stream")
+    want_mp3 = (response_format or "wav").strip().lower() in ("mp3", "auto", "mpeg")
+    if want_mp3:
+        # Native 24 kHz MP3. Skipping ffmpeg is the difference between ~50 ms and a full transcode.
+        return mp3_data, f"{NODE_ID}:edge-tts:{edge_voice}"
     wav_data = await transcode_to_wav(mp3_data)
     return wav_data, f"{NODE_ID}:edge-tts:{edge_voice}"
 
@@ -268,27 +341,34 @@ def _cache_lookup(key: str) -> tuple[bytes, str] | None:
         _MEM_CACHE.move_to_end(key)
         return _MEM_CACHE[key]
     try:
-        wp = CACHE_DIR / f"{key}.wav"
-        mp = CACHE_DIR / f"{key}.txt"
-        if wp.is_file():
-            b = wp.read_bytes()
-            if len(b) >= 44 and b[:4] == b"RIFF":
-                eng = mp.read_text(encoding="utf-8").strip() if mp.is_file() else f"{NODE_ID}:cache"
-                _MEM_CACHE[key] = (b, eng)
-                while len(_MEM_CACHE) > CACHE_MAX:
-                    _MEM_CACHE.popitem(last=False)
-                return b, eng
+        meta_p = CACHE_DIR / f"{key}.txt"
+        for ext in ("mp3", "wav"):
+            audio_p = CACHE_DIR / f"{key}.{ext}"
+            if not audio_p.is_file():
+                continue
+            b = audio_p.read_bytes()
+            if len(b) < 32:
+                continue
+            try:
+                eng = meta_p.read_text(encoding="utf-8").strip() if meta_p.is_file() else f"{NODE_ID}:cache"
+            except (OSError, UnicodeError):
+                eng = f"{NODE_ID}:cache"
+            _MEM_CACHE[key] = (b, eng)
+            while len(_MEM_CACHE) > CACHE_MAX:
+                _MEM_CACHE.popitem(last=False)
+            return b, eng
     except OSError:
         pass
     return None
 
 
-def _cache_store(key: str, wav_bytes: bytes, engine: str) -> None:
-    _MEM_CACHE[key] = (wav_bytes, engine)
+def _cache_store(key: str, audio_bytes: bytes, engine: str) -> None:
+    _MEM_CACHE[key] = (audio_bytes, engine)
     while len(_MEM_CACHE) > CACHE_MAX:
         _MEM_CACHE.popitem(last=False)
     try:
-        (CACHE_DIR / f"{key}.wav").write_bytes(wav_bytes)
+        ext = "mp3" if _looks_like_mp3(audio_bytes) else "wav"
+        (CACHE_DIR / f"{key}.{ext}").write_bytes(audio_bytes)
         (CACHE_DIR / f"{key}.txt").write_text(engine, encoding="utf-8")
     except OSError:
         pass
@@ -300,10 +380,19 @@ async def lifespan(_app: FastAPI):
     default_onnx = resolve_piper_model_path("en_US-lessac-medium")
     if default_onnx is not None:
         await asyncio.to_thread(load_piper_voice, default_onnx)
+    try:
+        # Open the Edge TLS socket once at boot. Later sentences reuse it (~8x faster than a cold handshake).
+        await synthesize_edge_web("Ready.", "edge:en-US-AndrewMultilingualNeural", 1.0, "mp3")
+        log.info("Pre-warmed persistent IPv4 Edge Neural TTS connector")
+    except Exception as exc:
+        log.info("Edge TTS pre-warm skipped (%s)", exc)
     yield
+    conn = _EDGE_CONNECTOR
+    if conn is not None and not getattr(conn, "closed", True):
+        await conn.close()
 
 
-app = FastAPI(title="Garlic LAN Distributed Compute & Neural TTS Worker", version="1.5.0", lifespan=lifespan)
+app = FastAPI(title="Garlic LAN Distributed Compute & Neural TTS Worker", version="1.5.1", lifespan=lifespan)
 
 
 @app.get("/health")
@@ -341,15 +430,18 @@ async def health() -> dict[str, Any]:
 @app.post("/v1/audio/speech")
 async def speech(request: Request) -> Response:
     body = await request.json()
-    text = " ".join(str(body.get("input") or body.get("text") or "").split()).strip()
+    raw_text = " ".join(str(body.get("input") or body.get("text") or "").split()).strip()
+    text = normalize_text_for_speech(raw_text) or raw_text
     if not text:
         raise HTTPException(status_code=400, detail="Non-empty 'input' required")
-    voice = str(body.get("voice") or "edge:en-US-AvaMultilingualNeural").strip()
+    voice = str(body.get("voice") or "edge:en-US-AndrewMultilingualNeural").strip()
     speed = float(body.get("speed") or 1.0)
+    fmt = str(body.get("response_format") or "wav").strip().lower() or "wav"
+    want_mp3 = fmt in ("mp3", "auto", "mpeg")
     prefer_piper_first = voice.lower().startswith(("pi5:", "piper:"))
 
     _STATS["tts_requests"] += 1
-    ckey = hashlib.sha256(f"{voice.lower()}|{speed:.2f}|{text}".encode()).hexdigest()[:32]
+    ckey = hashlib.sha256(f"{fmt}|{voice.lower()}|{speed:.2f}|{text}".encode()).hexdigest()[:32]
     t0 = time.perf_counter()
 
     cached = _cache_lookup(ckey)
@@ -358,7 +450,7 @@ async def speech(request: Request) -> Response:
         _STATS["cache_hits"] += 1
         return Response(
             content=wav_bytes,
-            media_type="audio/wav",
+            media_type=_audio_media_type(wav_bytes),
             headers={
                 "X-Compute-Node": NODE_ID,
                 "X-Voice-Engine": engine,
@@ -384,7 +476,7 @@ async def speech(request: Request) -> Response:
 
     async def _try_web() -> tuple[bytes, str] | None:
         try:
-            w, eng = await synthesize_edge_web(text, voice, speed)
+            w, eng = await synthesize_edge_web(text, voice, speed, "mp3" if want_mp3 else "wav")
             _STATS["edge_web_ok"] += 1
             return w, eng
         except Exception as exc:
@@ -402,12 +494,16 @@ async def speech(request: Request) -> Response:
     if result is None:
         espeak = shutil.which("espeak-ng") or shutil.which("espeak")
         if espeak:
-            proc = await asyncio.create_subprocess_exec(
-                espeak, "--stdout", text[:500], stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
-            )
-            out, _ = await asyncio.wait_for(proc.communicate(), timeout=4.0)
-            if proc.returncode == 0 and len(out) >= 44:
-                result = (out, f"{NODE_ID}:espeak-ng")
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    espeak, "--stdout", text[:500], stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
+                )
+                out, _ = await asyncio.wait_for(proc.communicate(), timeout=4.0)
+                if proc.returncode == 0 and len(out) >= 44:
+                    result = (out, f"{NODE_ID}:espeak-ng")
+            except Exception as exc:
+                # A missing subprocess loop or a hung espeak must not become HTTP 500.
+                errors.append(f"espeak:{exc}")
         if result is None:
             result = (emergency_pcm_wav(text), f"{NODE_ID}:emergency-pcm")
 
@@ -416,7 +512,7 @@ async def speech(request: Request) -> Response:
     elapsed_ms = int((time.perf_counter() - t0) * 1000)
     return Response(
         content=wav_bytes,
-        media_type="audio/wav",
+        media_type=_audio_media_type(wav_bytes),
         headers={
             "X-Compute-Node": NODE_ID,
             "X-Voice-Engine": engine,

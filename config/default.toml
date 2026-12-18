@@ -71,9 +71,10 @@ host = "192.168.8.10"
 enabled = true
 pi5_port = 8790
 pixel_port = 8790
-circuit_cooldown_sec = 18.0
-cache_max_entries = 256
-default_tts_voice = "edge:en-US-AvaMultilingualNeural"
+circuit_cooldown_sec = 22.0
+hedge_delay_sec = 0.24
+cache_max_entries = 320
+default_tts_voice = "edge:en-US-AndrewMultilingualNeural"
 
 [voice]
 # Local NucBox Neural Voice Backend (Parakeet TDT 0.6B v3 INT8 STT + Kokoro ONNX Fast CPU TTS + Chatterbox Multilingual TTS)
@@ -82,7 +83,7 @@ default_tts_voice = "edge:en-US-AvaMultilingualNeural"
 host = "127.0.0.1"
 port = 8788
 venv_dir = "~/nucbox-voice"
-default_voice = "piper:auto_bilingual"
+default_voice = "kokoro:af_heart"
 buffer_threshold_pct = 75
 max_chunk_retries = 2
 request_timeout_sec = 240.0

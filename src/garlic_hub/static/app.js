@@ -66,9 +66,9 @@
     compact_density: false,
     low_resource_mode: false,
     telemetry_enabled: true,
-    tts_voice: "kokoro:am_michael",
-    net_tts_enabled: false,
-    net_tts_voice: "edge:en-US-AvaMultilingualNeural",
+    tts_voice: "edge:en-US-AndrewMultilingualNeural",
+    net_tts_enabled: true,
+    net_tts_voice: "edge:en-US-AndrewMultilingualNeural",
     tts_buffer_pct: 75,
     ptt_auto_send: false,
     chat_mode: "chat",
@@ -114,7 +114,7 @@
       chunks: [],
       currentIndex: 0,
       startIndex: 0,
-      voice: "kokoro:am_michael",
+      voice: "edge:en-US-AndrewMultilingualNeural",
       bufferRatio: 0.75,
       bufferPctTarget: 75,
       bufferedPct: 0,
@@ -2400,8 +2400,12 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
   }
 
   function isNetTtsActive(voiceId = "") {
-    const v = voiceId || $("#sel-tts-voice")?.value || state.tts.voice || "";
-    return Boolean($("#chk-net-tts")?.checked || state.prefs.net_tts_enabled || isDistributedVoiceId(v));
+    const v = String(voiceId || $("#sel-tts-voice")?.value || state.tts.voice || "").trim();
+    // An explicit local or cloned voice always stays on the NucBox engine, even
+    // while the Web+LAN toggle is on. Distributed ids (edge:/pi5:/pixel:) use the fast path.
+    if (isDistributedVoiceId(v)) return true;
+    if (v) return false;
+    return Boolean($("#chk-net-tts")?.checked || state.prefs.net_tts_enabled);
   }
 
   async function setNetTtsMode(enabled, userInitiated = false) {
@@ -2438,15 +2442,17 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
     if (!sel) return;
 
     const netMode = Boolean($("#chk-net-tts")?.checked || state.prefs.net_tts_enabled);
-    let savedLocalVoice = state.prefs.tts_voice || "kokoro:am_michael";
-    let savedNetVoice = state.prefs.net_tts_voice || "edge:en-US-AvaMultilingualNeural";
+    let savedLocalVoice = state.prefs.tts_voice || "kokoro:af_heart";
+    let savedNetVoice = state.prefs.net_tts_voice || "edge:en-US-AndrewMultilingualNeural";
+    let activeVoice = "";
     try {
       savedLocalVoice = localStorage.getItem(VOICE_STORAGE_KEY) || savedLocalVoice;
       savedNetVoice = localStorage.getItem(NET_VOICE_STORAGE_KEY) || savedNetVoice;
+      activeVoice = localStorage.getItem("garlic_tts_active_voice") || "";
     } catch (_e) {
       // Ignore storage error
     }
-    const targetVoice = netMode ? savedNetVoice : savedLocalVoice;
+    const targetVoice = activeVoice || (netMode ? savedNetVoice : savedLocalVoice);
 
     try {
       const endpoint = netMode ? "/api/tts/voices" : "/v1/audio/voices";
@@ -2723,6 +2729,9 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
             voice: voiceId || "default",
             language: "auto",
             net_tts: useNetTts,
+            // MP3 skips the ffmpeg WAV transcode (~12x smaller, first byte much sooner).
+            response_format: useNetTts ? "mp3" : "wav",
+            speed: 1.0,
           }),
         });
         if (!resp.ok) {
@@ -2736,8 +2745,8 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
         if (vEng) state.tts.lastVoiceEngine = vEng;
         if (sMs) state.tts.lastSynthesisMs = sMs;
         const blob = await resp.blob();
-        if (!blob || blob.size < 44) {
-          throw new Error("Received empty WAV payload");
+        if (!blob || blob.size < 32) {
+          throw new Error("Received empty audio payload");
         }
         return blob;
       } catch (err) {
@@ -2772,7 +2781,7 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
   }
 
   function createLiveStreamTtsSession() {
-    const voiceId = $("#sel-tts-voice")?.value || state.tts.voice || "edge:en-US-AvaMultilingualNeural";
+    const voiceId = $("#sel-tts-voice")?.value || state.tts.voice || "edge:en-US-AndrewMultilingualNeural";
     stopTtsQueue(false);
     const runId = state.tts.runId + 1;
     state.tts.runId = runId;
@@ -3011,7 +3020,7 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
     }
 
     const startIdx = Math.max(0, Math.min(prebuiltChunks.length - 1, Number(opts.startIndex || 0)));
-    const voiceId = opts.voice || $("#sel-tts-voice")?.value || state.tts.voice || "kokoro:am_michael";
+    const voiceId = opts.voice || $("#sel-tts-voice")?.value || state.tts.voice || "edge:en-US-AndrewMultilingualNeural";
     const msgId = opts.messageId ?? null;
 
     // Stop any previous run cleanly without wiping our new state
@@ -3617,19 +3626,34 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
       state.tts.voice = v;
       const isDist = isDistributedVoiceId(v);
       try {
-        if (isDist || $("#chk-net-tts")?.checked) {
-          localStorage.setItem(NET_VOICE_STORAGE_KEY, v);
-        }
-        if (!isDist) {
-          localStorage.setItem(VOICE_STORAGE_KEY, v);
-        }
+        localStorage.setItem("garlic_tts_active_voice", v);
+        if (isDist) localStorage.setItem(NET_VOICE_STORAGE_KEY, v);
+        else localStorage.setItem(VOICE_STORAGE_KEY, v);
       } catch (_err) {
         // Ignore
       }
       if (isDist) {
-        persistUiPrefs({ net_tts_voice: v });
+        state.prefs.net_tts_enabled = true;
+        if ($("#chk-net-tts")) $("#chk-net-tts").checked = true;
+        if ($("#tgl-net-tts")) $("#tgl-net-tts").checked = true;
+        try {
+          localStorage.setItem(NET_TTS_STORAGE_KEY, "1");
+        } catch (_err) {
+          // Ignore
+        }
+        persistUiPrefs({ net_tts_voice: v, net_tts_enabled: true });
       } else {
-        persistUiPrefs({ tts_voice: v });
+        // A local/cloned voice is honored as selected. Turn the fast-path toggle off
+        // so reload restores this voice instead of jumping back to the network default.
+        state.prefs.net_tts_enabled = false;
+        if ($("#chk-net-tts")) $("#chk-net-tts").checked = false;
+        if ($("#tgl-net-tts")) $("#tgl-net-tts").checked = false;
+        try {
+          localStorage.setItem(NET_TTS_STORAGE_KEY, "0");
+        } catch (_err) {
+          // Ignore
+        }
+        persistUiPrefs({ tts_voice: v, net_tts_enabled: false });
       }
       toast(`Active Neural Voice: ${e.target.selectedOptions?.[0]?.textContent || v}`);
     });
@@ -3749,6 +3773,24 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
       applyUiPrefs(serverPrefs, true);
     } catch (_e) {
       syncSettingsControls();
+    }
+
+    // Web+LAN TTS reads the answer aloud unless the operator explicitly turned Read Aloud off.
+    if (state.prefs.net_tts_enabled && $("#chk-auto-tts")) {
+      let savedAuto = null;
+      try {
+        savedAuto = localStorage.getItem("garlic_auto_tts");
+      } catch (_e) {
+        savedAuto = null;
+      }
+      if (savedAuto !== "0") {
+        $("#chk-auto-tts").checked = true;
+        try {
+          localStorage.setItem("garlic_auto_tts", "1");
+        } catch (_err) {
+          // Ignore
+        }
+      }
     }
 
     try {

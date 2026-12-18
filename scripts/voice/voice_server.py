@@ -488,14 +488,19 @@ class NeuralVoiceRuntime:
             default_voice = preferred
         else:
             natural_ids = [v["id"] for v in voices if v.get("natural")]
-            if "kokoro:am_michael" in natural_ids:
-                default_voice = "kokoro:am_michael"
-            elif natural_ids:
-                default_voice = natural_ids[0]
-            elif voices:
-                default_voice = voices[0]["id"]
-            else:
-                default_voice = "default"
+            # af_heart is the most natural Kokoro voice; Bella, then Michael.
+            default_voice = ""
+            for preferred_id in ("kokoro:af_heart", "kokoro:af_bella", "kokoro:am_michael"):
+                if preferred_id in natural_ids:
+                    default_voice = preferred_id
+                    break
+            if not default_voice:
+                if natural_ids:
+                    default_voice = natural_ids[0]
+                elif voices:
+                    default_voice = voices[0]["id"]
+                else:
+                    default_voice = "default"
 
         return {
             "default_voice": default_voice,

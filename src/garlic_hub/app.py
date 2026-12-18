@@ -288,12 +288,13 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
         await ps4.probe(force=True, emit_swap_job=True)
         ps4.start_background_monitor()
         catalog.start_background_watcher()
+        compute_fabric.start_background_maintenance()
         try:
             yield
         finally:
             catalog.stop_background_watcher()
-            await ps4.aclose()
             await compute_fabric.close()
+            await ps4.aclose()
             working_memory.close()
             if voice_http["client"] and not voice_http["client"].is_closed:
                 await voice_http["client"].aclose()
@@ -1306,6 +1307,29 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
                 detail=f"NucBox STT service unreachable at {cfg.voice_root_url} ({exc})",
             ) from exc
 
+    @app.post("/v1/audio/speech/stream")
+    async def api_voice_speech_stream(request: Request) -> StreamingResponse:
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Expected JSON body for /v1/audio/speech/stream") from exc
+        body = coerce_speech_payload(body)
+        if not isinstance(body, dict) or not str(body.get("input") or "").strip():
+            raise HTTPException(status_code=400, detail="Non-empty 'input' field is required")
+        raw_voice = str(body.get("voice") or DEFAULT_DISTRIBUTED_VOICE)
+        eff_voice = raw_voice if is_distributed_voice(raw_voice) else DEFAULT_DISTRIBUTED_VOICE
+        speed = float(body.get("speed") or 1.0)
+        return StreamingResponse(
+            compute_fabric.stream_speech_mp3(str(body["input"]), voice=eff_voice, speed=speed),
+            media_type="audio/mpeg",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+                "X-Compute-Node": "web_edge_tts_stream",
+                "X-Voice-Id": eff_voice,
+            },
+        )
+
     @app.post("/v1/audio/speech")
     async def api_voice_speech(request: Request) -> Response:
         try:
@@ -1318,6 +1342,9 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
 
         voice_id = str(body.get("voice") or cfg.data.get("voice", {}).get("default_voice", "default"))
         use_distributed = bool(body.get("net_tts")) or is_distributed_voice(voice_id)
+        # Explicit response_format wins. Callers that omit it keep WAV so existing
+        # clients stay compatible; the control-plane UI requests mp3 on the fast path.
+        resp_fmt = str(body.get("response_format") or "wav").strip().lower() or "wav"
         snippet = str(body.get("input") or "").strip().replace("\n", " ")[:48]
 
         if use_distributed:
@@ -1325,13 +1352,14 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
             job = telemetry.start_job(
                 kind="voice_tts_distributed",
                 title=f"Distributed TTS ({eff_voice}): {snippet}",
-                command=f"DistributedComputeFabric.synthesize_speech voice={eff_voice!r}",
+                command=f"DistributedComputeFabric.synthesize_speech voice={eff_voice!r} fmt={resp_fmt}",
             )
             res = await compute_fabric.synthesize_speech(
                 str(body["input"]),
                 voice=eff_voice,
                 speed=float(body.get("speed") or 1.0),
                 language=str(body.get("language") or "auto"),
+                response_format=resp_fmt,
             )
             audio_bytes = res["audio_bytes"]
             node_used = str(res.get("node_id") or "distributed")
@@ -1344,7 +1372,8 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
                 status="DONE",
                 exit_code=0,
                 summary_line=(
-                    f"Synthesized {len(audio_bytes) // 1024} KB WAV on {node_used} ({engine_used}) in {synth_ms}ms"
+                    f"Synthesized {len(audio_bytes) // 1024} KB {str(res.get('media_type') or 'audio/wav').split('/')[-1]}"
+                    f" on {node_used} ({engine_used}) in {synth_ms}ms"
                     + (" [CACHE]" if res.get("cache_hit") else "")
                 ),
             )

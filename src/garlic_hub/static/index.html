@@ -297,9 +297,10 @@
               <div class="composer-toggles">
                 <label><input type="checkbox" id="chk-enable-tools" checked /> Agent Tools</label>
                 <label><input type="checkbox" id="chk-enable-thinking" checked /> Reasoning</label>
-                <label><input type="checkbox" id="chk-auto-tts" /> Read Aloud (TTS)</label>
-                <label title="Distribute fast neural speech synthesis across RasPi 5 &amp; Pixel LAN nodes first, then forward to free Web Neural TTS (edge-tts) with multi-device failover and early-start live audio streaming"><input type="checkbox" id="chk-net-tts" /> Web+LAN Fast TTS</label>
+                <label><input type="checkbox" id="chk-auto-tts" checked /> Read Aloud (TTS)</label>
+                <label title="Distribute fast neural speech synthesis across RasPi 5 &amp; Pixel LAN nodes first, then forward to free Web Neural TTS (edge-tts) with multi-device failover and early-start live audio streaming"><input type="checkbox" id="chk-net-tts" checked /> Web+LAN Fast TTS</label>
                 <select id="sel-tts-voice" class="crt-select compact-select" aria-label="TTS Voice Selector" title="Select Neural Human Voice (Web+LAN Distributed or Local :8788)">
+                  <option value="edge:en-US-AndrewMultilingualNeural" selected>Andrew Conversational HD (Default)</option>
                   <option value="kokoro:af_heart">Heart (Fast Real-Time CPU)</option>
                   <option value="default">Chatterbox Default (Neural Clone)</option>
                 </select>
@@ -702,7 +703,7 @@
           <div class="glass-panel panel-card">
             <h3 class="panel-title">Chat, Distributed Compute &amp; Fast Web+LAN Voice</h3>
             <label><input type="checkbox" id="tgl-forge-code" /> Enable FORGE-CODE Mode (zero-prose engineering contract)</label>
-            <label style="display:block; margin-top:6px;"><input type="checkbox" id="tgl-net-tts" /> Enable Distributed Web + LAN Fast Neural TTS (RasPi 5 + Pixel LAN &rarr; Edge Web Neural &rarr; Local Failover)</label>
+            <label style="display:block; margin-top:6px;"><input type="checkbox" id="tgl-net-tts" checked /> Enable Distributed Web + LAN Fast Neural TTS (RasPi 5 + Pixel LAN &rarr; Edge Web Neural &rarr; Local Failover)</label>
             <p class="muted-label" style="margin:6px 0 0 0;">
               Sends <code>"mode": "forge_code"</code> (vs <code>"chat"</code>) in <code>/api/chat/stream</code>, clamps
               <code>temperature=0.15</code> / <code>top_p=0.85</code>, and appends a strict zero-prose,

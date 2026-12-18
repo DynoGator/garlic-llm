@@ -94,9 +94,9 @@ DEFAULT_UI_PREFS: dict[str, Any] = {
     "compact_density": False,
     "low_resource_mode": False,
     "telemetry_enabled": True,
-    "tts_voice": "kokoro:am_michael",
-    "net_tts_enabled": False,
-    "net_tts_voice": "edge:en-US-AvaMultilingualNeural",
+    "tts_voice": "edge:en-US-AndrewMultilingualNeural",
+    "net_tts_enabled": True,
+    "net_tts_voice": "edge:en-US-AndrewMultilingualNeural",
     "tts_buffer_pct": 75,
     "ptt_auto_send": False,
     "chat_mode": "chat",
@@ -391,6 +391,13 @@ class ConfigManager:
                 saved = json.loads(self.ui_prefs_path.read_text(encoding="utf-8"))
                 if isinstance(saved, dict):
                     prefs.update(saved)
+                    # Saved profiles from before Web+LAN TTS still name the robotic
+                    # Piper default and have no net-TTS keys. Promote those to the
+                    # conversational neural voice without touching an explicit choice.
+                    if "net_tts_enabled" not in saved and str(saved.get("tts_voice") or "").startswith("piper:"):
+                        prefs["tts_voice"] = DEFAULT_UI_PREFS["tts_voice"]
+                        prefs["net_tts_enabled"] = True
+                        prefs["net_tts_voice"] = DEFAULT_UI_PREFS["net_tts_voice"]
             except Exception:
                 pass
         return prefs
