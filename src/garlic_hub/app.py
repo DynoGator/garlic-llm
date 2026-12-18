@@ -51,6 +51,12 @@ from .context_refresh import (
     split_turns,
     strip_refresh_command,
 )
+from .distributed_compute import (
+    DEFAULT_DISTRIBUTED_VOICE,
+    DISTRIBUTED_VOICE_CATALOG,
+    DistributedComputeFabric,
+    is_distributed_voice,
+)
 from .edge_node import probe_pi5_edge
 from .lan_fleet import endpoint_map, exec_device, pi5_action, probe_fleet, public_fleet
 from .lifecycle import LifecycleService
@@ -250,6 +256,7 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
         return None
 
     anti_thrash.wm_cursor_provider = _wm_cursor_provider
+    compute_fabric = DistributedComputeFabric.from_config(cfg)
     voice_http: dict[str, httpx.AsyncClient | None] = {"client": None, "loop": None}
 
     def _get_voice_client() -> httpx.AsyncClient:
@@ -286,6 +293,7 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
         finally:
             catalog.stop_background_watcher()
             await ps4.aclose()
+            await compute_fabric.close()
             working_memory.close()
             if voice_http["client"] and not voice_http["client"].is_closed:
                 await voice_http["client"].aclose()
@@ -308,6 +316,7 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
     app.state.lifecycle = lifecycle
     app.state.working_memory = working_memory
     app.state.context_governor = governor
+    app.state.compute_fabric = compute_fabric
 
     # ------------------------------------------------------------------
     # Optional shared LAN auth token (empty = open hub). Protects every
@@ -749,11 +758,51 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
         if not working_memory.enabled:
             return {"ok": False, "error": "working memory disabled"}
         body = await request.json() if (request.headers.get("content-length") or "0") not in ("", "0") else {}
-        msgs = (body or {}).get("messages") or []
+        saved_doc = sessions.get_session(sid) if is_valid_thread_id(sid) else None
+        msgs = list((body or {}).get("messages") or (saved_doc or {}).get("messages") or [])
+        before_tokens = estimate_units(msgs)
         digested = 0
+        compacted_msgs = msgs
         if msgs:
-            _compact_out, digested = governor.soft_compact(sid, list(msgs))
-        return {"ok": True, "session_id": sid, "digested_blocks": digested, "mode": "soft_compact"}
+            compacted_msgs, digested = governor.soft_compact(sid, msgs, compact_old_prose=True)
+            if saved_doc is not None and digested > 0:
+                sessions.save_session(
+                    messages=compacted_msgs,
+                    thread_id=sid,
+                    title=saved_doc.get("title"),
+                    active_model_id=saved_doc.get("active_model_id") or ps4.active_model_id,
+                )
+        after_tokens = estimate_units(compacted_msgs)
+        facts_count = working_memory.db.facts_count(sid) if working_memory.db else 0
+        return {
+            "ok": True,
+            "session_id": sid,
+            "digested_blocks": digested,
+            "before_tokens": before_tokens,
+            "after_tokens": after_tokens,
+            "facts_count": facts_count,
+            "epoch": working_memory.db.current_epoch(sid) if working_memory.db else 1,
+            "mode": "soft_compact",
+        }
+
+    async def _lan_stage_b_summarizer(stage_a_text: str) -> dict[str, Any] | None:
+        """Offload optional Stage B semantic state-vector refinement to the Distributed
+        Compute Fabric (e.g. Raspberry Pi 5 local Ollama worker) — NEVER to the single-slot
+        PS4 inference engine, preserving the PS4's Zone 0 KV prefix cache."""
+        fabric = getattr(app.state, "compute_fabric", None)
+        if fabric is None:
+            return None
+        try:
+            res = await fabric.dispatch(
+                "memory.compact_summarize",
+                {"state_vector": stage_a_text[-5000:]},
+                timeout=4.5,
+            )
+            if isinstance(res, dict) and res.get("ok") and isinstance(res.get("result"), dict):
+                return {"ok": True, **res["result"]}
+        except Exception as exc:
+            log.debug("Distributed Stage B summarizer skipped: %s", exc)
+        return None
 
     @app.post("/api/sessions/{session_id:path}/refresh-context")
     async def api_session_refresh_context(request: Request, session_id: str) -> dict[str, Any]:
@@ -762,23 +811,40 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
             return {"ok": False, "error": "working memory disabled"}
         body = await request.json() if (request.headers.get("content-length") or "0") not in ("", "0") else {}
         inject_continuation = bool((body or {}).get("inject_continuation", False))
-        objective = str((body or {}).get("objective") or "").strip() or None
+        saved_doc = sessions.get_session(sid) if is_valid_thread_id(sid) else None
+        raw_msgs = list((body or {}).get("messages") or (saved_doc or {}).get("messages") or [])
+        objective = (
+            str((body or {}).get("objective") or (saved_doc or {}).get("title") or "").strip() or None
+        )
+        if raw_msgs:
+            compacted_msgs, digested = governor.soft_compact(sid, raw_msgs, compact_old_prose=False)
+            if saved_doc is not None and digested > 0:
+                sessions.save_session(
+                    messages=compacted_msgs,
+                    thread_id=sid,
+                    title=saved_doc.get("title"),
+                    active_model_id=saved_doc.get("active_model_id") or ps4.active_model_id,
+                )
+            raw_msgs = compacted_msgs
         ps4_state = await ps4.probe(force=False, emit_swap_job=False)
         roll = await governor.rollover(
             sid,
-            list((body or {}).get("messages") or []),
+            raw_msgs,
             objective=objective,
-            stage_b_fn=None,
+            stage_b_fn=_lan_stage_b_summarizer,
             state_vectors_dir=wm_cfg.state_vectors_dir,
         )
+        visible_msgs, _dropped = governor.apply_hot_window(raw_msgs, roll.anchored_turns)
         result = {
             "ok": roll.ok,
             "session_id": sid,
             "epoch": roll.epoch,
             "checkpoint_path": roll.checkpoint_path,
             "token_estimate": roll.token_estimate,
+            "window_tokens": estimate_units(visible_msgs),
             "anchored_turns": roll.anchored_turns,
             "facts_count": roll.facts_count,
+            "stage_b_used": roll.stage_b_used,
             "inject_continuation": inject_continuation,
             "ps4_online": ps4_state["online"],
         }
@@ -1067,15 +1133,89 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
         return await lifecycle.control_service(action=action)
 
     # ------------------------------------------------------------------
+    # Distributed Compute Offload Fabric & Multi-Device / Web TTS Router
+    # ------------------------------------------------------------------
+    @app.get("/api/compute/status")
+    async def api_compute_status() -> dict[str, Any]:
+        return compute_fabric.status_snapshot()
+
+    @app.post("/api/compute/probe")
+    async def api_compute_probe() -> dict[str, Any]:
+        return await compute_fabric.probe_nodes()
+
+    @app.post("/api/compute/dispatch")
+    async def api_compute_dispatch(request: Request) -> dict[str, Any]:
+        body = await request.json()
+        task_name = str((body or {}).get("task") or "").strip()
+        if not task_name:
+            raise HTTPException(status_code=400, detail="'task' is required")
+        payload = (body or {}).get("payload") or {}
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="'payload' must be a JSON object")
+        timeout_val = (body or {}).get("timeout")
+        job = telemetry.start_job(
+            kind="distributed_compute",
+            title=f"Distributed Compute ({task_name})",
+            command=f"dispatch {task_name}",
+        )
+        res = await compute_fabric.dispatch(
+            task_name,
+            payload,
+            timeout=float(timeout_val) if timeout_val else None,
+        )
+        telemetry.finish_job(
+            job.job_id,
+            status="DONE" if res.get("ok") else "FAILED",
+            exit_code=0 if res.get("ok") else 1,
+            summary_line=f"node={res.get('node_id', 'none')} elapsed={res.get('elapsed_ms', 0)}ms",
+        )
+        return res
+
+    async def _merged_tts_voices_payload() -> dict[str, Any]:
+        local_voices: list[dict[str, Any]] = []
+        if cfg.voice_backend_mode != "off":
+            try:
+                client = _get_voice_client()
+                resp = await client.get(f"{cfg.voice_root_url}/v1/audio/voices", timeout=httpx.Timeout(2.0, connect=0.8))
+                if resp.status_code == 200:
+                    raw = resp.json()
+                    if isinstance(raw, dict) and isinstance(raw.get("voices"), list):
+                        local_voices = list(raw["voices"])
+            except Exception:
+                pass
+        seen: set[str] = set()
+        merged: list[dict[str, Any]] = []
+        for v in [*DISTRIBUTED_VOICE_CATALOG, *local_voices]:
+            vid = str(v.get("id") or "")
+            if vid and vid not in seen:
+                seen.add(vid)
+                merged.append(v)
+        return {
+            "ok": True,
+            "online": True,
+            "default_voice": DEFAULT_DISTRIBUTED_VOICE,
+            "voices": merged,
+            "compute": compute_fabric.status_snapshot(),
+        }
+
+    @app.get("/api/tts/voices")
+    async def api_distributed_tts_voices() -> dict[str, Any]:
+        return await _merged_tts_voices_payload()
+
+    # ------------------------------------------------------------------
     # Local NucBox Neural Voice Backend Proxy (127.0.0.1:8788 — Parakeet STT + Kokoro/Chatterbox TTS)
     # Zero PS4 Pro overhead; Afterglow remains untouched on :8000.
     # ------------------------------------------------------------------
     @app.get("/api/voice/health")
     async def api_voice_health() -> dict[str, Any]:
-        return await _fetch_voice_health()
+        base = await _fetch_voice_health()
+        base["distributed_compute"] = compute_fabric.status_snapshot()
+        return base
 
     @app.get("/v1/audio/voices")
-    async def api_voice_list() -> Response:
+    async def api_voice_list(distributed: bool = Query(default=False)) -> Response:
+        if distributed:
+            return JSONResponse(await _merged_tts_voices_payload())
         if cfg.voice_backend_mode == "off":
             return JSONResponse(
                 {
@@ -1168,9 +1308,6 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
 
     @app.post("/v1/audio/speech")
     async def api_voice_speech(request: Request) -> Response:
-        if cfg.voice_backend_mode == "off":
-            raise HTTPException(status_code=503, detail="Voice backend disabled (platform.voice_backend_mode=off)")
-        target = f"{cfg.voice_root_url}/v1/audio/speech"
         try:
             body = await request.json()
         except Exception as exc:
@@ -1180,7 +1317,54 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail="Non-empty 'input' field is required")
 
         voice_id = str(body.get("voice") or cfg.data.get("voice", {}).get("default_voice", "default"))
+        use_distributed = bool(body.get("net_tts")) or is_distributed_voice(voice_id)
         snippet = str(body.get("input") or "").strip().replace("\n", " ")[:48]
+
+        if use_distributed:
+            eff_voice = voice_id if is_distributed_voice(voice_id) else DEFAULT_DISTRIBUTED_VOICE
+            job = telemetry.start_job(
+                kind="voice_tts_distributed",
+                title=f"Distributed TTS ({eff_voice}): {snippet}",
+                command=f"DistributedComputeFabric.synthesize_speech voice={eff_voice!r}",
+            )
+            res = await compute_fabric.synthesize_speech(
+                str(body["input"]),
+                voice=eff_voice,
+                speed=float(body.get("speed") or 1.0),
+                language=str(body.get("language") or "auto"),
+            )
+            audio_bytes = res["audio_bytes"]
+            node_used = str(res.get("node_id") or "distributed")
+            engine_used = str(res.get("engine") or eff_voice)
+            synth_ms = str(res.get("synthesis_ms") or 0)
+            cache_hit = "true" if res.get("cache_hit") else "false"
+            failover_str = ",".join(res.get("failover_chain") or [])
+            telemetry.finish_job(
+                job.job_id,
+                status="DONE",
+                exit_code=0,
+                summary_line=(
+                    f"Synthesized {len(audio_bytes) // 1024} KB WAV on {node_used} ({engine_used}) in {synth_ms}ms"
+                    + (" [CACHE]" if res.get("cache_hit") else "")
+                ),
+            )
+            return Response(
+                content=audio_bytes,
+                status_code=200,
+                media_type=res.get("media_type", "audio/wav"),
+                headers={
+                    "X-Compute-Node": node_used,
+                    "X-Voice-Engine": engine_used,
+                    "X-Voice-Id": eff_voice,
+                    "X-Synthesis-Ms": synth_ms,
+                    "X-Cache-Hit": cache_hit,
+                    "X-Failover-Chain": failover_str,
+                },
+            )
+
+        if cfg.voice_backend_mode == "off":
+            raise HTTPException(status_code=503, detail="Voice backend disabled (platform.voice_backend_mode=off)")
+        target = f"{cfg.voice_root_url}/v1/audio/speech"
         job = telemetry.start_job(
             kind="voice_tts",
             title=f"Neural TTS ({voice_id}): {snippet}",
@@ -1331,6 +1515,105 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
             last_user_msg = str(persisted_messages[-1].get("content") or "").strip()
             forge_mode = chat_mode == "forge_code"
 
+            # Direct standalone /compact or /refresh command (executes on control plane + LAN fabric,
+            # never sends an empty prompt to PS4 and works even when PS4 is offline or busy).
+            slash_wm_cmd = forced_refresh_command(last_user_msg)
+            slash_wm_remainder = strip_refresh_command(last_user_msg) if slash_wm_cmd else ""
+            if slash_wm_cmd and not slash_wm_remainder:
+                prior_msgs = persisted_messages[:-1]
+                saved_initial = sessions.save_session(
+                    messages=prior_msgs or persisted_messages,
+                    thread_id=req_thread_id,
+                    title=req_title,
+                    active_model_id=ps4.active_model_id,
+                )
+                sid = saved_initial["id"]
+                before_est = estimate_units(prior_msgs)
+                compacted_msgs, digested = governor.soft_compact(
+                    sid, prior_msgs, compact_old_prose=(slash_wm_cmd == "compact")
+                )
+                if slash_wm_cmd == "compact" and len(split_turns(compacted_msgs)) <= wm_cfg.hot_turns:
+                    after_est = estimate_units(compacted_msgs)
+                    facts_cnt = working_memory.db.facts_count(sid) if working_memory.db else 0
+                    ep_now = working_memory.db.current_epoch(sid) if working_memory.db else 1
+                    yield _sse_pack(
+                        {
+                            "type": "working_memory",
+                            "event": "soft_compact",
+                            "detail": {
+                                "digested_blocks": digested,
+                                "epoch": ep_now,
+                                "facts_count": facts_cnt,
+                                "est_used": after_est,
+                            },
+                        }
+                    )
+                    reply_note = (
+                        f"**Memory Compacted (`/{slash_wm_cmd}`):** Digested **{digested}** block(s), "
+                        f"indexed **{facts_cnt}** verified fact(s) in epoch **{ep_now}** "
+                        f"(context `{before_est}` -> `{after_est}` est. tokens)."
+                    )
+                else:
+                    yield _sse_pack(
+                        {
+                            "type": "working_memory",
+                            "event": "rollover_start",
+                            "detail": {"action": "hard_refresh", "reason": f"explicit /{slash_wm_cmd}"},
+                        }
+                    )
+                    roll = await governor.rollover(
+                        sid,
+                        compacted_msgs,
+                        objective=req_title or saved_initial.get("title") or "Session Context",
+                        stage_b_fn=_lan_stage_b_summarizer,
+                        state_vectors_dir=wm_cfg.state_vectors_dir,
+                    )
+                    hot_msgs, _dropped = governor.apply_hot_window(compacted_msgs, roll.anchored_turns)
+                    after_est = estimate_units(hot_msgs) + roll.token_estimate
+                    yield _sse_pack(
+                        {
+                            "type": "working_memory",
+                            "event": "rollover_done",
+                            "detail": {
+                                "epoch": roll.epoch,
+                                "checkpoint": roll.checkpoint_path,
+                                "tokens": roll.token_estimate,
+                                "facts_count": roll.facts_count,
+                                "anchored_turns": roll.anchored_turns,
+                                "stage_b_used": roll.stage_b_used,
+                            },
+                        }
+                    )
+                    reply_note = (
+                        f"**Context & Working Memory Refreshed (`/{slash_wm_cmd}` -> Epoch {roll.epoch}):** "
+                        f"Anchored **{roll.anchored_turns}** older turn(s) into a **{roll.token_estimate}-token** "
+                        f"State Vector with **{roll.facts_count}** verified fact(s) "
+                        f"(active window `{before_est}` -> `{after_est}` est. tokens; PS4 KV prefix preserved)."
+                    )
+                budget_lim = int(ps4.active_profile.get("max_context_budget", 12800) or 12800)
+                ctx_len = int(ps4.active_profile.get("context_length", 16384) or 16384)
+                yield _sse_pack(
+                    {
+                        "type": "context_meter",
+                        "mode": chat_mode,
+                        "used": after_est,
+                        "budget": budget_lim,
+                        "context_length": ctx_len,
+                        "model": ps4.active_model_id,
+                    }
+                )
+                yield _sse_pack({"type": "content_delta", "text": reply_note})
+                final_msgs = [*compacted_msgs, {"role": "assistant", "content": reply_note, "model": "working-memory"}]
+                saved = sessions.save_session(
+                    messages=final_msgs,
+                    thread_id=sid,
+                    title=req_title or saved_initial.get("title"),
+                    active_model_id=ps4.active_model_id,
+                )
+                yield _sse_pack({"type": "session_saved", "session": _session_summary(saved)})
+                yield _sse_pack({"type": "done"})
+                return
+
             # Direct /agy <task> slash-command shortcut (works even if PS4 is offline)
             if last_user_msg.lower().startswith("/agy "):
                 agy_task = last_user_msg[5:].strip()
@@ -1453,61 +1736,13 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
 
                 if decision.action == "hard_refresh":
                     yield _sse_pack({"type": "working_memory", "event": "rollover_start", "detail": wm_detail})
-
-                    async def _stage_b(stage_a_text: str) -> dict[str, Any] | None:
-                        """Bounded semantic pass (PS4, temp 0.1, max 450 tok, 25s). None => Stage A fallback."""
-                        if not ps4.online:
-                            return None
-                        try:
-                            acquired = await asyncio.wait_for(ps4.inference_lock.acquire(), timeout=6.0)
-                        except Exception:
-                            return None
-                        if not acquired:
-                            return None
-                        try:
-                            client = ps4.get_http_client()
-                            prompt = (
-                                "You are a state-vector compiler. From the deterministic working-memory state below, "
-                                "reply with STRICT JSON only: "
-                                '{"objective": str, "decisions_locked": [str], "next_step_cursor": str}. '
-                                "Be terse.\n\n" + stage_a_text[-6000:]
-                            )
-                            resp = await client.post(
-                                f"{cfg.ps4_v1_url}/chat/completions",
-                                json={
-                                    "model": active_model,
-                                    "messages": [{"role": "user", "content": prompt}],
-                                    "temperature": 0.1,
-                                    "max_tokens": 450,
-                                    "stream": False,
-                                },
-                                timeout=httpx.Timeout(25.0, connect=4.0),
-                            )
-                            if resp.status_code != 200:
-                                return None
-                            data = resp.json()
-                            txt = str((data.get("choices") or [{}])[0].get("message", {}).get("content") or "")
-                            m_json = re.search(r"\{[\s\S]*\}", txt)
-                            if not m_json:
-                                return None
-                            parsed = json.loads(m_json.group(0))
-                            return {
-                                "ok": True,
-                                "objective": parsed.get("objective"),
-                                "decisions_locked": parsed.get("decisions_locked") or [],
-                                "next_step_cursor": parsed.get("next_step_cursor"),
-                            }
-                        except Exception:
-                            return None
-                        finally:
-                            ps4.inference_lock.release()
-
                     try:
+                        working_msgs, _pre_digested = governor.soft_compact(wm_session_id, working_msgs)
                         roll = await governor.rollover(
                             wm_session_id,
                             working_msgs,
                             objective=req_title or last_user_msg[:200],
-                            stage_b_fn=_stage_b,
+                            stage_b_fn=_lan_stage_b_summarizer,
                             state_vectors_dir=wm_cfg.state_vectors_dir,
                         )
                         if roll.ok:
@@ -1518,6 +1753,7 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
                                     "stage_b_used": roll.stage_b_used,
                                     "vector_tokens": roll.token_estimate,
                                     "anchored_turns": roll.anchored_turns,
+                                    "facts_count": roll.facts_count,
                                 }
                             )
                             yield _sse_pack(
@@ -1528,6 +1764,8 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
                                         "epoch": roll.epoch,
                                         "checkpoint": roll.checkpoint_path,
                                         "tokens": roll.token_estimate,
+                                        "facts_count": roll.facts_count,
+                                        "anchored_turns": roll.anchored_turns,
                                         "stage_b_used": roll.stage_b_used,
                                     },
                                 }
@@ -1813,7 +2051,8 @@ def create_app(config_dir: Path | None = None) -> FastAPI:
                                                 slot["function"]["arguments"] += fn_delta["arguments"]
 
                     except Exception as exc:
-                        stream_error = f"PS4 stream connection error: {exc}"
+                        detail_exc = str(exc).strip() or f"{type(exc).__name__} (timed out or connection closed by PS4)"
+                        stream_error = f"PS4 stream connection error ({type(exc).__name__}): {detail_exc}"
                         log.warning("PS4 chat round %s failed: %s", _round_idx, stream_error)
                         yield _sse_pack({"type": "error", "message": stream_error})
                         break

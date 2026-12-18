@@ -3,6 +3,22 @@
 All notable changes to the **Garlic LLM Host Control Plane** (`DynoGator/garlic-llm`) are documented here.
 Upstream PS4 console inference engine changes are tracked separately in [`docs/UPSTREAM_PS4_CONSOLE.md`](docs/UPSTREAM_PS4_CONSOLE.md).
 
+## [1.5.0] - 2026-12-18
+
+### Added
+- **Distributed Compute Offload Fabric & Extensible Task Hooks** (`src/garlic_hub/distributed_compute.py`) — multi-tier compute router that distributes control-plane workloads across LAN edge nodes first (`pi5` at `192.168.8.186:8790` and `pixel9` at `192.168.8.179:8790`), online/web compute services second (`edge-tts` Multilingual HD neural voices + secondary free HTTP web TTS fallback), and local host fallbacks third (`nucbox-voice` `:8788` + `espeak-ng` / stdlib PCM + browser Web Speech API). Includes least-inflight + EMA-latency load balancing, automatic circuit breakers, content-addressed SHA-256 RAM/disk audio caching, and `register_task` / `register_hook` extension hooks (`tts.synthesize`, `memory.compact_summarize`, `web.fetch_extract`, `text.speech_plan`, `batch.map`). API: `GET /api/compute/status`, `POST /api/compute/probe`, `POST /api/compute/dispatch`, `GET /api/tts/voices`.
+- **Persistent Raspberry Pi 5 Compute & Neural TTS Worker Daemon** (`scripts/voice/garlic_compute_worker.py`, `scripts/setup_pi5_compute_worker.sh`) — systemd service (`garlic-compute-worker.service` on `:8790`) combining warm in-RAM `piper-tts` ONNX neural voices (`en_US-lessac-medium`, `en_US-ryan-high`, `es_ES-davefx-medium`) with IPv4-optimized `edge-tts` web neural forwarding, in-memory `ffmpeg` 24 kHz PCM WAV transcoding, SHA-256 LRU audio cache, and local Ollama (`qwen2.5-coder:3b`) working-memory summarization.
+- **Web + LAN Fast Streaming Neural TTS in Control Plane UI** (`src/garlic_hub/static/index.html`, `src/garlic_hub/static/app.js`) — new `Web+LAN Fast TTS` toggle (`#chk-net-tts` / `#tgl-net-tts`) that automatically activates `Read Aloud (TTS)`, exposes Multilingual HD Edge & RasPi 5 Piper ONNX voices, removes pre-playback buffer delay (`0%` gate with 2x parallel multi-node lookahead prefetching), and introduces **Early-Start Live Streaming Audio** ("Fast First Breath" clause chunking) so speech synthesis and playback start while the LLM is still streaming its reply.
+
+### Fixed
+- **Auto-Compact & Refresh Memory PS4 stream error** (`src/garlic_hub/app.py`, `src/garlic_hub/context_refresh.py`, `src/garlic_hub/working_memory.py`, `src/garlic_hub/static/app.js`):
+  - Eliminated single-slot PS4 KV-prefix-cache eviction during `hard_refresh` by offloading optional Stage B semantic summarization to the Distributed Compute Fabric (`memory.compact_summarize`) instead of sending a separate non-prefixed `/v1/chat/completions` call to the PS4 (which wiped Zone 0 KV cache and triggered 180s `ReadTimeout` -> `"PS4 stream connection error: "`).
+  - Added conversational turn fact extraction (`ingest_conversation_turns`), adaptive hot-window token capping, and Stage B metadata compilation (`decisions_locked`, `next_step_cursor`, `objective`) into persisted State Vectors.
+  - `POST /api/sessions/{id}/compact` and `POST /api/sessions/{id}/refresh-context` now automatically load and persist session messages when `body.messages` is omitted; UI gained a 1-click `Compact` button alongside fixed `Refresh`; standalone `/compact` and `/refresh` chat commands execute directly on the control plane even when the PS4 is offline.
+
+### Changed
+- Hub version → **1.5.0** (`pyproject.toml` + `src/garlic_hub/__init__.py` sync).
+
 ## [1.4.2] - 2026-12-16
 
 ### Added

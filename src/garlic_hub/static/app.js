@@ -67,6 +67,8 @@
     low_resource_mode: false,
     telemetry_enabled: true,
     tts_voice: "kokoro:am_michael",
+    net_tts_enabled: false,
+    net_tts_voice: "edge:en-US-AvaMultilingualNeural",
     tts_buffer_pct: 75,
     ptt_auto_send: false,
     chat_mode: "chat",
@@ -74,6 +76,8 @@
 
   const TTS_STORAGE_KEY = "garlic_tts_queue_state";
   const VOICE_STORAGE_KEY = "garlic_tts_voice";
+  const NET_TTS_STORAGE_KEY = "garlic_net_tts_enabled";
+  const NET_VOICE_STORAGE_KEY = "garlic_net_tts_voice";
 
   const state = {
     prefs: { ...DEFAULT_PREFS },
@@ -122,6 +126,10 @@
       prefetchAbort: null,
       selectionPayload: null,
       wakeGate: null,
+      isLiveStreaming: false,
+      lastComputeNode: null,
+      lastVoiceEngine: null,
+      lastSynthesisMs: null,
     },
   };
 
@@ -416,6 +424,8 @@
     setChk("tgl-low-resource", p.low_resource_mode);
     setChk("tgl-telemetry-enabled", state.telemetryEnabled);
     setChk("tgl-forge-code", p.chat_mode === "forge_code");
+    setChk("tgl-net-tts", Boolean(p.net_tts_enabled));
+    setChk("chk-net-tts", Boolean(p.net_tts_enabled));
 
     renderPresetCards();
   }
@@ -470,12 +480,16 @@
       setChatMode(e.target.checked ? "forge_code" : "chat");
       toast(e.target.checked ? "FORGE-CODE mode engaged (temp=0.15, top_p=0.85)." : "Chat mode restored.");
     });
+    $("#tgl-net-tts")?.addEventListener("change", (e) => {
+      setNetTtsMode(Boolean(e.target.checked), true);
+    });
     $("#btn-forge-mode")?.addEventListener("click", () => {
       const next = state.prefs.chat_mode === "forge_code" ? "chat" : "forge_code";
       setChatMode(next);
       toast(next === "forge_code" ? "FORGE-CODE mode engaged (temp=0.15, top_p=0.85)." : "Chat mode restored.");
     });
 
+    $("#btn-wm-compact")?.addEventListener("click", compactContextNow);
     $("#btn-wm-refresh")?.addEventListener("click", refreshContextNow);
     $("#btn-wm-promote")?.addEventListener("click", promoteMemoryNow);
 
@@ -847,16 +861,77 @@
     }
   }
 
-  async function refreshContextNow() {
-    if (!state.activeThreadId) return toast("Save or load a session before refreshing context.");
+  async function ensureSessionSavedForMemoryOp() {
+    if (state.activeThreadId) return state.activeThreadId;
+    if (!Array.isArray(state.messages) || !state.messages.length) return null;
+    const created = await apiJson("/api/sessions", {
+      method: "POST",
+      body: {
+        title: state.activeTitle || (state.messages[0]?.content || "Session").slice(0, 60),
+        messages: state.messages,
+      },
+    });
+    if (created?.session?.id) {
+      state.activeThreadId = created.session.id;
+      state.activeTitle = created.session.title;
+      if ($("#active-thread-badge")) $("#active-thread-badge").textContent = created.session.id;
+      await refreshSessions($("#session-search")?.value || "");
+      return created.session.id;
+    }
+    return null;
+  }
+
+  async function compactContextNow() {
     try {
-      const res = await apiJson(`/api/sessions/${encodeURIComponent(state.activeThreadId)}/refresh-context`, {
+      const sid = await ensureSessionSavedForMemoryOp();
+      if (!sid) return toast("Start or load a session before compacting memory.");
+      const res = await apiJson(`/api/sessions/${encodeURIComponent(sid)}/compact`, {
         method: "POST",
-        body: JSON.stringify({ inject_continuation: false, objective: state.activeTitle || "" }),
+        body: { messages: state.messages },
+      });
+      if (res.ok) {
+        const doc = await apiJson(`/api/sessions/${encodeURIComponent(sid)}`);
+        if (Array.isArray(doc?.messages)) {
+          state.messages = doc.messages;
+          renderChatMessages();
+        }
+        updateWmBadge({ epoch: res.epoch, facts_count: res.facts_count });
+        const budget = state.ps4?.max_context_budget || 12800;
+        const ctxLen = state.ps4?.context_length || 16384;
+        if (typeof res.after_tokens === "number") updateContextMeter(res.after_tokens, budget, ctxLen);
+        toast(
+          `Memory compacted: ${res.digested_blocks ?? 0} block(s) shrunk (${res.before_tokens ?? "?"} -> ${res.after_tokens ?? "?"} tok, ${res.facts_count ?? 0} facts)`
+        );
+      } else {
+        toast(`Compact failed: ${res.error || "unknown"}`);
+      }
+    } catch (err) {
+      toast(`Compact failed: ${err.message}`);
+    }
+  }
+
+  async function refreshContextNow() {
+    try {
+      const sid = await ensureSessionSavedForMemoryOp();
+      if (!sid) return toast("Start or load a session before refreshing memory.");
+      const res = await apiJson(`/api/sessions/${encodeURIComponent(sid)}/refresh-context`, {
+        method: "POST",
+        body: {
+          inject_continuation: false,
+          objective: state.activeTitle || "",
+          messages: state.messages,
+        },
       });
       if (res.ok) {
         updateWmBadge({ epoch: res.epoch, facts_count: res.facts_count });
-        toast(`Context refreshed: epoch ${res.epoch} (${res.token_estimate ?? "?"} tok vector)`);
+        const budget = state.ps4?.max_context_budget || 12800;
+        const ctxLen = state.ps4?.context_length || 16384;
+        if (typeof res.window_tokens === "number") {
+          updateContextMeter(res.window_tokens + (res.token_estimate || 0), budget, ctxLen);
+        }
+        toast(
+          `Memory refreshed: epoch ${res.epoch} (${res.anchored_turns ?? 0} turn(s) anchored, ${res.facts_count ?? 0} facts, ${res.token_estimate ?? "?"} tok vector)`
+        );
       } else {
         toast(`Refresh failed: ${res.error || "unknown"}`);
       }
@@ -1196,6 +1271,8 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
     let accReasoning = "";
     let finalModel = modelTag;
     let sawActivity = false;
+    const useLiveStreamTts = Boolean($("#chk-auto-tts")?.checked && isNetTtsActive());
+    const liveStreamTts = useLiveStreamTts ? createLiveStreamTtsSession() : null;
 
     try {
       const resp = await fetch("/api/chat/stream", {
@@ -1261,6 +1338,9 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
             const cb = liveCard.querySelector("#live-content-body");
             if (cb) cb.innerHTML = renderFormattedText(accContent);
             box.scrollTop = box.scrollHeight;
+            if (liveStreamTts) {
+              liveStreamTts.feed(accContent, false);
+            }
           } else if (evt.type === "tool_start") {
             const tw = liveCard.querySelector("#live-tools-wrap");
             if (tw) {
@@ -1330,12 +1410,17 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
       renderChatMessages();
       await refreshSessions($("#session-search")?.value || "");
 
-      if ($("#chk-auto-tts")?.checked && accContent) {
-        const lastIdx = Math.max(0, state.messages.length - 1);
-        const msgId = `${state.activeThreadId || "unsaved"}::msg-${lastIdx}`;
+      const lastIdx = Math.max(0, state.messages.length - 1);
+      const msgId = `${state.activeThreadId || "unsaved"}::msg-${lastIdx}`;
+      if (liveStreamTts && accContent) {
+        liveStreamTts.finish(accContent, msgId);
+      } else if ($("#chk-auto-tts")?.checked && accContent) {
         enqueueTtsPassage(accContent, { messageId: msgId, startIndex: 0 });
       }
     } catch (err) {
+      if (liveStreamTts) {
+        liveStreamTts.abort();
+      }
       const restoreDraft = () => {
         const last = state.messages[state.messages.length - 1];
         if (last && last.role === "user" && last.content === clean) {
@@ -2310,58 +2395,141 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
     return chunks;
   }
 
+  function isDistributedVoiceId(voiceId) {
+    return /^(edge|pi5|pixel|net|web):/i.test(String(voiceId || "").trim());
+  }
+
+  function isNetTtsActive(voiceId = "") {
+    const v = voiceId || $("#sel-tts-voice")?.value || state.tts.voice || "";
+    return Boolean($("#chk-net-tts")?.checked || state.prefs.net_tts_enabled || isDistributedVoiceId(v));
+  }
+
+  async function setNetTtsMode(enabled, userInitiated = false) {
+    const on = Boolean(enabled);
+    state.prefs.net_tts_enabled = on;
+    if ($("#chk-net-tts")) $("#chk-net-tts").checked = on;
+    if ($("#tgl-net-tts")) $("#tgl-net-tts").checked = on;
+    try {
+      localStorage.setItem(NET_TTS_STORAGE_KEY, on ? "1" : "0");
+    } catch (_e) {
+      // Ignore
+    }
+    if (on && userInitiated && $("#chk-auto-tts") && !$("#chk-auto-tts").checked) {
+      $("#chk-auto-tts").checked = true;
+      try {
+        localStorage.setItem("garlic_auto_tts", "1");
+      } catch (_e) {
+        // Ignore
+      }
+    }
+    await persistUiPrefs({ net_tts_enabled: on }, true);
+    await loadAvailableVoices();
+    if (userInitiated) {
+      toast(
+        on
+          ? `Distributed Web+LAN Fast TTS enabled (${state.tts.voice}) — early-start live audio active.`
+          : "Switched to Local NucBox TTS (:8788)."
+      );
+    }
+  }
+
   async function loadAvailableVoices() {
     const sel = $("#sel-tts-voice");
     if (!sel) return;
 
-    let savedVoice = state.prefs.tts_voice || "kokoro:am_michael";
+    const netMode = Boolean($("#chk-net-tts")?.checked || state.prefs.net_tts_enabled);
+    let savedLocalVoice = state.prefs.tts_voice || "kokoro:am_michael";
+    let savedNetVoice = state.prefs.net_tts_voice || "edge:en-US-AvaMultilingualNeural";
     try {
-      savedVoice = localStorage.getItem(VOICE_STORAGE_KEY) || savedVoice;
+      savedLocalVoice = localStorage.getItem(VOICE_STORAGE_KEY) || savedLocalVoice;
+      savedNetVoice = localStorage.getItem(NET_VOICE_STORAGE_KEY) || savedNetVoice;
     } catch (_e) {
       // Ignore storage error
     }
+    const targetVoice = netMode ? savedNetVoice : savedLocalVoice;
 
     try {
-      const data = await apiJson("/v1/audio/voices");
+      const endpoint = netMode ? "/api/tts/voices" : "/v1/audio/voices";
+      const data = await apiJson(endpoint);
       const voices = Array.isArray(data.voices) ? data.voices : [];
       if (!voices.length) return;
       state.voiceCatalog = voices;
 
-      const naturalVoices = voices.filter((v) => v.natural !== false);
-      const synthVoices = voices.filter((v) => v.natural === false);
       sel.innerHTML = "";
+      if (netMode) {
+        const webVoices = voices.filter((v) => v.tier === "lan_web" || String(v.id || "").startsWith("edge:"));
+        const lanEdgeVoices = voices.filter((v) => v.tier === "lan_edge" || String(v.id || "").startsWith("pi5:"));
+        const localVoices = voices.filter((v) => !webVoices.includes(v) && !lanEdgeVoices.includes(v));
 
-      if (naturalVoices.length) {
-        const grpNatural = document.createElement("optgroup");
-        grpNatural.label = "Natural Neural Voices (Kokoro / Chatterbox • 75% Pre-Buffer)";
-        for (const v of naturalVoices) {
-          const opt = document.createElement("option");
-          opt.value = v.id;
-          opt.textContent = v.name;
-          grpNatural.appendChild(opt);
+        if (webVoices.length) {
+          const grpWeb = document.createElement("optgroup");
+          grpWeb.label = "Fast Web + LAN Neural Voices (Edge HD • Instant Stream)";
+          for (const v of webVoices) {
+            const opt = document.createElement("option");
+            opt.value = v.id;
+            opt.textContent = v.name;
+            grpWeb.appendChild(opt);
+          }
+          sel.appendChild(grpWeb);
         }
-        sel.appendChild(grpNatural);
-      }
+        if (lanEdgeVoices.length) {
+          const grpLan = document.createElement("optgroup");
+          grpLan.label = "RasPi 5 LAN Hardware Neural Voices (Piper ONNX • Offline)";
+          for (const v of lanEdgeVoices) {
+            const opt = document.createElement("option");
+            opt.value = v.id;
+            opt.textContent = v.name;
+            grpLan.appendChild(opt);
+          }
+          sel.appendChild(grpLan);
+        }
+        if (localVoices.length) {
+          const grpLoc = document.createElement("optgroup");
+          grpLoc.label = "Local NucBox Neural Voices (:8788)";
+          for (const v of localVoices) {
+            const opt = document.createElement("option");
+            opt.value = v.id;
+            opt.textContent = v.name;
+            grpLoc.appendChild(opt);
+          }
+          sel.appendChild(grpLoc);
+        }
+      } else {
+        const naturalVoices = voices.filter((v) => v.natural !== false);
+        const synthVoices = voices.filter((v) => v.natural === false);
 
-      if (synthVoices.length) {
-        const grpSynth = document.createElement("optgroup");
-        grpSynth.label = "Legacy Synthetic CPU Voices (Instant • Non-Natural)";
-        for (const v of synthVoices) {
-          const opt = document.createElement("option");
-          opt.value = v.id;
-          opt.textContent = v.name;
-          grpSynth.appendChild(opt);
+        if (naturalVoices.length) {
+          const grpNatural = document.createElement("optgroup");
+          grpNatural.label = "Natural Neural Voices (Kokoro / Chatterbox • 75% Pre-Buffer)";
+          for (const v of naturalVoices) {
+            const opt = document.createElement("option");
+            opt.value = v.id;
+            opt.textContent = v.name;
+            grpNatural.appendChild(opt);
+          }
+          sel.appendChild(grpNatural);
         }
-        sel.appendChild(grpSynth);
+
+        if (synthVoices.length) {
+          const grpSynth = document.createElement("optgroup");
+          grpSynth.label = "Legacy Synthetic CPU Voices (Instant • Non-Natural)";
+          for (const v of synthVoices) {
+            const opt = document.createElement("option");
+            opt.value = v.id;
+            opt.textContent = v.name;
+            grpSynth.appendChild(opt);
+          }
+          sel.appendChild(grpSynth);
+        }
       }
 
       const validIds = new Set(voices.map((v) => v.id));
-      const chosen = validIds.has(savedVoice) ? savedVoice : (data.default_voice || voices[0].id);
+      const chosen = validIds.has(targetVoice) ? targetVoice : (data.default_voice || voices[0].id);
       sel.value = chosen;
       state.tts.voice = chosen;
     } catch (_err) {
       // Keep fallback options if voice backend is warming up
-      state.tts.voice = savedVoice;
+      state.tts.voice = targetVoice;
     }
   }
 
@@ -2465,7 +2633,11 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
       } else if (st === "BUFFERING") {
         txt.textContent = `BUFFERING NEURAL AUDIO: ${state.tts.bufferedPct}% / ${state.tts.bufferPctTarget}% (${state.tts.bufferedCount} ready)...`;
       } else if (st === "PLAYING") {
-        txt.textContent = `SPEAKING :: Sentence ${state.tts.currentIndex + 1}/${state.tts.chunks.length}`;
+        const nodeTag = state.tts.lastComputeNode
+          ? ` [${state.tts.lastComputeNode}${state.tts.lastSynthesisMs ? ` • ${state.tts.lastSynthesisMs}ms` : ""}]`
+          : "";
+        const liveTag = state.tts.isLiveStreaming ? " • LIVE STREAM" : "";
+        txt.textContent = `SPEAKING${nodeTag}${liveTag} :: Sentence ${state.tts.currentIndex + 1}/${state.tts.chunks.length}`;
       } else if (st === "PAUSED") {
         txt.textContent = `PAUSED :: Sentence ${state.tts.currentIndex + 1}/${state.tts.chunks.length} (Click Resume)`;
       } else if (st === "ERROR") {
@@ -2510,6 +2682,7 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
     cleanupActiveAudioElement();
     state.tts.audioBlobs.clear();
     state.tts.status = "IDLE";
+    state.tts.isLiveStreaming = false;
     state.tts.bufferedPct = 0;
     state.tts.bufferedCount = 0;
     state.tts.forcePlayNow = false;
@@ -2533,6 +2706,7 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
 
   async function synthesizeChunkWithRetry(chunkText, voiceId, signal, onRetryStatus) {
     const maxRetries = 2; // 3 total attempts (initial + 2 auto-retries)
+    const useNetTts = isNetTtsActive(voiceId);
     let lastErr = null;
 
     for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
@@ -2548,12 +2722,19 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
             input: chunkText,
             voice: voiceId || "default",
             language: "auto",
+            net_tts: useNetTts,
           }),
         });
         if (!resp.ok) {
           const errTxt = await resp.text();
           throw new Error(`HTTP ${resp.status}: ${errTxt.slice(0, 160)}`);
         }
+        const cNode = resp.headers.get("x-compute-node");
+        const vEng = resp.headers.get("x-voice-engine");
+        const sMs = resp.headers.get("x-synthesis-ms");
+        if (cNode) state.tts.lastComputeNode = cNode;
+        if (vEng) state.tts.lastVoiceEngine = vEng;
+        if (sMs) state.tts.lastSynthesisMs = sMs;
         const blob = await resp.blob();
         if (!blob || blob.size < 44) {
           throw new Error("Received empty WAV payload");
@@ -2564,11 +2745,235 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
         lastErr = err;
         if (attempt < maxRetries) {
           onRetryStatus?.(attempt + 1, maxRetries, err);
-          await new Promise((r) => setTimeout(r, 550 * (attempt + 1)));
+          await new Promise((r) => setTimeout(r, (useNetTts ? 220 : 550) * (attempt + 1)));
         }
       }
     }
     throw lastErr || new Error("TTS synthesis failed");
+  }
+
+  function speakViaBrowserWebSpeechFallback(text, runId) {
+    return new Promise((resolve) => {
+      if (state.tts.runId !== runId || !("speechSynthesis" in window) || typeof SpeechSynthesisUtterance === "undefined") {
+        resolve("skipped");
+        return;
+      }
+      try {
+        window.speechSynthesis.cancel();
+        const utt = new SpeechSynthesisUtterance(text);
+        utt.rate = 1.04;
+        utt.onend = () => resolve("ended");
+        utt.onerror = () => resolve("error");
+        window.speechSynthesis.speak(utt);
+      } catch (_e) {
+        resolve("error");
+      }
+    });
+  }
+
+  function createLiveStreamTtsSession() {
+    const voiceId = $("#sel-tts-voice")?.value || state.tts.voice || "edge:en-US-AvaMultilingualNeural";
+    stopTtsQueue(false);
+    const runId = state.tts.runId + 1;
+    state.tts.runId = runId;
+    state.tts.chunks = [];
+    state.tts.currentIndex = 0;
+    state.tts.startIndex = 0;
+    state.tts.voice = voiceId;
+    state.tts.messageId = "live-streaming";
+    state.tts.status = "IDLE";
+    state.tts.isLiveStreaming = true;
+    state.tts.bufferPctTarget = 0;
+    state.tts.bufferedPct = 0;
+    state.tts.bufferedCount = 0;
+    state.tts.audioBlobs = new Map();
+
+    const abortCtrl = new AbortController();
+    state.tts.prefetchAbort = abortCtrl;
+
+    let consumedCleanLen = 0;
+    let streamComplete = false;
+    let nextSynthIndex = 0;
+    let activeSynthWorkers = 0;
+    let playbackLoopStarted = false;
+    const MAX_PARALLEL_SYNTH = 2;
+
+    const wakePlayback = () => {
+      if (state.tts.wakeGate) {
+        const fn = state.tts.wakeGate;
+        state.tts.wakeGate = null;
+        fn();
+      }
+    };
+
+    const waitPlaybackWake = () =>
+      new Promise((resolve) => {
+        state.tts.wakeGate = resolve;
+      });
+
+    function stripOpenCodeFence(raw) {
+      const fences = raw.split("```");
+      // Odd number of segments = all fences closed; even number = trailing fence still open!
+      if (fences.length % 2 === 1) {
+        return raw;
+      }
+      return fences.slice(0, -1).join("```");
+    }
+
+    function pumpPrefetchWorkers() {
+      while (
+        activeSynthWorkers < MAX_PARALLEL_SYNTH &&
+        nextSynthIndex < state.tts.chunks.length &&
+        state.tts.runId === runId &&
+        !abortCtrl.signal.aborted
+      ) {
+        const idx = nextSynthIndex;
+        nextSynthIndex += 1;
+        if (idx < state.tts.currentIndex || state.tts.audioBlobs.has(idx)) continue;
+        activeSynthWorkers += 1;
+        const textToSpeak = state.tts.chunks[idx];
+
+        (async () => {
+          try {
+            const blob = await synthesizeChunkWithRetry(textToSpeak, voiceId, abortCtrl.signal);
+            if (state.tts.runId !== runId || abortCtrl.signal.aborted) return;
+            state.tts.audioBlobs.set(idx, blob);
+            state.tts.bufferedCount = state.tts.audioBlobs.size;
+            state.tts.bufferedPct = Math.min(
+              100,
+              Math.round(((state.tts.currentIndex + state.tts.audioBlobs.size) / Math.max(1, state.tts.chunks.length)) * 100)
+            );
+            updateTtsTransportUi();
+            wakePlayback();
+          } catch (_err) {
+            if (state.tts.runId !== runId || abortCtrl.signal.aborted) return;
+            // Mark fallback marker so playback loop uses Web Speech API or skips cleanly without hanging
+            state.tts.audioBlobs.set(idx, { browserFallbackText: textToSpeak });
+            wakePlayback();
+          } finally {
+            activeSynthWorkers = Math.max(0, activeSynthWorkers - 1);
+            if (state.tts.runId === runId && !abortCtrl.signal.aborted) {
+              pumpPrefetchWorkers();
+              wakePlayback();
+            }
+          }
+        })();
+      }
+    }
+
+    async function runLivePlaybackLoop() {
+      if (playbackLoopStarted) return;
+      playbackLoopStarted = true;
+      state.tts.status = "BUFFERING";
+      updateTtsTransportUi("STREAMING VOICE :: Synthesizing opening sentence...");
+
+      while (state.tts.runId === runId && !abortCtrl.signal.aborted) {
+        if (state.tts.status === "PAUSED") {
+          await waitPlaybackWake();
+          if (state.tts.runId !== runId) return;
+          continue;
+        }
+        const idx = state.tts.currentIndex;
+        if (idx >= state.tts.chunks.length) {
+          if (streamComplete && activeSynthWorkers === 0) {
+            break;
+          }
+          await waitPlaybackWake();
+          continue;
+        }
+        if (!state.tts.audioBlobs.has(idx)) {
+          state.tts.status = "BUFFERING";
+          updateTtsTransportUi(`STREAMING VOICE :: Buffering sentence ${idx + 1}...`);
+          pumpPrefetchWorkers();
+          await waitPlaybackWake();
+          continue;
+        }
+        if (state.tts.runId !== runId) return;
+        if (state.tts.status === "PAUSED") continue;
+
+        const item = state.tts.audioBlobs.get(idx);
+        state.tts.status = "PLAYING";
+        updateTtsTransportUi();
+
+        try {
+          if (item && item.browserFallbackText) {
+            await speakViaBrowserWebSpeechFallback(item.browserFallbackText, runId);
+          } else if (item) {
+            const outcome = await playSingleBlob(item, runId);
+            if (state.tts.runId !== runId || outcome === "cancelled") return;
+          }
+        } catch (_playErr) {
+          if (state.tts.runId !== runId) return;
+          if (state.tts.status === "PAUSED") continue;
+        }
+
+        state.tts.audioBlobs.delete(idx);
+        state.tts.currentIndex = idx + 1;
+      }
+
+      if (state.tts.runId === runId) {
+        stopTtsQueue(true);
+      }
+    }
+
+    function pushNewChunk(chunkStr) {
+      const c = (chunkStr || "").trim();
+      if (!c) return;
+      state.tts.chunks.push(c);
+      pumpPrefetchWorkers();
+      runLivePlaybackLoop();
+      wakePlayback();
+    }
+
+    return {
+      feed(rawAccText, isFinal = false) {
+        if (state.tts.runId !== runId || abortCtrl.signal.aborted) return;
+        const safeRaw = isFinal ? rawAccText : stripOpenCodeFence(rawAccText || "");
+        const cleaned = cleanTextForSpeech(safeRaw);
+        if (cleaned.length <= consumedCleanLen && !isFinal) return;
+
+        let unconsumed = cleaned.slice(consumedCleanLen);
+        while (unconsumed.length > 0) {
+          const isFirstChunk = state.tts.chunks.length === 0;
+          // Fast First Breath: speak opening sentence or clause >= 38 chars right away,
+          // including word-final sentence punctuation before the next token's leading space arrives!
+          const boundaryRe = isFirstChunk
+            ? /([.!?…]+\s+|\n+|(?<=.{38,})[,;:\u2014-]\s+|(?<=.{36,})(?<!\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|vs|etc|Inc|Ltd|St|Fig|No))(?<=[A-Za-z]{2})[.!?…]+$)/
+            : /([.!?…]+\s+|\n{2,}|(?<=.{150,})[,;:\u2014-]\s+|(?<=.{60,})(?<!\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|vs|etc|Inc|Ltd|St|Fig|No))(?<=[A-Za-z]{2})[.!?…]+$)/;
+          const m = boundaryRe.exec(unconsumed);
+          if (!m) break;
+          const cutEnd = m.index + m[0].length;
+          const piece = unconsumed.slice(0, cutEnd).trim();
+          consumedCleanLen += cutEnd;
+          unconsumed = unconsumed.slice(cutEnd);
+          if (piece) pushNewChunk(piece);
+        }
+
+        if (isFinal) {
+          const tail = cleaned.slice(consumedCleanLen).trim();
+          if (tail) {
+            consumedCleanLen = cleaned.length;
+            pushNewChunk(tail);
+          }
+          streamComplete = true;
+          state.tts.isLiveStreaming = false;
+          wakePlayback();
+          if (state.tts.chunks.length === 0) {
+            stopTtsQueue(true);
+          }
+        }
+      },
+      finish(finalText, msgId) {
+        if (state.tts.runId !== runId) return;
+        if (msgId) state.tts.messageId = msgId;
+        this.feed(finalText || "", true);
+      },
+      abort() {
+        if (state.tts.runId === runId) {
+          stopTtsQueue(true);
+        }
+      },
+    };
   }
 
   function playSingleBlob(blob, runId) {
@@ -2635,9 +3040,15 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
     // (Chatterbox) still wants 75%. A user-customized tts_buffer_pct pref (anything != the
     // 75 factory default) overrides the engine recommendation.
     const voiceMeta = state.voiceCatalog.find((v) => v.id === voiceId);
-    const enginePct = Number(voiceMeta?.recommended_buffer_pct) || 75;
+    const useFastNet = isNetTtsActive(voiceId);
+    const enginePct =
+      useFastNet
+        ? 0
+        : voiceMeta?.recommended_buffer_pct !== undefined
+          ? Number(voiceMeta.recommended_buffer_pct)
+          : 75;
     const userPct = Number(state.prefs?.tts_buffer_pct) || 75;
-    const effBufferPct = userPct !== 75 ? userPct : enginePct;
+    const effBufferPct = useFastNet ? 0 : userPct !== 75 ? userPct : enginePct;
     state.tts.bufferPctTarget = effBufferPct;
     const targetCharsBuf = Math.ceil(totalCharsToRead * (effBufferPct / 100));
     let bufferedChars = 0;
@@ -2660,44 +3071,50 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
     saveTtsQueueSnapshot();
     updateTtsTransportUi();
 
-    // Background Sequential Prefetch Worker (loads >=75% before speech begins, then finishes remaining 25%)
+    // Background Prefetch Pool (2 parallel workers across RasPi 5 + Pixel/Web when Net TTS is active;
+    // 1 sequential worker for legacy local NucBox voices).
+    const workerConcurrency = useFastNet ? 2 : 1;
+    let nextQueueIdx = startIdx;
     const prefetchTask = (async () => {
-      for (let i = startIdx; i < prebuiltChunks.length; i += 1) {
-        if (state.tts.runId !== runId || abortCtrl.signal.aborted) return;
-        // If user skipped past chunk `i` before it synthesized, jump forward to currentIndex
-        if (i < state.tts.currentIndex) {
-          i = state.tts.currentIndex - 1;
-          continue;
-        }
-        if (state.tts.audioBlobs.has(i)) continue;
+      const runWorker = async () => {
+        while (state.tts.runId === runId && !abortCtrl.signal.aborted) {
+          if (nextQueueIdx < state.tts.currentIndex) {
+            nextQueueIdx = state.tts.currentIndex;
+          }
+          const i = nextQueueIdx;
+          if (i >= prebuiltChunks.length) return;
+          nextQueueIdx += 1;
+          if (state.tts.audioBlobs.has(i)) continue;
 
-        try {
-          const blob = await synthesizeChunkWithRetry(
-            prebuiltChunks[i],
-            voiceId,
-            abortCtrl.signal,
-            (retryNum, maxRet) => {
-              if (state.tts.runId === runId) {
-                updateTtsTransportUi(
-                  `RETRYING CHUNK ${i + 1}/${prebuiltChunks.length} (${retryNum}/${maxRet})...`
-                );
+          try {
+            const blob = await synthesizeChunkWithRetry(
+              prebuiltChunks[i],
+              voiceId,
+              abortCtrl.signal,
+              (retryNum, maxRet) => {
+                if (state.tts.runId === runId) {
+                  updateTtsTransportUi(
+                    `RETRYING CHUNK ${i + 1}/${prebuiltChunks.length} (${retryNum}/${maxRet})...`
+                  );
+                }
               }
-            }
-          );
-          if (state.tts.runId !== runId || abortCtrl.signal.aborted) return;
-          state.tts.audioBlobs.set(i, blob);
-          bufferedChars += prebuiltChunks[i].length;
-          state.tts.bufferedCount = state.tts.audioBlobs.size;
-          state.tts.bufferedPct = Math.min(100, Math.round((bufferedChars / totalCharsToRead) * 100));
-          updateTtsTransportUi();
-          notifyWaiters();
-        } catch (err) {
-          if (err.name === "AbortError" || abortCtrl.signal.aborted || state.tts.runId !== runId) return;
-          prefetchError = err;
-          notifyWaiters();
-          return;
+            );
+            if (state.tts.runId !== runId || abortCtrl.signal.aborted) return;
+            state.tts.audioBlobs.set(i, blob);
+            bufferedChars += prebuiltChunks[i].length;
+            state.tts.bufferedCount = state.tts.audioBlobs.size;
+            state.tts.bufferedPct = Math.min(100, Math.round((bufferedChars / totalCharsToRead) * 100));
+            updateTtsTransportUi();
+            notifyWaiters();
+          } catch (err) {
+            if (err.name === "AbortError" || abortCtrl.signal.aborted || state.tts.runId !== runId) return;
+            prefetchError = err;
+            notifyWaiters();
+            return;
+          }
         }
-      }
+      };
+      await Promise.all(Array.from({ length: workerConcurrency }, () => runWorker()));
       prefetchDone = true;
       state.tts.bufferedPct = 100;
       if (state.tts.runId === runId) updateTtsTransportUi();
@@ -3162,9 +3579,20 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
       if (savedAutoSend !== null && $("#chk-ptt-autosend")) {
         $("#chk-ptt-autosend").checked = savedAutoSend === "1";
       }
+      const savedNetTts = localStorage.getItem(NET_TTS_STORAGE_KEY);
+      if (savedNetTts !== null) {
+        const netOn = savedNetTts === "1";
+        state.prefs.net_tts_enabled = netOn;
+        if ($("#chk-net-tts")) $("#chk-net-tts").checked = netOn;
+        if ($("#tgl-net-tts")) $("#tgl-net-tts").checked = netOn;
+      }
     } catch (_e) {
       // Ignore
     }
+
+    $("#chk-net-tts")?.addEventListener("change", (e) => {
+      setNetTtsMode(Boolean(e.target.checked), true);
+    });
 
     $("#chk-auto-tts")?.addEventListener("change", (e) => {
       try {
@@ -3187,12 +3615,22 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
     $("#sel-tts-voice")?.addEventListener("change", (e) => {
       const v = e.target.value;
       state.tts.voice = v;
+      const isDist = isDistributedVoiceId(v);
       try {
-        localStorage.setItem(VOICE_STORAGE_KEY, v);
+        if (isDist || $("#chk-net-tts")?.checked) {
+          localStorage.setItem(NET_VOICE_STORAGE_KEY, v);
+        }
+        if (!isDist) {
+          localStorage.setItem(VOICE_STORAGE_KEY, v);
+        }
       } catch (_err) {
         // Ignore
       }
-      persistUiPrefs({ tts_voice: v });
+      if (isDist) {
+        persistUiPrefs({ net_tts_voice: v });
+      } else {
+        persistUiPrefs({ tts_voice: v });
+      }
       toast(`Active Neural Voice: ${e.target.selectedOptions?.[0]?.textContent || v}`);
     });
 
@@ -3264,9 +3702,13 @@ Swap models anytime on the PS4 Pro — session history, dynamic context budgets,
         bufferedPct: state.tts.bufferedPct,
         bufferedCount: state.tts.bufferedCount,
         bufferPctTarget: state.tts.bufferPctTarget,
+        isLiveStreaming: state.tts.isLiveStreaming,
+        lastComputeNode: state.tts.lastComputeNode,
+        lastVoiceEngine: state.tts.lastVoiceEngine,
         pttRecording: state.ptt.recording,
         pttTranscribing: state.ptt.transcribing,
       }),
+      setNetTtsMode,
     };
   }
 

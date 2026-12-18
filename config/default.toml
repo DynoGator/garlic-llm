@@ -66,6 +66,15 @@ host = "192.168.8.1"
 [lan.nucbox]
 host = "192.168.8.10"
 
+[compute]
+# Distributed Compute Offload Fabric (LAN Edge Nodes -> Web Compute Services -> Local Fallback)
+enabled = true
+pi5_port = 8790
+pixel_port = 8790
+circuit_cooldown_sec = 18.0
+cache_max_entries = 256
+default_tts_voice = "edge:en-US-AvaMultilingualNeural"
+
 [voice]
 # Local NucBox Neural Voice Backend (Parakeet TDT 0.6B v3 INT8 STT + Kokoro ONNX Fast CPU TTS + Chatterbox Multilingual TTS)
 # Runs on 127.0.0.1:8788 so Afterglow PS4 GoldHEN jailbreak host remains untouched on :8000

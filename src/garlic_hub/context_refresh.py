@@ -102,8 +102,13 @@ def split_turns(messages: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
     return turns
 
 
-def _digest_block(block: list[dict[str, Any]], spool_hint: str = "") -> list[dict[str, Any]]:
-    """Deterministically shrink raw tool outputs in a turn block to 2-line digests."""
+def _digest_block(
+    block: list[dict[str, Any]],
+    spool_hint: str = "",
+    compact_old_prose: bool = False,
+) -> list[dict[str, Any]]:
+    """Deterministically shrink raw tool outputs (and optionally oversized older
+    assistant prose blocks during explicit compaction) to compact digests."""
     out: list[dict[str, Any]] = []
     for m in block:
         copied = dict(m)
@@ -111,12 +116,21 @@ def _digest_block(block: list[dict[str, Any]], spool_hint: str = "") -> list[dic
             m.get("role") == "user" and str(m.get("content") or "").startswith("[Tool Output for ")
         ):
             raw = str(m.get("content") or "")
-            one = summarize_tool_output_one_line(copied)
-            m_spool = re.search(r"Full output saved to:\s*([^\]]+)\]", raw)
-            ref = (m_spool.group(1).strip() if m_spool else spool_hint) or "session transcript"
-            keys = re.findall(r'"([A-Za-z_][A-Za-z0-9_]{1,40})"\s*:', raw)[:8]
-            key_note = f" | keys: {', '.join(keys)}" if keys else ""
-            copied["content"] = f"{one}\n[spool_ref: {ref}{key_note}]"
+            if "[spool_ref:" not in raw:
+                one = summarize_tool_output_one_line(copied)
+                m_spool = re.search(r"Full output saved to:\s*([^\]]+)\]", raw)
+                ref = (m_spool.group(1).strip() if m_spool else spool_hint) or "session transcript"
+                keys = re.findall(r'"([A-Za-z_][A-Za-z0-9_]{1,40})"\s*:', raw)[:8]
+                key_note = f" | keys: {', '.join(keys)}" if keys else ""
+                copied["content"] = f"{one}\n[spool_ref: {ref}{key_note}]"
+        elif compact_old_prose and m.get("role") == "assistant":
+            raw = str(m.get("content") or "")
+            if len(raw) > 700 and "[compacted_turn_summary]" not in raw:
+                lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+                head = " ".join(lines[:3])[:320]
+                tail = " ".join(lines[-2:])[:200] if len(lines) > 3 else ""
+                summary = f"{head} ... {tail}".strip() if tail else head
+                copied["content"] = f"{summary}\n[compacted_turn_summary]"
         out.append(copied)
     return out
 
@@ -182,18 +196,21 @@ class ContextGovernor:
         self,
         session_id: str,
         messages: list[dict[str, Any]],
+        compact_old_prose: bool = False,
     ) -> tuple[list[dict[str, Any]], int]:
-        """Shrink tool outputs older than 2 turns to 2-line Fact Digests + spool refs."""
+        """Shrink tool outputs (and optionally long prose) older than 2 turns to compact digests."""
         sys_msgs = [m for m in messages if m.get("role") == "system"]
         rest = [m for m in messages if m.get("role") != "system"]
         turns = split_turns(rest)
         if not turns:
             return messages, 0
+        if self.wm.enabled and self.wm.db and len(turns) > 2:
+            self.wm.ingest_conversation_turns(session_id, turns[:-2])
         out_turns: list[list[dict[str, Any]]] = []
         digested = 0
         for idx, block in enumerate(turns):
             if idx < len(turns) - 2:
-                new_block = _digest_block(block)
+                new_block = _digest_block(block, compact_old_prose=compact_old_prose)
                 for before, after in zip(block, new_block, strict=True):
                     if len(str(after.get("content") or "")) < len(str(before.get("content") or "")):
                         digested += 1
@@ -222,10 +239,21 @@ class ContextGovernor:
         new_epoch = prev_epoch + 1
         rest = [m for m in messages if m.get("role") != "system"]
         turns = split_turns(rest)
-        # Retain the newest hot_turns turns verbatim; everything older is absorbed
-        # into the epoch State Vector. The window then grows append-only.
+        # Retain up to hot_turns newest turns verbatim, dynamically tightening if
+        # oversized essay turns would exceed 40% of the KV-safe effective budget.
         retain = max(1, self.wm.cfg.hot_turns)
+        hot_token_cap = max(1600, int(self.wm.cfg.effective_budget(16384) * 0.38))
+        while retain > 1 and turns:
+            candidate_msgs = [m for t in turns[max(0, len(turns) - retain) :] for m in t]
+            if estimate_units(candidate_msgs) <= hot_token_cap:
+                break
+            retain -= 1
         anchored_turns = max(0, len(turns) - retain)
+
+        # Ingest conversational & tool turns so pure chat sessions also populate L1/L2 facts.
+        ingest_slice = turns[:anchored_turns] if anchored_turns > 0 else turns
+        if ingest_slice:
+            self.wm.ingest_conversation_turns(session_id, ingest_slice)
 
         # Stage A: deterministic compile (<50 ms).
         t0 = time.perf_counter()
@@ -248,17 +276,30 @@ class ContextGovernor:
             try:
                 import asyncio
 
-                stage_b = await asyncio.wait_for(stage_b_fn(stage_a), timeout=25.0)
+                stage_b = await asyncio.wait_for(stage_b_fn(stage_a), timeout=12.0)
             except Exception as exc:
                 log.info("Stage B semantic pass unavailable, Stage A fallback: %s", exc)
                 stage_b = None
             if isinstance(stage_b, dict) and stage_b.get("ok"):
                 stage_b_used = True
+                raw_cursor = stage_b.get("next_step_cursor")
+                if raw_cursor and str(raw_cursor).strip().lower() not in ("none", "null", "n/a"):
+                    next_step_cursor = str(raw_cursor).strip()
+                decisions_locked = [str(d).strip() for d in (stage_b.get("decisions_locked") or []) if str(d).strip()]
+                objective_final = str(stage_b.get("objective") or "").strip() or objective
                 if stage_b.get("vector_text"):
                     vector_text = str(stage_b["vector_text"])
-                next_step_cursor = stage_b.get("next_step_cursor")
-                decisions_locked = [str(d) for d in (stage_b.get("decisions_locked") or [])]
-                objective_final = stage_b.get("objective") or objective
+                else:
+                    vector_text = compile_state_vector(
+                        db,
+                        session_id,
+                        new_epoch,
+                        objective=objective_final,
+                        next_step_cursor=next_step_cursor,
+                        decisions_locked=decisions_locked,
+                        max_facts=self.wm.cfg.max_facts_in_vector,
+                        token_budget=self.wm.cfg.l1_token_budget,
+                    )
 
         token_estimate = estimate_units(vector_text)
 

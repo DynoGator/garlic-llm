@@ -74,6 +74,7 @@ def lan_settings(cfg_data: dict[str, Any]) -> dict[str, Any]:
             "host": str(pi.get("host") or edge.get("host") or "192.168.8.186").strip(),
             "picto_port": int(pi.get("picto_port") or edge.get("port") or 8765),
             "agent_port": int(pi.get("agent_port") or 8800),
+            "compute_port": int(pi.get("compute_port") or (cfg_data.get("compute") or {}).get("pi5_port") or 8790),
             "ollama_port": int(pi.get("ollama_port") or 11434),
             "scanner_dir": str(pi.get("scanner_dir") or "/home/dynogator/ai-rf-smart-scanner"),
         },
@@ -82,6 +83,7 @@ def lan_settings(cfg_data: dict[str, Any]) -> dict[str, Any]:
             "telemetry_port": int(pixel.get("telemetry_port") or 8777),
             "c2_port": int(pixel.get("c2_port") or 8444),
             "receiver_port": int(pixel.get("receiver_port") or 5775),
+            "compute_port": int(pixel.get("compute_port") or (cfg_data.get("compute") or {}).get("pixel_port") or 8790),
         },
         "ps4": {
             "host": str(ps4.get("host") or "192.168.8.50").strip(),
@@ -108,9 +110,11 @@ def endpoint_map(cfg_data: dict[str, Any]) -> dict[str, str]:
         "hub": f"http://{s['nucbox']['host']}:{hub_port}",
         "picto_sight": f"http://{pi['host']}:{pi['picto_port']}/",
         "picto_agent": f"http://{pi['host']}:{pi['agent_port']}/",
+        "pi5_compute": f"http://{pi['host']}:{pi['compute_port']}/health",
         "pixel_telemetry": f"http://{pixel['host']}:{pixel['telemetry_port']}/telemetry",
         "pixel_c2": f"http://{pixel['host']}:{pixel['c2_port']}/api/v1/status",
         "pixel_receiver": f"http://{pixel['host']}:{pixel['receiver_port']}/health",
+        "pixel_compute": f"http://{pixel['host']}:{pixel['compute_port']}/health",
         "ps4": f"http://{ps4['host']}:{ps4['port']}",
         "router": f"http://{s['router']['host']}/",
     }
@@ -423,7 +427,9 @@ def _probe_pi(cfg: ConfigManager, settings: dict[str, Any], secrets: dict[str, s
         }
         listen = _section(text, "LISTEN")
         ports = sorted({int(m.group(1)) for m in _LISTEN_RE.finditer(listen)})
-        device["listen_ports"] = [p for p in ports if p in (port, pi["agent_port"], pi["ollama_port"], 22)]
+        device["listen_ports"] = [
+            p for p in ports if p in (port, pi["agent_port"], pi["compute_port"], pi["ollama_port"], 22)
+        ]
         if port in ports:
             device["picto"]["listen_port"] = port
             device["picto"]["port_matches_listener"] = True
@@ -434,6 +440,7 @@ def _probe_pi(cfg: ConfigManager, settings: dict[str, Any], secrets: dict[str, s
             hackrf["source"] = "hackrf_info"
     device["online"] = bool(device["picto"].get("bridge_http") or device["ssh"].get("ok") or device.get("hackrf", {}).get("present"))
     device["agent_port_open"] = _tcp_open(host, int(pi["agent_port"]))
+    device["compute_port_open"] = _tcp_open(host, int(pi["compute_port"]))
     device["ollama_port_open"] = _tcp_open(host, int(pi["ollama_port"]))
     return device
 
@@ -486,7 +493,9 @@ def _probe_pixel(settings: dict[str, Any]) -> dict[str, Any]:
             "telemetry": tel_port,
             "c2": c2_port,
             "receiver": rx_port,
+            "compute": int(pixel["compute_port"]),
         },
+        "compute_port_open": _tcp_open(host, int(pixel["compute_port"])),
         "telemetry": _pixel_view(tel_json),
         "c2": _pixel_view(c2_json),
         "telemetry_health_online": bool(health.get("online")),

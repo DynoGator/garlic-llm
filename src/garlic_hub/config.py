@@ -95,6 +95,8 @@ DEFAULT_UI_PREFS: dict[str, Any] = {
     "low_resource_mode": False,
     "telemetry_enabled": True,
     "tts_voice": "kokoro:am_michael",
+    "net_tts_enabled": False,
+    "net_tts_voice": "edge:en-US-AvaMultilingualNeural",
     "tts_buffer_pct": 75,
     "ptt_auto_send": False,
     "chat_mode": "chat",

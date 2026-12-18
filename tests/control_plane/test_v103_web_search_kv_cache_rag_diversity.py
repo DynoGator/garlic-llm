@@ -456,4 +456,4 @@ def test_cap_tool_output_char_cap_vs_word_cap_notice_formatting(
     import tomllib
 
     pyproject = tomllib.loads((Path(__file__).resolve().parents[2] / "pyproject.toml").read_text(encoding="utf-8"))
-    assert __version__ == pyproject["project"]["version"] == "1.4.2"
+    assert __version__ == pyproject["project"]["version"] == "1.5.0"

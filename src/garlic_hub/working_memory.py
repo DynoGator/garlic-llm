@@ -99,6 +99,7 @@ DURABLE_FACT_TYPES = {
     FACT_TYPE_SCHEMA,
     FACT_TYPE_CODE_DEF,
     FACT_TYPE_VOICE_ID,
+    FACT_TYPE_DECISION,
     FACT_TYPE_GIT,
     FACT_TYPE_SERVICE,
 }
@@ -821,6 +822,91 @@ class WorkingMemoryService:
             return 0
         epoch = self._db.current_epoch(session_id)
         return self._db.add_facts(session_id, epoch, facts, turn_index=turn_index)
+
+    def ingest_conversation_turns(
+        self,
+        session_id: str,
+        turns: list[list[dict[str, Any]]],
+        turn_offset: int = 0,
+    ) -> int:
+        """Deterministically extract facts and L2 episodic digests from conversational
+        and tool turns so non-tool chat sessions retain key specs, constraints, and
+        decisions across compactions and epoch rollovers."""
+        if not self.open() or self._db is None or not turns:
+            return 0
+        epoch = self._db.current_epoch(session_id)
+        now = time.time()
+        extracted: list[dict[str, Any]] = []
+
+        for idx, block in enumerate(turns):
+            t_idx = turn_offset + idx + 1
+            user_texts: list[str] = []
+            asst_texts: list[str] = []
+            for m in block:
+                role = str(m.get("role") or "")
+                content = str(m.get("content") or "").strip()
+                if not content:
+                    continue
+                if role == "tool":
+                    t_name = str(m.get("name") or "tool")
+                    tool_facts = extract_tool_facts(t_name, None, content, 0, None)
+                    extracted.extend(tool_facts)
+                elif role == "user" and not content.startswith("/"):
+                    clean_u = re.sub(r"<STATE_DELTA>[\s\S]*?</STATE_DELTA>", "", content).strip()
+                    if clean_u:
+                        user_texts.append(clean_u)
+                elif role == "assistant":
+                    asst_texts.append(content)
+
+            u_join = " ".join(" ".join(u.split()) for u in user_texts)[:320]
+            a_join = " ".join(" ".join(a.split()) for a in asst_texts)[:360]
+            if u_join or a_join:
+                digest = f"Turn {t_idx}: U: {u_join[:180]}" + (f" -> A: {a_join[:200]}" if a_join else "")
+                self._db.save_episode(session_id, epoch, "turn", digest, f"turn:{t_idx}", t_idx)
+
+            if u_join:
+                extracted.append(
+                    {
+                        "fact_type": FACT_TYPE_DECISION,
+                        "key": f"turn_{t_idx}_context",
+                        "value": (f"User: {u_join[:180]}" + (f" | Reply: {a_join[:180]}" if a_join else ""))[:420],
+                        "source_ref": f"chat_turn:{t_idx}",
+                        "confidence": "verified",
+                        "salience_score": 0.65,
+                        "created_at": now,
+                    }
+                )
+
+            combined = f"{u_join}\n{a_join}"
+            for url in URL_RE.findall(combined)[:3]:
+                extracted.append(
+                    {
+                        "fact_type": FACT_TYPE_ENDPOINT,
+                        "key": url[:180],
+                        "value": "referenced in conversation",
+                        "source_ref": f"chat_turn:{t_idx}",
+                        "confidence": "verified",
+                        "salience_score": 0.7,
+                        "created_at": now,
+                    }
+                )
+            for pth in PATH_RE.findall(combined)[:3]:
+                if len(pth) > 4 and not pth.startswith("//"):
+                    extracted.append(
+                        {
+                            "fact_type": FACT_TYPE_FILE,
+                            "key": pth[:180],
+                            "value": "referenced path",
+                            "source_ref": f"chat_turn:{t_idx}",
+                            "confidence": "verified",
+                            "salience_score": 0.6,
+                            "created_at": now,
+                        }
+                    )
+
+        if not extracted:
+            return 0
+        return self._db.add_facts(session_id, epoch, extracted, turn_index=turn_offset + len(turns))
 
     def record_turn(self, session_id: str, digest: str, source_ref: str | None = None) -> int:
         """Store a compacted turn bundle/digest as an L2 episode (no counter bump:
